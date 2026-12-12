@@ -1,0 +1,11 @@
+LIBRARY acphal.dll
+EXPORTS
+ApuCreateHeap
+ApuAlloc
+ApuFree
+ApuMapApuAddress
+ApuMapVirtualAddress
+ApuIsVirtualAddressValid
+AcpHalAllocateShapeContexts
+AcpHalReleaseShapeContexts
+AcpHalCreate

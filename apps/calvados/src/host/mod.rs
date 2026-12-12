@@ -24,6 +24,7 @@ pub mod title;
 pub mod ucrt;
 pub mod xasync;
 pub mod xbox;
+pub mod acphal;
 pub mod xg;
 pub mod xpackage;
 pub mod xnetworking;
@@ -73,6 +74,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(dstorage::exports())
             .chain(d3d12x::exports())
             .chain(xg::exports())
+            .chain(acphal::exports())
         {
             t.insert(e.0, e.1);
         }

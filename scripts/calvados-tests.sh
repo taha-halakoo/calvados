@@ -19,7 +19,7 @@ done
 tests=${*:-$(cd "$src" && ls *.c | sed 's/\.c$//')}
 pass=0; fail=0
 for t in $tests; do
-    if ! x86_64-w64-mingw32-gcc -O1 -o "$out/$t.exe" "$src/$t.c" -L"$out" -ld3d12_xs -lxmem 2>"$out/$t.build.txt"; then
+    if ! x86_64-w64-mingw32-gcc -O1 -o "$out/$t.exe" "$src/$t.c" -L"$out" -ld3d12_xs -lxmem -lacphal 2>"$out/$t.build.txt"; then
         echo "  FAIL $t (build: $out/$t.build.txt)"; fail=$((fail + 1)); continue
     fi
     (cd "$out" && perl -e 'alarm 120; exec @ARGV' "$bin" "./$t.exe" >"$t.txt" 2>&1)
