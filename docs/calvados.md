@@ -207,8 +207,11 @@ translator work for later (the pipeline-linking fix noted under "The renderer").
 
 Later stops (details in the commit messages): exceptions dispatched for access
 violations (larp-gpu's guard pages), D3DMetal's DXC preloaded for `D3DCompile`, the
-console's audio (AcpHal, xapu, chad from larp-hle), and D3DMetal's converter to Metal
-aborting on DXIL's two-output multiply, which larp-shader no longer emits on macOS.
+console's audio (AcpHal, xapu, chad from larp-hle), D3DMetal's converter to Metal
+aborting on DXIL's two-output multiply (which larp-shader no longer emits on macOS),
+fault reporting before the title's unhandled-exception filter (Breakpad), and the
+`XSystem` (including analytics and the OEM `ConsoleMode` registry key), `XGame`, and
+`XSpeechSynthesizer` game runtime areas.
 
 **The convert check** (`src/gpu/convert_check.rs`): D3DMetal's converter to Metal
 (`libmetalirconverter`) aborts the whole process on DXIL it does not take, instead of

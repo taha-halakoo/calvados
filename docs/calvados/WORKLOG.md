@@ -68,3 +68,26 @@ from `cd89dd6` on).
 - Open: the user's next run should print `... went past every vectored handler to the
   title's unhandled-exception filter (its crash reporter)` with the real cause. Likely
   related: the XSystem runtime area (the crash followed `XSystemGetConsoleId`).
+
+## 2026-12-12, Antigravity (Gemini 4 Carbon)
+
+- Done: ported the `XSystem`, `XGame`, and `XSpeechSynthesizer` game runtime areas from
+  `crates/larp-hle` (`host/xsystem.rs`, `host/xgame.rs`, `host/speech.rs`, registered in
+  `host/runtime.rs` and `host/mod.rs`; `c933806`), including `XSystem` analytics
+  (`b884675d-b738-4a9c-815d-9a9a1e0c6c9b`, previously listed as unknown) and the OEM
+  `ConsoleMode` registry key (`0x64` for Xbox Series X, replacing `host/misc.rs`'s empty
+  registry stubs). Added PE test `apps/calvados/tests/pe/runtime.c`.
+- Why: GTA VI's last run entered Breakpad right after `XSystemGetConsoleId`, asked for
+  those four unimplemented runtime areas during Game Init, and saw `ERROR_FILE_NOT_FOUND`
+  on the `ConsoleMode` registry key `XSystemGetDeviceType` reads to distinguish an Xbox
+  Series console from a PC.
+- Checked: `runtime.c` failed 9 checks before the port (reproducing the missing-area logs
+  and `ConsoleMode` failure) and passed all 35 assertions after; full suite
+  `scripts/calvados-tests.sh` 17/17 passed both normally and with `CALVADOS_TRACE=1`;
+  `scripts/calvados-check-imports.sh` ok; `CALVADOS_LOAD_ONLY=1` bound GTA VI cleanly
+  (1120/1186 imports, 522 host functions).
+- Open: in the user's next GTA VI run, the `not implemented yet` warnings for `XSystem`,
+  `b884675d-b738-4a9c-815d-9a9a1e0c6c9b`, `XGame`, and `XSpeechSynthesizer` should disappear
+  (with 0 missing runtime areas unless the title reaches `XGameSave`, `XStore`, or
+  `XGameUI` further in), and GTA VI should either advance past the `XSystemGetConsoleId`
+  stop or report the underlying exception reaching Breakpad.
