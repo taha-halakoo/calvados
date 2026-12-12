@@ -7,6 +7,8 @@ drawn by Apple's D3DMetal inside the same process. It is a fork of
 [VODKA](https://github.com/skuza-oss/vodka) (itself a fork of `larp`); the macOS
 port lives in [`apps/calvados`](apps/calvados) and its design and progress in
 [`docs/calvados.md`](docs/calvados.md).
+AI agents working on it start at [`AGENTS.md`](AGENTS.md); the live state is in
+[`docs/calvados/STATUS.md`](docs/calvados/STATUS.md).
 
 Build (on a Mac, Rosetta installed):
 

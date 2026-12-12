@@ -1,0 +1,152 @@
+# Working on Calvados (for every AI agent: read this first)
+
+This file is the entry point for any agent working in this repository: Claude Code,
+Antigravity/Gemini, or anything else. Several agents may work on the project **at the
+same time**, so the documentation is how they stay in step. Read this file, then
+[`docs/calvados/STATUS.md`](docs/calvados/STATUS.md) (where things stand, who is doing
+what), then the latest entries of [`docs/calvados/WORKLOG.md`](docs/calvados/WORKLOG.md).
+
+## The rule: document everything you do
+
+Every piece of work leaves a written trace, so the next agent (or one working in
+parallel) can pick it up without asking:
+
+1. **Before you start**, claim the task in the *In progress* table of
+   `docs/calvados/STATUS.md` (agent, task, files or area, date), and commit and push that
+   claim, so others see it.
+2. **Every commit** says what changed, *why*, and how it was checked (the test, the
+   run, the numbers). Commit messages are the detailed record; keep them that way.
+3. **When you finish a task or a session**, append an entry to
+   `docs/calvados/WORKLOG.md` (format at the top of that file), update `STATUS.md`
+   (where GTA VI stops now, known issues, next steps; remove your claim), and push.
+4. Design changes that outlive a task (a new subsystem, a new environment variable, a
+   new test) also go into [`docs/calvados.md`](docs/calvados.md) (architecture) and, for
+   variables, the table below.
+
+If it is not written down and pushed, the other agents do not know it happened.
+
+## What the project is
+
+Calvados runs **Xbox Series titles natively on macOS**: the title's x86-64 code runs in
+a native macOS process (Rosetta 2 on Apple silicon), the console's system layer is
+reimplemented in Rust, and Direct3D 12 is drawn by Apple's **D3DMetal** inside the same
+process (no Wine). It is a fork of VODKA (itself a fork of `larp`, a Windows
+compatibility layer for one Xbox title); the larp crates are reused on macOS.
+
+**The goal is GTA VI** (an Xbox Series dump the user owns). Work only toward that; do
+not propose switching to another game. Where it stands is in `STATUS.md`.
+
+- Repository: <https://github.com/taha-halakoo/calvados>, branch **`macos-port`** (all
+  work goes here).
+- The user's Mac: Apple M6, 32 GB, macOS 27.2, Rosetta installed.
+
+## The working loop
+
+1. **Only the user runs the game.** The title is untrusted code: an agent never runs
+   `game_scarlett_master.exe` (or any title) itself. `CALVADOS_LOAD_ONLY=1` is fine (it
+   loads and binds, and stops before any title code runs); so are the test programs.
+   The user's command:
+
+   ```sh
+   CALVADOS_TRACE=1 CALVADOS_LOG=info target/x86_64-apple-darwin/release/calvados \
+     "/Volumes/E-SSD/GTA6/Grand Theft Auto VI/game/game_scarlett_master.exe"
+   ```
+
+2. The user pastes the output. Its end has the **progress panel** (`stopped at ...`) and,
+   for a crash, a **report**: where, the code addresses on the stack (host code named from
+   symbol tables), and the title's last 60 host calls (`CALVADOS_TRACE`).
+3. Find the cause, fix it, and **add or extend a test** in `apps/calvados/tests/pe`
+   (Windows programs built with MinGW, run through Calvados) when the fix can be tested
+   that way.
+4. Build, run the checks (below), commit, push, document, and ask the user to run again.
+
+## Setup and build
+
+- Rust as pinned in `rust-toolchain.toml`, plus the target:
+  `rustup target add x86_64-apple-darwin`. Xcode command line tools (`clang`).
+- **D3DMetal**: found by `apps/calvados/src/gpu/d3dmetal.rs` from `CALVADOS_D3DMETAL`, then
+  `~/Games/engines/*/(renderer/)d3dmetal/external/D3DMetal.framework` (newest first; on
+  the user's Mac: `WS12WineSikarugir11.0_1`), then the Game Porting Toolkit app.
+- For the tests: MinGW-w64 (`x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-dlltool`).
+
+```sh
+cargo build --release -p calvados --target x86_64-apple-darwin
+scripts/calvados-tests.sh            # every test program, plus metalconvert and convertguard
+CALVADOS_TRACE=1 scripts/calvados-tests.sh   # the same, with call tracing
+scripts/calvados-check-imports.sh    # no Windows API name may bind to a macOS library
+```
+
+All three must pass before a commit. Crates that link Windows bindings build only for
+`--target x86_64-apple-darwin` on the Mac (not the host's aarch64 default).
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `apps/calvados/src/main.rs` | Entry: loads the title, starts it, also the helper modes (`--convert-check`) |
+| `apps/calvados/src/image.rs`, `modules.rs` | PE loading, imports, shipped DLLs |
+| `apps/calvados/src/host/` | The Windows and Xbox system layer, one file per area (`kernel.rs`, `files.rs`, `memory.rs`, `sync.rs`, `ucrt.rs`, `xbox.rs`, XMem, game runtime areas, audio: `acphal.rs`, `xapu.rs`, `chad.rs`, XG, DirectStorage...). Exports are registered in `host/mod.rs` |
+| `apps/calvados/src/stubs.rs` | Imports not provided yet: a call reports "the next function to implement" |
+| `apps/calvados/src/seh.rs` | Exception dispatch to the title's handlers (breakpoints, access violations) |
+| `apps/calvados/src/crash.rs`, `symbols.rs`, `trace.rs` | Crash reports, symbol names, the call trace |
+| `apps/calvados/src/console_insn.rs` | The console's Zen 2 instructions Rosetta lacks |
+| `apps/calvados/src/hooks/`, `patch.rs` | larp's per-build title hooks (`larp-game` tables) |
+| `apps/calvados/src/gpu/` | AppKit window, D3DMetal loading (`d3dmetal.rs`), larp-gpu's platform functions (`platform.rs`), the convert check (`convert_check.rs`) |
+| `apps/calvados/src/progress.rs` | The progress panel and milestones |
+| `apps/calvados/tests/pe/` | Test programs (`<name>.c`, each prints `<NAME> TEST PASSED`), import `.def` files |
+| `crates/larp-gpu` | The title's Xbox D3D12 device, on the host's D3D12 (D3DMetal here) |
+| `crates/larp-shader` | Translates the console GPU's shaders (GFX10) to DXIL |
+| `crates/larp-hle` | larp's Windows HLE modules: **the source to port from** for missing areas |
+| `crates/larp-game` | Per-build title hook tables |
+| `third-party/calvados-windows*` | Windows bindings with the Microsoft x64 ABI, for larp on macOS |
+| `docs/calvados.md` | Architecture and the history of GTA VI's stops |
+| `docs/calvados/STATUS.md`, `WORKLOG.md` | The live state and the log |
+
+Runtime data lives outside the repository, in `~/Games/calvados/`: `drives/` (the
+title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check`
+(pipelines D3DMetal aborts on, kept for fixing), `shader-replace/`.
+
+## Conventions
+
+- Host functions the title calls are `extern "win64"`; D3DMetal's COM methods too.
+  D3DMetal's own host interfaces (GFXTOSInterface) are Itanium C++ objects called SysV.
+- Porting from `crates/larp-hle`: copy the module to `apps/calvados/src/host/`, keep a
+  first line `// Ported from larp-hle (crates/larp-hle/src/modules/<file>) ...`, change
+  `extern "system"` to `extern "win64"`, replace Windows-only calls (thread priority,
+  events) with Calvados' own or macOS ones, register the exports in `host/mod.rs`.
+- No downloads (crates, tools, files) without the user's OK; prefer what is in the
+  repository (e.g. libopus is built from `third-party/opus-1.5.2`).
+- Comments say why. Tests reproduce the real failure first (check the test fails
+  without the fix) and then pass.
+- Commits: one logical change each; message as above; end with your agent's trailer
+  (Claude uses `Co-Authored-By: Claude ... <noreply@anthropic.com>`). Push to
+  `macos-port`.
+
+## Several agents at once
+
+- **Each agent works in its own clone** (or `git worktree`) of the repository, never in
+  the same folder as another agent: two agents editing one working tree overwrite each
+  other.
+- `git pull --rebase` before starting and before pushing. Never force-push, never
+  rewrite pushed history.
+- Pick tasks in different areas (STATUS.md lists ones that can run in parallel) and
+  claim them. If you need a file another agent claimed, write a note under their claim
+  and wait, or pick something else.
+- Only the user runs the game, so changes from several agents meet in one run: say in
+  your WORKLOG entry what output would show your change working.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `CALVADOS_TRACE=1` | Record the title's host calls; the last 60 go in crash reports |
+| `CALVADOS_LOG=info\|debug\|larp_gpu=trace` | larp-gpu's log (tracing filter) |
+| `CALVADOS_LOAD_ONLY=1` | Load and bind, then stop before any title code (safe for agents) |
+| `CALVADOS_LIST_STUBS=1` | List the imports still stubbed |
+| `CALVADOS_D3DMETAL=<.../D3DMetal.framework/D3DMetal>` | Which D3DMetal to load |
+| `CALVADOS_LANGUAGE=en-US` | The language reported to the title instead of the system's |
+| `CALVADOS_HOST_FRAME=1` | A diagnostic frame of Calvados' own in the window (amber) |
+| `CALVADOS_CONVERT_CHECK=0` | Turn off the convert check (each new pipeline made first by a helper) |
+| `CALVADOS_CONVERT_CHECK_DIR=<dir>` | Where the convert check keeps its answers |
+| `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
+| `LARP_*` | larp-gpu's own switches (see its log lines and `crates/larp-gpu`) |
