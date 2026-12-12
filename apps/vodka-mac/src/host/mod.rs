@@ -13,6 +13,7 @@ pub mod printf;
 pub mod strings;
 pub mod sync;
 pub mod ucrt;
+pub mod xbox;
 
 /// One host function: its import name and its address.
 pub type Export = (&'static str, usize);
@@ -37,6 +38,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(printf::exports())
             .chain(files::exports())
             .chain(misc::exports())
+            .chain(xbox::exports())
         {
             t.insert(e.0, e.1);
         }

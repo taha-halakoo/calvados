@@ -199,6 +199,29 @@ fn query(addr: usize, out: *mut Mbi) -> usize {
     std::mem::size_of::<Mbi>()
 }
 
+/// Records a reservation made elsewhere (XMem), so VirtualQuery/VirtualFree know it.
+pub fn register(base: usize, size: usize, protect: u32, committed: bool) {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, Region { size, protect, committed });
+}
+
+/// Releases a registered reservation.
+pub fn release(base: usize) {
+    if let Some(r) = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base) {
+        // SAFETY: unmaps a whole registered reservation.
+        unsafe { libc::munmap(base as *mut libc::c_void, r.size) };
+    }
+}
+
+/// Bytes of committed reservations (a working-set figure for the title).
+pub fn committed_bytes() -> usize {
+    REGIONS.lock().map(|r| r.values().filter(|r| r.committed).map(|r| r.size).sum()).unwrap_or(0)
+}
+
+/// Fills a MEMORY_BASIC_INFORMATION at `out`; returns its size.
+pub fn query_into(addr: usize, out: *mut u8) -> usize {
+    query(addr, out.cast())
+}
+
 extern "win64" fn VirtualQuery(addr: usize, out: *mut Mbi, _len: usize) -> usize {
     query(addr, out)
 }
