@@ -730,8 +730,12 @@ name = "vodka-mac"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
+ "larp-deflate",
+ "larp-formats",
  "larp-pe",
  "libc",
+ "zlib-rs",
 ]
 
 [[package]]
