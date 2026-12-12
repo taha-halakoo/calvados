@@ -86,10 +86,28 @@ Porting Toolkit, x86-64) runs **inside vodka-mac's own process, without Wine**:
   render target and readback buffer, clear, barrier, `CopyTextureRegion`, fence)
   renders on the Mac's GPU and reads back the exact clear colour.
 
+- `spikes/d3dmetal_window.m`: an AppKit window with a `CAMetalLayer`, a DXGI
+  factory, `CreateSwapChainForHwnd`, and an animated clear presented every frame
+  (991 frames in 6 s, no errors; the window shows the D3D12 clear colour).
+
+### The host interfaces D3DMetal needs (Itanium C++ objects, SysV calls)
+
+D3DMetal keeps its host in private globals (`GFXTOSInterface::Instance`, `::Monitor`,
+`::Event`, ...), which vodka-mac finds through the image's symbol table and fills
+directly; `GFXT_Initialize` would demand every interface at once. Each object is
+`{vtable}` with slot 0 `Version()` and slots 1-2 destructors.
+
+| Interface | Version | Slots from 3 | vodka-mac backs it with |
+|---|---|---|---|
+| OS (`Instance`) | 1 | 6: `CreateSwapchainInterface(&ver, x)` (others unused at v1) | — |
+| Swapchain | 4 | `InitializeForHWND(hwnd, desc1, D3D12_RESOURCE_DESC&)` (fills Width +0x10, Height +0x18, Format +0x20), `GetViewForHWND`, `GetDrawableForHWND` (`[layer nextDrawable]`), `ResizeWindow`, `ResizeBacking`, `SetFullscreen`, `Present`, `FindBestWindowHWND` | the title window's `CAMetalLayer` |
+| Monitor | 2 | `QueryMonitorInfo(i, {u64 handle; u32 hz, w, h, w, h, pad})`, `QueryDisplayMode(mon, devname, mode, {bpp, w, h, hz*1000, 1000})`, `QueryDescription(mon, {top, left, right, bottom, wchar name[32]})`, `ChangeDisplayMode` | the main display (DXGI outputs; without it a swap chain has no containing output) |
+| Event | 3 | `CreateEvent`, `SetEvent`, `ClearEvent`, `PulseEvent`, `CloseEvent`, `CreateSemaphore`, `WaitSemaphore`, `SignalSemaphore`, `CloseSemaphore`, `DuplicateEvent`, `DuplicateSemaphore`, `DispatchFunction(fn, async, data, size)` | host::sync kernel objects (fence `SetEventOnCompletion` and the frame-latency semaphore) |
+
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
-`win64` vtables for larp-gpu on macOS, the window (an AppKit window and a
-`GFXTOSInterface` host so D3DMetal's swap chain presents into it), and the
+`win64` vtables for larp-gpu on macOS, the window host above moved into
+vodka-mac (AppKit on the main thread, the title on its own thread), and the
 pipeline-linking fix in larp's shader translator (vertex outputs padded to what the
 pixel shader reads, matching widths), which D3DMetal needs and which the run under
 Wine showed.

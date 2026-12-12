@@ -35,6 +35,51 @@ static bool sc_true(void *t) { return true; }
 static void *sc_find(void *t, const void *desc) { return HWND_TOKEN; }
 static void *sc_vtbl[] = {sc_version, nop, nop, sc_init, sc_view, sc_drawable, sc_resize_window, sc_resize_backing, sc_true, sc_true, sc_find};
 static struct { void **vt; } swapchain_host = {sc_vtbl};
+// ---- host monitor object (GFXTMonitorInterface v2): the Mac's main display as \\.\DISPLAY1 ----
+static void *MONITOR_TOKEN = (void *)0x3011;
+static void current_mode(uint32_t *w, uint32_t *hh, uint32_t *hz) {
+    CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    *w = (uint32_t)CGDisplayModeGetPixelWidth(m); *hh = (uint32_t)CGDisplayModeGetPixelHeight(m);
+    double r = CGDisplayModeGetRefreshRate(m); *hz = r > 0 ? (uint32_t)(r + 0.5) : 60; CGDisplayModeRelease(m);
+}
+static uint64_t mon_version(void *t) { return 2; }
+static bool mon_info(void *t, uint32_t index, uint32_t *info) {
+    if (index > 0) return false;
+    uint32_t w, hh, hz; current_mode(&w, &hh, &hz);
+    *(void **)info = MONITOR_TOKEN; info[2] = hz; info[3] = w; info[4] = hh; info[5] = w; info[6] = hh; info[7] = 0;
+    return true;
+}
+static bool mon_mode(void *t, uint64_t monitor, const uint16_t *device, uint32_t mode, uint32_t *out) {
+    if (mode != 0xffffffff && mode != 0xfffffffe && mode != 0) return false;
+    uint32_t w, hh, hz; current_mode(&w, &hh, &hz);
+    out[0] = 32; out[1] = w; out[2] = hh; out[3] = hz * 1000; out[4] = 1000; return true;
+}
+static bool mon_desc(void *t, uint64_t monitor, uint32_t *d) {
+    uint32_t w, hh, hz; current_mode(&w, &hh, &hz);
+    d[0] = 0; d[1] = 0; d[2] = w; d[3] = hh;   // top, left, right, bottom (the order Wine fills)
+    uint16_t *name = (uint16_t *)(d + 4); const char *n = "\\\\.\\DISPLAY1"; memset(name, 0, 64);
+    for (int i = 0; n[i]; i++) name[i] = n[i];
+    return true;
+}
+static bool mon_change(void *t) { return false; }
+static void *mon_vtbl[] = {mon_version, nop, nop, mon_info, mon_mode, mon_desc, mon_change};
+static struct { void **vt; } monitor_host = {mon_vtbl};
+// ---- host event object (GFXTEventInterface v3): events and semaphores on dispatch semaphores ----
+typedef struct { dispatch_semaphore_t sem; int manual; volatile int set; } Ev;
+static uint64_t ev_version(void *t) { return 3; }
+static void *ev_create(void *t, uint32_t manual, bool initial) { Ev *e = calloc(1, sizeof *e); e->sem = dispatch_semaphore_create(0); e->manual = manual; e->set = initial; return e; }
+static bool ev_set(void *t, Ev *e) { if (e && !__sync_lock_test_and_set(&e->set, 1)) dispatch_semaphore_signal(e->sem); return true; }
+static bool ev_clear(void *t, Ev *e) { if (e) e->set = 0; return true; }
+static bool ev_pulse(void *t, Ev *e) { ev_set(t, e); return ev_clear(t, e); }
+static bool ev_close(void *t, void *e) { return true; }
+static void *sem_create(void *t, uint32_t initial, uint32_t max) { Ev *e = calloc(1, sizeof *e); e->sem = dispatch_semaphore_create(initial); return e; }
+static uint32_t sem_wait(void *t, Ev *e, uint64_t ms) { return dispatch_semaphore_wait(e->sem, ms == ~0ull ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, ms * 1000000)) ? 0x102 : 0; }
+static bool sem_signal(void *t, Ev *e, uint32_t n) { while (n--) dispatch_semaphore_signal(e->sem); return true; }
+static void *ev_dup(void *t, void *e) { return e; }
+static int dispatched;
+static void ev_dispatch(void *t, void (*fn)(const void *), bool async, const void *data, uint32_t size) { dispatched++; fn(data); }
+static void *ev_vtbl[] = {ev_version, nop, nop, ev_create, ev_set, ev_clear, ev_pulse, ev_close, sem_create, sem_wait, sem_signal, ev_close, ev_dup, ev_dup, ev_dispatch};
+static struct { void **vt; } event_host = {ev_vtbl};
 // ---- host OS object (GFXTOSInterface, reporting version 1 so only the swap-chain slot is used) ----
 static uint64_t os_version(void *t) { return 1; }
 static void *os_swapchain(void *t, void *ver, void *x) { return &swapchain_host; }
@@ -71,6 +116,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL); if (!h) { printf("dlopen failed\n"); return 1; }
     void **instance = private_symbol(dlsym(h, "D3D12CreateDevice"), "__ZN15GFXTOSInterface8InstanceE");
     printf("  GFXTOSInterface::Instance at %p\n", instance); if (!instance) return 1; *instance = &os_host;
+    void **monitor = private_symbol(dlsym(h, "D3D12CreateDevice"), "__ZN15GFXTOSInterface7MonitorE");
+    if (!monitor) return 1; *monitor = &monitor_host;
+    void **event = private_symbol(dlsym(h, "D3D12CreateDevice"), "__ZN15GFXTOSInterface5EventE");
+    if (!event) return 1; *event = &event_host;
     HRESULT (MS *create)(void *, uint32_t, const GUID *, void **) = dlsym(h, "D3D12CreateDevice");
     HRESULT (MS *factory2)(uint32_t, const GUID *, void **) = dlsym(h, "CreateDXGIFactory2");
     void *dev = 0, *q = 0, *alloc = 0, *list = 0, *heap = 0, *fac = 0, *sc = 0, *fence = 0, *bufs[2] = {0};
@@ -106,7 +155,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         frames++;
         if (frames == 120 && argc > 3) { char cmd[512]; snprintf(cmd, sizeof cmd, "screencapture -x -o -l%ld '%s'", (long)win.windowNumber, argv[3]); system(cmd); }
     }
-    printf("  frames presented: %d, drawables handed to D3DMetal: %d\n", frames, drawables);
+    printf("  frames presented: %d, drawables handed to D3DMetal: %d, completions dispatched: %d\n", frames, drawables, dispatched);
     printf("%s\n", frames > 30 && drawables > 30 ? "SPIKE 3: D3DMetal presents D3D12 frames into an AppKit window, no Wine" : "SPIKE 3: present path incomplete");
     return 0;
 } }
