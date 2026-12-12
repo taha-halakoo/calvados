@@ -125,6 +125,26 @@ fn create(path: String, access: u32, disposition: u32) -> Handle {
     {
         let _ = fs::create_dir_all(dir);
     }
+    // Windows creates with any access, Rust's `create`/`create_new` need write access: an
+    // existing file under CREATE_NEW is the caller's error, and a read-only handle that
+    // creates or truncates gets its file made first.
+    if disposition == 1 && existed {
+        set_last_error(ERROR_FILE_EXISTS);
+        return INVALID_HANDLE_VALUE;
+    }
+    if !write && matches!(disposition, 1 | 2 | 4 | 5) && !host.is_dir() {
+        let made = match disposition {
+            1 | 4 if !existed => fs::File::create(&host).map(drop),
+            2 | 5 if existed || disposition == 2 => fs::File::create(&host).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(e) = made {
+            set_last_error(io_error(&e));
+            return INVALID_HANDLE_VALUE;
+        }
+        o = OpenOptions::new();
+        o.read(true);
+    }
     match o.open(&host) {
         Ok(f) => {
             let h = super::sync::new_other_handle();
