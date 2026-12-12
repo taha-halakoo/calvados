@@ -30,6 +30,9 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+// D3D12 Memory Allocator is built only for Windows (`build.rs`): elsewhere, committed textures.
+#[cfg(not(windows))]
+mod texheap_committed;
 mod barriers;
 mod byteviews;
 mod cullfirst;

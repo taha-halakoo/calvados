@@ -2,6 +2,7 @@
 //! process ([`d3dmetal`]).
 
 pub mod d3dmetal;
+pub mod platform;
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;

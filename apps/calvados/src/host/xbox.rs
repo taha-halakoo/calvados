@@ -195,7 +195,7 @@ fn hooks() -> [usize; 2] {
     unsafe { (at as *const [usize; 2]).read_unaligned() }
 }
 
-extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> usize {
+pub(crate) extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> usize {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -206,7 +206,7 @@ extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> usize {
     }
 }
 
-extern "win64" fn XMemFree(address: usize, attributes: u64) {
+pub(crate) extern "win64" fn XMemFree(address: usize, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {

@@ -140,8 +140,8 @@ const RENDERER: [(&str, bool); 6] = [
     ("D3DMetal in calvados' process", true),
     ("window, display and event host for D3DMetal", true),
     ("larp-gpu compiles for macOS", true),
-    ("larp-gpu linked into calvados (76 platform symbols)", false),
-    ("the title's Xbox D3D12 device", false),
+    ("larp-gpu linked into calvados (76 platform symbols)", true),
+    ("the title's Xbox D3D12 device drawing on D3DMetal", false),
     ("the title's first frame", false),
 ];
 

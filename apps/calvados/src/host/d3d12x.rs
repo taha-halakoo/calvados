@@ -1,60 +1,75 @@
-//! `d3d12_xs.dll`'s device creation, on Apple's D3DMetal running in this process.
-//!
-//! The title gets an Xbox D3D12 device: larp's `larp-gpu` implements that device on top
-//! of desktop D3D12, and running it on D3DMetal is the next step of milestone 5. Until
-//! then, `D3D12XboxCreateDevice` brings up everything beneath it (D3DMetal, the device,
-//! the queue, a swap chain on the title's window) and shows Calvados' first frame there,
-//! then stops: handing the title a desktop device would fail at its first Xbox method.
+//! `d3d12_xs.dll`'s device creation: larp's `larp-gpu` (the Xbox D3D12 device titles use,
+//! built on desktop D3D12) running on Apple's D3DMetal in this process. Its Direct3D and
+//! Win32 imports are answered by `crate::gpu::platform`.
 
 #![allow(non_snake_case)]
 
-use crate::gpu::{self, d3dmetal};
 use crate::exports;
+use crate::gpu::{self, d3dmetal};
 use crate::progress;
 
 pub fn exports() -> Vec<super::Export> {
-    exports![D3D12XboxCreateDevice]
+    let mut e = exports![D3D12XboxCreateDevice];
+    e.extend([
+        ("D3D12SerializeRootSignature", larp_gpu::root::serialize as *const () as usize),
+        ("D3D12SerializeVersionedRootSignature", larp_gpu::root::serialize_versioned as *const () as usize),
+        // The AMD upscaler's (Series S).
+        ("D3D12CreateRootSignatureDeserializer", larp_gpu::root::create_deserializer as *const () as usize),
+        // A data import: the title reads the device's interface id at this address.
+        ("IID_ID3D12Device", (&raw const larp_gpu::device::IID) as usize),
+    ]);
+    e
 }
 
-/// Calvados amber, the colour of the first frame.
+/// Calvados amber, the colour of the diagnostic host frame (`CALVADOS_HOST_FRAME`).
 const AMBER: [f32; 4] = [0.78, 0.45, 0.12, 1.0];
 
-extern "win64" fn D3D12XboxCreateDevice(_adapter: usize, _params: usize, _iid: usize, _out: *mut usize) -> i32 {
+extern "win64" fn D3D12XboxCreateDevice(adapter: usize, params: usize, iid: usize, out: usize) -> i32 {
     let d = match d3dmetal::get() {
         Ok(d) => d,
         Err(e) => stop(&format!("D3DMetal could not be loaded: {e}"), 8),
     };
-    eprintln!("calvados: D3D12XboxCreateDevice: Direct3D 12 through D3DMetal ({})", d.path.display());
-    if let Err(e) = d3dmetal::gpu() {
-        stop(&format!("D3DMetal device creation: {e}"), 8);
+    eprintln!("calvados: D3D12XboxCreateDevice: larp-gpu on D3DMetal ({}) on {}", d.path.display(), gpu::gpu_name());
+    if std::env::var_os("CALVADOS_HOST_FRAME").is_some() {
+        // A check of the path beneath larp-gpu: Calvados' own swap chain on the window.
+        match gpu::window(0).map(|w| d3dmetal::present_host_frame(w.hwnd, AMBER, 3)) {
+            Some(Ok((w, h))) => eprintln!("calvados: host frame presented ({w}x{h})"),
+            Some(Err(e)) => eprintln!("calvados: host frame failed: {e}"),
+            None => eprintln!("calvados: host frame: no window"),
+        }
+    }
+    // As larp's own runtime does: resource memory from the title's allocator (which honours
+    // the title's hooks), and a host GPU failure ends the run with a report.
+    // SAFETY: the host's XMemAlloc/XMemFree, with the same arguments and convention
+    // (addresses as words).
+    let (alloc, free) = unsafe {
+        (
+            std::mem::transmute::<usize, larp_gpu::resource::AllocRoutine>(super::xbox::XMemAlloc as *const () as usize),
+            std::mem::transmute::<usize, larp_gpu::resource::FreeRoutine>(super::xbox::XMemFree as *const () as usize),
+        )
+    };
+    larp_gpu::resource::use_allocator(alloc, free);
+    larp_gpu::on_failure(gpu_failed);
+    // SAFETY: larp-gpu's device entry, with the title's arguments as given.
+    let create: extern "win64" fn(usize, usize, usize, usize) -> i32 =
+        unsafe { std::mem::transmute(larp_gpu::device::create as *const () as usize) };
+    let hr = create(adapter, params, iid, out);
+    if hr < 0 {
+        stop(&format!("larp-gpu's device creation failed (hr {:#010x})", hr as u32), 8);
     }
     progress::stage(progress::GPU);
-    eprintln!("calvados: D3DMetal device and queue ready on {}", gpu::gpu_name());
-    match gpu::window(0) {
-        Some(w) => match d3dmetal::present_host_frame(w.hwnd, AMBER, 3) {
-            Ok((width, height)) => eprintln!(
-                "calvados: first frame presented in the \"{}\" window ({width}x{height}): swap chain, command list and present all work",
-                gpu::WINDOW_TITLE
-            ),
-            Err(e) => eprintln!("calvados: presenting into the window failed: {e}"),
-        },
-        None => eprintln!("calvados: the title has made no window yet"),
-    }
-    eprintln!("calvados: next is the title's own Xbox D3D12 device: larp-gpu running on D3DMetal (milestone 5)");
-    progress::panel("d3d12_xs.dll!D3D12XboxCreateDevice, with D3DMetal up (the title's Xbox device is next)");
-    if gpu::window(0).is_none() {
-        std::process::exit(4);
-    }
-    eprintln!("calvados: close the {} window (or press Ctrl-C) to finish", gpu::WINDOW_TITLE);
-    super::ucrt::flush_all();
-    loop {
-        std::thread::park();
-    }
+    eprintln!("calvados: the title's Xbox D3D12 device is up (larp-gpu on D3DMetal)");
+    hr
+}
+
+/// A host GPU failure ends the run like a crash, with the progress panel.
+fn gpu_failed(what: &str) -> ! {
+    stop(&format!("host GPU failure: {what}"), 9)
 }
 
 fn stop(why: &str, code: i32) -> ! {
     eprintln!("calvados: {why}");
-    progress::panel("d3d12_xs.dll!D3D12XboxCreateDevice");
+    progress::panel("d3d12_xs.dll!D3D12XboxCreateDevice (larp-gpu on D3DMetal)");
     super::ucrt::flush_all();
     std::process::exit(code)
 }

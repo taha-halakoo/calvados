@@ -128,7 +128,7 @@ Win32 calls (memory, threads, events, module lookup). The plan: a patched `windo
 crate with `win64` vtables, Win32 calls routed to Calvados' host, and D3D12MA built
 against the D3D12 headers on macOS.
 
-### larp-gpu on macOS (in progress)
+### larp-gpu on macOS
 
 larp-gpu (and larp-shader) now **compile for macOS**, unchanged in substance:
 
@@ -154,6 +154,25 @@ platform contract):
   placing textures as committed resources (cheap on Metal).
 - Win32 (62), as `#[no_mangle] extern "win64"` exports of Calvados' host (most
   already implemented for titles): `AddVectoredExceptionHandler`, `AdjustWindowRect`, `CloseHandle`, `CreateEventW`, `CreateWindowExW`, `DefWindowProcW`, `DispatchMessageW`, `EnumWindows`, `GetClientRect`, `GetCurrentProcessId`, `GetCurrentThreadId`, `GetDpiForMonitor`, `GetForegroundWindow`, `GetMessageW`, `GetModuleFileNameW`, `GetModuleHandleA`, `GetModuleHandleExW`, `GetModuleHandleW`, `GetMonitorInfoW`, `GetProcAddress`, `GetStockObject`, `GetThreadDescription`, `GetWindowLongPtrW`, `GetWindowPlacement`, `GetWindowThreadProcessId`, `GetWriteWatch`, `GlobalMemoryStatusEx`, `InternalGetWindowText`, `IsIconic`, `IsWindow`, `IsWindowVisible`, `K32GetMappedFileNameW`, `K32GetProcessMemoryInfo`, `K32QueryWorkingSetEx`, `LoadCursorW`, `LoadLibraryExW`, `LoadLibraryW`, `LocalFree`, `MonitorFromWindow`, `NtWriteVirtualMemory`, `OpenThread`, `PostMessageW`, `QueryPerformanceCounter`, `ReadProcessMemory`, `RegisterClassExW`, `RtlCaptureStackBackTrace`, `SetEvent`, `SetForegroundWindow`, `SetThreadDpiAwarenessContext`, `SetThreadInformation`, `SetThreadPriority`, `SetWindowLongPtrW`, `SetWindowPlacement`, `SetWindowPos`, `SetWindowTextW`, `ShowWindow`, `TranslateMessage`, `VirtualProtect`, `VirtualQuery`, `VirtualUnlock`, `WaitForSingleObject`, `WinVerifyTrust`.
+
+**Linked (December 2026).** Calvados now contains larp-gpu, and `D3D12XboxCreateDevice`
+is larp-gpu's own (`src/host/d3d12x.rs`, with the title's XMem allocator and a failure
+hook, as larp's runtime sets them up), as are the root-signature exports and the
+`IID_ID3D12Device` data import. The 76 symbols are provided by:
+
+- `src/gpu/platform.rs`: the Direct3D entry points (D3DMetal exports all of them,
+  `D3DCompile` included, which larp-gpu needs for its own helper shaders), kernel
+  functions forwarded to the host, `WaitOnAddress`/`WakeByAddressAll` on `os_sync`,
+  larp-gpu's own view of modules (`d3d12.dll` is D3DMetal; vendor libraries such as DLSS,
+  Streamline, PIX, FidelityFX, XeSS and NVAPI are absent, so those features stay off),
+  window and display calls on the Calvados window and main screen, and fault-free
+  memory reads and writes on Mach `vm_read`/`vm_write`. No write watch (`GetWriteWatch`
+  fails): larp-gpu reads the memory instead.
+- `crates/larp-gpu/src/texheap_committed.rs`: D3D12MA's shim off Windows, each placed
+  texture a committed resource.
+
+larp-gpu makes the console device object at once and its host D3D12 device on the
+title's later calls; what those do on D3DMetal is the next step.
 
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
