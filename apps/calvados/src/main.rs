@@ -1,13 +1,13 @@
-//! vodka-mac: runs an Xbox Series title in a native macOS process.
+//! calvados: runs an Xbox Series title in a native macOS process.
 //!
 //! The title's x86-64 code runs under Rosetta 2. The loader maps the title
 //! and the DLLs it ships (the MSVC runtime, Bink, ...), binds their imports
 //! to host functions implemented on macOS (`host`), runs the DLLs' `DllMain`
 //! and the title's entry point on a thread with a Windows TEB, and reports
-//! the first import the host does not provide yet. See `docs/macos-port.md`.
+//! the first import the host does not provide yet. See `docs/calvados.md`.
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-compile_error!("vodka-mac builds for x86_64-apple-darwin (the title's code is x86-64; it runs under Rosetta 2)");
+compile_error!("calvados builds for x86_64-apple-darwin (the title's code is x86-64; it runs under Rosetta 2)");
 
 mod crash;
 mod host;
@@ -47,17 +47,17 @@ pub fn run_dll_inits() {
             // SAFETY: the DLL's entry point, DllMain(hinst, DLL_PROCESS_ATTACH, NULL).
             let f: extern "win64" fn(usize, u32, usize) -> i32 = unsafe { std::mem::transmute(entry) };
             if f(base, 1, 0) == 0 {
-                eprintln!("vodka-mac: {} refused to initialise (DllMain returned FALSE)", m.name);
+                eprintln!("calvados: {} refused to initialise (DllMain returned FALSE)", m.name);
             }
         }
     }
 }
 
 fn main() -> Result<()> {
-    let path = std::env::args().nth(1).context("usage: vodka-mac <title.exe>")?;
+    let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;
     let path = std::path::PathBuf::from(path);
     progress::start();
-    eprintln!("vodka-mac: loading {}", path.display());
+    eprintln!("calvados: loading {}", path.display());
 
     let exe = modules::load_exe(&path)?;
     thread::init_peb(exe.m.base);
@@ -79,14 +79,14 @@ fn main() -> Result<()> {
         host::implemented()
     );
     progress::stage(progress::LOADED);
-    if std::env::var_os("VODKA_LIST_STUBS").is_some() {
+    if std::env::var_os("CALVADOS_LIST_STUBS").is_some() {
         for n in stubs::names() {
             eprintln!("    stub  {n}");
         }
     }
-    if std::env::var_os("VODKA_LOAD_ONLY").is_some() {
-        eprintln!("vodka-mac: VODKA_LOAD_ONLY set: stopping before any title code runs");
-        progress::panel("VODKA_LOAD_ONLY (nothing run)");
+    if std::env::var_os("CALVADOS_LOAD_ONLY").is_some() {
+        eprintln!("calvados: CALVADOS_LOAD_ONLY set: stopping before any title code runs");
+        progress::panel("CALVADOS_LOAD_ONLY (nothing run)");
         return Ok(());
     }
     crash::install();
@@ -96,7 +96,7 @@ fn main() -> Result<()> {
         exe.m.info.tls.as_ref().map(|t| t.callback_rvas.iter().map(|&r| exe.m.at(r)).collect()).unwrap_or_default();
     let base = exe.m.base;
     let stack = (exe.m.info.stack_reserve as usize).max(64 << 20);
-    eprintln!("vodka-mac: starting the title (entry title+{:#x})", exe.m.info.entry_rva);
+    eprintln!("calvados: starting the title (entry title+{:#x})", exe.m.info.entry_rva);
 
     let runner = std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
         thread::enter();
@@ -112,7 +112,7 @@ fn main() -> Result<()> {
         f()
     })?;
     let code = runner.join().map_err(|_| anyhow::anyhow!("the title thread panicked"))?;
-    eprintln!("vodka-mac: the title's entry point returned {code}");
+    eprintln!("calvados: the title's entry point returned {code}");
     progress::panel(&format!("the title's entry point returning {code}"));
     Ok(())
 }

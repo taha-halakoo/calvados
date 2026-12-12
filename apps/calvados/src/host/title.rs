@@ -1,6 +1,6 @@
 //! What the runtime areas need to know about the title (larp-hle's `runtime::Title`): its id,
 //! store id and local-storage quota from `MicrosoftGame.Config`, and the folder its persistent
-//! local storage lives in (the `S:` drive, `~/Games/vodka-mac/drives/S`).
+//! local storage lives in (the `S:` drive, `~/Games/calvados/drives/S`).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -61,7 +61,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
     crate::modules::by_base(base).map(|m| m.path.clone())
 }
 
-/// A language the user asked for instead of the system's (`VODKA_LANGUAGE`, e.g. `en-US`).
+/// A language the user asked for instead of the system's (`CALVADOS_LANGUAGE`, e.g. `en-US`).
 pub fn game_language_override() -> Option<String> {
-    std::env::var("VODKA_LANGUAGE").ok()
+    std::env::var("CALVADOS_LANGUAGE").ok()
 }

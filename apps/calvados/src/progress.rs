@@ -168,7 +168,7 @@ pub fn panel(stopped_by: &str) {
     let comp = completion();
     let rule = "─".repeat(78);
     eprintln!();
-    eprintln!("── vodka-mac port progress {}", &rule[..rule.len() - 27 * 3]);
+    eprintln!("── calvados port progress {}", &rule[..rule.len() - 27 * 3]);
     eprintln!("   {:<40} {}  {:3}%", "OVERALL", bar(f64::from(overall()) / 100.0), overall());
     for (i, m) in MILESTONES.iter().enumerate() {
         let detail = match i {

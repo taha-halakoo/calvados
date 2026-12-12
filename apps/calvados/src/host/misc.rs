@@ -332,9 +332,9 @@ extern "win64" fn RaiseException(code: u32, _flags: u32, n: u32, args: *const us
     eprintln!();
     if code == 0xE06D_7363 && n >= 3 && !args.is_null() {
         // An MSVC C++ throw: args[1] is the thrown object, args[2] its ThrowInfo.
-        eprintln!("vodka-mac: the title threw a C++ exception (code 0xE06D7363)");
+        eprintln!("calvados: the title threw a C++ exception (code 0xE06D7363)");
     } else {
-        eprintln!("vodka-mac: the title raised exception {code:#010x}");
+        eprintln!("calvados: the title raised exception {code:#010x}");
     }
     eprintln!("           exception dispatch (SEH unwinding) is milestone 3; stopping here.");
     crate::progress::panel(&format!("exception {code:#010x} (no dispatcher yet)"));
@@ -366,7 +366,7 @@ extern "win64" fn CreateWindowExA(
     // SAFETY: an optional NUL-terminated window name.
     let title = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
     let hwnd = WINDOW.fetch_add(0x10, Ordering::Relaxed);
-    eprintln!("vodka-mac: the title made its window \"{title}\" ({w}x{h}) — drawn by the Metal renderer in milestone 5");
+    eprintln!("calvados: the title made its window \"{title}\" ({w}x{h}) — drawn by the Metal renderer in milestone 5");
     hwnd
 }
 

@@ -1,3 +1,24 @@
+# Calvados
+
+**Calvados runs Xbox Series titles natively on macOS: no Wine, no Windows.**
+The title's x86-64 code runs in a native macOS process (Rosetta 2 on Apple
+silicon), the console's system layer is reimplemented in Rust, and Direct3D 12 is
+drawn by Apple's D3DMetal inside the same process. It is a fork of
+[VODKA](https://github.com/skuza-oss/vodka) (itself a fork of `larp`); the macOS
+port lives in [`apps/calvados`](apps/calvados) and its design and progress in
+[`docs/calvados.md`](docs/calvados.md).
+
+Build (on a Mac, Rosetta installed):
+
+```sh
+cargo build --release -p calvados --target x86_64-apple-darwin
+target/x86_64-apple-darwin/release/calvados "/path/to/game/game.exe"
+```
+
+Everything below is the upstream VODKA README (Windows), kept for reference.
+
+---
+
 # VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**

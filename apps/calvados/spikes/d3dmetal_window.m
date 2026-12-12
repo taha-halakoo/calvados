@@ -1,5 +1,5 @@
 // Spike 3: D3DMetal presents D3D12 frames into a real AppKit window through a DXGI swap chain,
-// with no Wine. vodka-mac plays the host: it supplies GFXTOSInterface::Instance and its swap-chain
+// with no Wine. calvados plays the host: it supplies GFXTOSInterface::Instance and its swap-chain
 // callbacks (Itanium C++ objects, SysV calls); D3D12/DXGI themselves are ms_abi.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -109,7 +109,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(200, 200, 960, 540)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-    win.title = @"vodka-mac: D3D12 on D3DMetal, no Wine";
+    win.title = @"calvados: D3D12 on D3DMetal, no Wine";
     view = win.contentView; view.wantsLayer = YES;
     layer = [CAMetalLayer layer]; layer.device = MTLCreateSystemDefaultDevice(); layer.contentsScale = win.backingScaleFactor;
     view.layer = layer; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; [NSApp finishLaunching];

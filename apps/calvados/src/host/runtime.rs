@@ -86,7 +86,7 @@ pub extern "win64" fn add_ref(_: *const Object) -> u32 {
 pub extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
-    eprintln!("vodka-mac: the title called runtime method {:#x} of {area}: not implemented yet", SLOT * 8);
+    eprintln!("calvados: the title called runtime method {:#x} of {area}: not implemented yet", SLOT * 8);
     super::xasync::E_NOTIMPL
 }
 
@@ -158,7 +158,7 @@ extern "win64" fn QueryApiImpl(provider: *const Guid, iid: *const Guid, out: *mu
     let key = format!("{} ({provider} / {iid})", area_name(&provider));
     let mut missing = MISSING.lock().unwrap_or_else(|e| e.into_inner());
     if !missing.contains(&key) {
-        eprintln!("vodka-mac: the title asked the game runtime for {key}: not implemented yet");
+        eprintln!("calvados: the title asked the game runtime for {key}: not implemented yet");
         missing.push(key);
     }
     NOT_SUPPORTED

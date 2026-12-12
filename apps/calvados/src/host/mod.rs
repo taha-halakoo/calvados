@@ -45,7 +45,7 @@ macro_rules! quiet {
 #[macro_export]
 macro_rules! warn {
     ($($t:tt)*) => {
-        eprintln!("vodka-mac: runtime: {}", stringify!($($t)*))
+        eprintln!("calvados: runtime: {}", stringify!($($t)*))
     };
 }
 
@@ -158,7 +158,7 @@ pub fn unix_to_filetime(secs: i64, nanos: u32) -> u64 {
 
 /// Maps a Windows or Xbox path to a host path: the title's drive (`G:`, or a
 /// path inside the title folder) to the title folder, `T:` (temp) and the
-/// persistent drives to `~/Games/vodka-mac/<drive>`, `\` to `/`.
+/// persistent drives to `~/Games/calvados/<drive>`, `\` to `/`.
 pub fn host_path(win: &str) -> std::path::PathBuf {
     let p = win.replace('\\', "/");
     let bytes = p.as_bytes();
@@ -181,8 +181,8 @@ pub fn kernel_pseudo(h: Handle) -> bool {
     h == kernel::CURRENT_PROCESS || h == kernel::CURRENT_THREAD
 }
 
-/// `~/Games/vodka-mac/drives`: where the title's non-title drives (`T:` temp, save data...) live.
+/// `~/Games/calvados/drives`: where the title's non-title drives (`T:` temp, save data...) live.
 pub fn drives_root() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    std::path::Path::new(&home).join("Games/vodka-mac/drives")
+    std::path::Path::new(&home).join("Games/calvados/drives")
 }

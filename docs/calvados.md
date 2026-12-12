@@ -1,10 +1,11 @@
-# vodka-macos: running Xbox Series titles natively on macOS
+# Calvados: running Xbox Series titles natively on macOS
 
-This fork ports vodka (a fork of `larp`) from Windows + Direct3D 12 to macOS +
-Metal, with no Wine, no Windows and no D3DMetal in between. The title's own
+Calvados (apple brandy, after Wine and vodka) ports vodka, a fork of `larp`, from
+Windows + Direct3D 12 to macOS, with no Wine and no Windows. The title's own
 x86-64 code runs in a native macOS process (translated by Rosetta 2 on Apple
-silicon), and everything the title asks of the console is answered by macOS
-code.
+silicon), everything the title asks of the console is answered by macOS code,
+and its Direct3D 12 work is drawn by Apple's D3DMetal running inside the same
+process (see "The renderer" below).
 
 ## Why this is possible at all
 
@@ -13,7 +14,7 @@ stack: it creates its GPU device with `D3D12XboxCreateDevice` (from
 `d3d12_xs.dll`) and submits console command buffers. larp already reimplements
 the Xbox side; what it borrows from Windows is the plumbing underneath:
 
-| Layer | Today (vodka on Windows) | vodka-macos |
+| Layer | Today (vodka on Windows) | Calvados |
 |---|---|---|
 | CPU | the title's x86-64 code, native | the same code under Rosetta 2, in an `x86_64-apple-darwin` process |
 | Loader | `larp-loader` maps the PE with Win32 (`VirtualAlloc`, `VirtualProtect`) | `mmap`/`mprotect` at the image's preferred base |
@@ -69,7 +70,7 @@ The shader translator, the hardest and most valuable part, is portable as is.
 ## The renderer: D3DMetal in-process (spike result, December 2026)
 
 Apple's D3DMetal (`D3DMetal.framework`, the D3D12-on-Metal translator of the Game
-Porting Toolkit, x86-64) runs **inside vodka-mac's own process, without Wine**:
+Porting Toolkit, x86-64) runs **inside calvados's own process, without Wine**:
 
 - The framework imports only Apple frameworks and its shader converter
   (`libmetalirconverter`); everything Wine-specific lives in `libd3dshared`, the
@@ -93,11 +94,11 @@ Porting Toolkit, x86-64) runs **inside vodka-mac's own process, without Wine**:
 ### The host interfaces D3DMetal needs (Itanium C++ objects, SysV calls)
 
 D3DMetal keeps its host in private globals (`GFXTOSInterface::Instance`, `::Monitor`,
-`::Event`, ...), which vodka-mac finds through the image's symbol table and fills
+`::Event`, ...), which calvados finds through the image's symbol table and fills
 directly; `GFXT_Initialize` would demand every interface at once. Each object is
 `{vtable}` with slot 0 `Version()` and slots 1-2 destructors.
 
-| Interface | Version | Slots from 3 | vodka-mac backs it with |
+| Interface | Version | Slots from 3 | calvados backs it with |
 |---|---|---|---|
 | OS (`Instance`) | 1 | 6: `CreateSwapchainInterface(&ver, x)` (others unused at v1) | — |
 | Swapchain | 4 | `InitializeForHWND(hwnd, desc1, D3D12_RESOURCE_DESC&)` (fills Width +0x10, Height +0x18, Format +0x20), `GetViewForHWND`, `GetDrawableForHWND` (`[layer nextDrawable]`), `ResizeWindow`, `ResizeBacking`, `SetFullscreen`, `Present`, `FindBestWindowHWND` | the title window's `CAMetalLayer` |
@@ -107,14 +108,14 @@ directly; `GFXT_Initialize` would demand every interface at once. Each object is
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
 `win64` vtables for larp-gpu on macOS, the window host above moved into
-vodka-mac (AppKit on the main thread, the title on its own thread), and the
+calvados (AppKit on the main thread, the title on its own thread), and the
 pipeline-linking fix in larp's shader translator (vertex outputs padded to what the
 pixel shader reads, matching widths), which D3DMetal needs and which the run under
 Wine showed.
 
 ## Milestones
 
-1. **Loader.** `vodka-mac` (x86_64-apple-darwin) maps the title image at its
+1. **Loader.** `calvados` (x86_64-apple-darwin) maps the title image at its
    preferred base, applies relocations, binds every import to a logging stub,
    sets up the TEB and calls the entry point. Result: a report of how far the
    title gets and which import it needs next.
@@ -137,10 +138,10 @@ Apple silicon):
 
 ```bash
 rustup target add x86_64-apple-darwin
-cargo build -p vodka-mac --target x86_64-apple-darwin --release
+cargo build -p calvados --target x86_64-apple-darwin --release
 ```
 
 ## Legal
 
-vodka-macos is GPL-3.0-or-later like its upstream. It contains no console
+calvados is GPL-3.0-or-later like its upstream. It contains no console
 firmware, keys or game files; you supply a title you own.

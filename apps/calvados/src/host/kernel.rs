@@ -252,7 +252,7 @@ extern "win64" fn GetCommandLineA() -> *const u8 {
 
 extern "win64" fn TerminateProcess(h: Handle, code: u32) -> Bool {
     if h == CURRENT_PROCESS {
-        eprintln!("vodka-mac: the title ended its process (TerminateProcess, code {code:#x})");
+        eprintln!("calvados: the title ended its process (TerminateProcess, code {code:#x})");
         std::process::exit(code as i32);
     }
     FALSE

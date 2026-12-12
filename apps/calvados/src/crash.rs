@@ -22,7 +22,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     };
     crate::host::ucrt::flush_all();
     eprintln!();
-    eprintln!("vodka-mac: {name} in the title");
+    eprintln!("calvados: {name} in the title");
     eprintln!("           at {}  (fault address {:#x}, rsp {:#x})", place(rip), addr, rsp);
     // SAFETY: reading up to 8 return-address candidates from the faulting stack.
     let words = unsafe { std::slice::from_raw_parts(rsp as *const usize, 8) };

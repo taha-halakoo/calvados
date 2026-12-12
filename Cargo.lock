@@ -93,6 +93,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "calvados"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp-deflate",
+ "larp-formats",
+ "larp-pe",
+ "libc",
+ "zlib-rs",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -724,19 +737,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vodka-mac"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "larp-deflate",
- "larp-formats",
- "larp-pe",
- "libc",
- "zlib-rs",
-]
 
 [[package]]
 name = "walkdir"

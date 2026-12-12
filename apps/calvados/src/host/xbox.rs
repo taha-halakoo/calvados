@@ -328,7 +328,7 @@ fn map_pages(address: usize, n: usize, pages: *const usize) -> usize {
     // SAFETY: the caller's array of `n` page numbers.
     for (i, number) in unsafe { std::slice::from_raw_parts(pages, n) }.iter().enumerate() {
         let Some(&(entry, offset)) = p.pages.get(number) else {
-            eprintln!("vodka-mac: XMemMapPhysicalPages: unknown page {number:#x}");
+            eprintln!("calvados: XMemMapPhysicalPages: unknown page {number:#x}");
             return 0;
         };
         let mut at = (address + i * PAGE) as u64;
@@ -349,7 +349,7 @@ fn map_pages(address: usize, n: usize, pages: *const usize) -> usize {
             )
         };
         if r != 0 {
-            eprintln!("vodka-mac: XMemMapPhysicalPages: mapping page {number:#x} at {at:#x} failed ({r})");
+            eprintln!("calvados: XMemMapPhysicalPages: mapping page {number:#x} at {at:#x} failed ({r})");
             return 0;
         }
     }

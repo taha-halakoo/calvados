@@ -284,20 +284,20 @@ extern "win64" fn _c_exit() {}
 extern "win64" fn exit(code: c_int) -> ! {
     run_atexit();
     flush_all();
-    eprintln!("vodka-mac: the title exited (code {code})");
+    eprintln!("calvados: the title exited (code {code})");
     crate::progress::panel(&format!("the title exiting (code {code})"));
     std::process::exit(code)
 }
 
 extern "win64" fn _exit(code: c_int) -> ! {
     flush_all();
-    eprintln!("vodka-mac: the title exited (code {code})");
+    eprintln!("calvados: the title exited (code {code})");
     std::process::exit(code)
 }
 
 fn fail(what: &str) -> ! {
     flush_all();
-    eprintln!("vodka-mac: the title called {what}");
+    eprintln!("calvados: the title called {what}");
     crate::progress::panel(what);
     std::process::exit(5)
 }
@@ -311,7 +311,7 @@ extern "win64" fn terminate() -> ! {
 }
 
 extern "win64" fn _invalid_parameter_noinfo() {
-    eprintln!("vodka-mac: the CRT reported an invalid parameter (continuing)");
+    eprintln!("calvados: the CRT reported an invalid parameter (continuing)");
 }
 
 extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
@@ -1580,7 +1580,7 @@ extern "win64" fn _invoke_watson(_e: usize, _f: usize, _file: usize, _line: u32,
 extern "win64" fn _wassert(msg: *const u16, file: *const u16, line: u32) -> ! {
     // SAFETY: NUL-terminated UTF-16 strings.
     let (m, f) = unsafe { (wstr(msg), wstr(file)) };
-    eprintln!("vodka-mac: assertion failed in the title: {m} ({f}:{line})");
+    eprintln!("calvados: assertion failed in the title: {m} ({f}:{line})");
     std::process::exit(5)
 }
 

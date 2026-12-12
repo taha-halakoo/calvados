@@ -62,7 +62,7 @@ const WSAHOST_NOT_FOUND: u32 = 11001;
 
 extern "win64" fn WSAStartup(version: u16, data: *mut u8) -> c_int {
     if !data.is_null() {
-        let desc = b"vodka-mac Winsock (offline)\0";
+        let desc = b"calvados Winsock (offline)\0";
         // WSADATA (x64): wVersion, wHighVersion, iMaxSockets, iMaxUdpDg, lpVendorInfo, szDescription[257], szSystemStatus[129].
         // SAFETY: the caller's WSADATA (408 bytes).
         unsafe {

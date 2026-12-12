@@ -1,6 +1,6 @@
 //! The Win32 file API and the CRT's low-level file descriptors, on the macOS
 //! file system. Paths go through [`super::host_path`] (`G:` is the title's
-//! folder, other drives live under `~/Games/vodka-mac/drives`).
+//! folder, other drives live under `~/Games/calvados/drives`).
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
