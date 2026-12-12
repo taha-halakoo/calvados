@@ -212,13 +212,18 @@ aborting on DXIL's two-output multiply, which larp-shader no longer emits on mac
 
 **The convert check** (`src/gpu/convert_check.rs`): D3DMetal's converter to Metal
 (`libmetalirconverter`) aborts the whole process on DXIL it does not take, instead of
-failing the one pipeline. Calvados has every shader converted first by a helper process
-(`calvados --convert-check`); one the helper dies on refuses its pipeline
-(`E_INVALIDARG`, which larp-gpu handles like D3DMetal's own refusals) and is kept, with
-the converter's message, in `~/Games/calvados/cache/convert-check/<converter build>/aborts`,
-for a proper fix. Answers are kept there too, so each shader is converted once.
-`CALVADOS_CONVERT_CHECK=0` turns it off; `CALVADOS_CONVERT_CHECK_DIR` moves the folder.
-`calvados --convert-check-test <shader.dxil>...` tries it on files.
+failing the one pipeline. Calvados has every new pipeline made first by a helper process
+(`calvados --convert-check`) on a D3DMetal device of its own, from a copy of the same
+description and root signature: D3DMetal sets converter options per pipeline, so only
+D3DMetal itself shows whether it aborts. A pipeline the helper dies on is refused
+(`E_INVALIDARG`, which larp-gpu handles like D3DMetal's own refusals) and its shaders are
+kept, with the converter's message, in
+`~/Games/calvados/cache/convert-check/<D3DMetal build>/aborts`, for a proper fix. Answers
+are kept there too, so each pipeline is checked once. Catching the abort inside the title's
+process was tried and does not work: the converter holds a lock when it aborts, and the
+next pipeline waits on it for good. `CALVADOS_CONVERT_CHECK=0` turns the check off;
+`CALVADOS_CONVERT_CHECK_DIR` moves the folder. `calvados --convert-check-test <shader.dxil>...`
+tries it on files.
 
 Diagnostics for this loop: `CALVADOS_TRACE=1` (the title's last host calls in a crash
 report), `CALVADOS_LOG=info|debug` (larp-gpu's log), symbolised crash reports,

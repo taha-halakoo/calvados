@@ -9,9 +9,9 @@
 # translates a program with the high-word multiplies, and D3DMetal's converter to
 # Metal (the D3DMetal Calvados loads) converts its DXIL; it aborts on DXIL's
 # two-output multiply, as it did GTA VI. And "convertguard": Calvados' convert check
-# (gpu/convert_check.rs) refuses a pipeline made from DXIL the converter aborts on
-# (tests/dxil/umul.dxil, larp-shader's multiply before the fix) instead of ending the
-# process, and lets the fixed one through.
+# (gpu/convert_check.rs) refuses a pipeline D3DMetal aborts making (tests/dxil/umul.dxil,
+# larp-shader's multiply before the fix) instead of ending the process, from four
+# threads too, and makes the fixed one, with and without a root signature.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 src="$root/apps/calvados/tests/pe"
@@ -58,14 +58,21 @@ metalconvert() {
 convertguard() {
     [ -f "$out/mul_hi.dxil" ] || metalconvert >/dev/null || { echo "  FAIL convertguard: no translated shader"; return 1; }
     rm -rf -- "${out:?}/convert-check"
-    CALVADOS_CONVERT_CHECK_DIR="$out/convert-check" perl -e 'alarm 120; exec @ARGV' "$bin" --convert-check-test \
-        "$root/apps/calvados/tests/dxil/umul.dxil" "$out/mul_hi.dxil" >"$out/convertguard.txt" 2>&1
+    # No root signature: D3DMetal converts when it makes the pipeline, and aborts on umul.dxil.
+    CALVADOS_CONVERT_CHECK_TEST_ROOT=none CALVADOS_CONVERT_CHECK_DIR="$out/convert-check" perl -e 'alarm 300; exec @ARGV' \
+        "$bin" --convert-check-test "$root/apps/calvados/tests/dxil/umul.dxil" "$out/mul_hi.dxil" >"$out/convertguard.txt" 2>&1
+    # A root signature: the helper makes it again from its bytes.
+    CALVADOS_CONVERT_CHECK_DIR="$out/convert-check" perl -e 'alarm 300; exec @ARGV' \
+        "$bin" --convert-check-test "$out/mul_hi.dxil" >"$out/convertguard-root.txt" 2>&1
     refused=$(grep -c "umul.dxil: .*(refused)" "$out/convertguard.txt")
     passed=$(grep "mul_hi.dxil: " "$out/convertguard.txt" | grep -vc "(refused)")
-    if [ "$refused" = 2 ] && [ "$passed" = 2 ] && grep -q "the process survived" "$out/convertguard.txt"; then
-        echo "  ok   convertguard: the aborting shader refused (2 ways), the fixed one made, the process survived"
+    if [ "$refused" = 2 ] && [ "$passed" = 2 ] && grep -q "concurrent (4 threads): 12 made, 12 refused" "$out/convertguard.txt" &&
+        grep -q "the process survived" "$out/convertguard.txt" && grep -q "root signature: made" "$out/convertguard-root.txt" &&
+        [ "$(grep "mul_hi.dxil: " "$out/convertguard-root.txt" | grep -c "hr=0x00000000")" = 2 ] &&
+        grep -q "the process survived" "$out/convertguard-root.txt"; then
+        echo "  ok   convertguard: the aborting pipeline refused (2 ways, 4 threads), the fixed one made, also with a root signature"
     else
-        echo "  FAIL convertguard (output: $out/convertguard.txt)"; return 1
+        echo "  FAIL convertguard (output: $out/convertguard.txt, $out/convertguard-root.txt)"; return 1
     fi
 }
 

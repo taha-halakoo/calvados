@@ -3,122 +3,451 @@
 //! pipeline, and the converter aborts the process on DXIL it does not take (DXIL's
 //! two-output multiply did, for GTA VI) instead of failing that pipeline.
 //!
-//! Every shader a pipeline is made from is converted first by a helper process (this
-//! executable, `--convert-check`), as D3DMetal would convert it. When the helper dies
-//! on it, the pipeline is refused with `E_INVALIDARG`, as D3DMetal refuses a pipeline
-//! it cannot make, and the shader is kept in `~/Games/calvados/cache/convert-check`
-//! with the converter's message. Answers are kept there too, by the converter's build,
-//! so a shader is converted once (`CALVADOS_CONVERT_CHECK_DIR` names another folder).
-//! `CALVADOS_CONVERT_CHECK=0` turns the guard off.
+//! Every pipeline is first made by a helper process (this executable,
+//! `--convert-check`) on a D3DMetal device of its own, from a copy of the same
+//! description: its shaders, input layout, stream output and states, and its root
+//! signature (recreated from the bytes it was made from, which the device's
+//! `CreateRootSignature` keeps). D3DMetal sets converter options per pipeline (geometry
+//! emulation, vertex input, topology), so only D3DMetal itself shows whether it aborts.
+//! When the helper dies on a pipeline, the title's is refused with `E_INVALIDARG`, as
+//! D3DMetal refuses a pipeline it cannot make, and its shaders are kept, with the
+//! converter's message, in `~/Games/calvados/cache/convert-check/<converter build>/aborts`.
+//! Answers are kept there too, so a pipeline is checked once
+//! (`CALVADOS_CONVERT_CHECK_DIR` names another folder). `CALVADOS_CONVERT_CHECK=0` turns
+//! the guard off.
 //!
-//! The device's pipeline methods (`CreateGraphicsPipelineState`,
-//! `CreateComputePipelineState`, `ID3D12Device2::CreatePipelineState`) are wrapped in
-//! a copy of its method table given to that device alone; D3DMetal is not changed. The
-//! copy takes the words around the table too ([`BEFORE`], [`AFTER`]): D3DMetal's devices
-//! use C++ virtual inheritance, whose thunks read offsets stored before the table.
+//! Recovering inside the title's process does not work: the converter holds a lock
+//! when it aborts, and the next pipeline waits on it for good.
+//!
+//! The device's methods are wrapped in a copy of its method table given to that device
+//! alone; D3DMetal is not changed. The copy takes the words around the table too
+//! ([`BEFORE`], [`AFTER`]): D3DMetal's devices use C++ virtual inheritance, whose thunks
+//! read offsets stored before the table.
 
 use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+use std::ffi::{CStr, c_void};
 use std::io::{Read, Write};
+use std::mem::offset_of;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use calvados_windows::Win32::Graphics::Direct3D12::*;
 use calvados_windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
-/// The helper's answers: converted, or refused by the converter as an error (which
-/// D3DMetal reports and handles itself).
-const CONVERTED: u8 = 1;
+/// The helper's answers: made, or refused as an error (which D3DMetal reports and the
+/// title's call then gets itself).
+const MADE: u8 = 1;
 const REFUSED: u8 = 2;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
-/// How long one conversion may take before the helper is taken as stuck (and the
-/// shader passed, unchecked).
-const TIMEOUT_MS: i32 = 120_000;
+/// How long one pipeline may take before the helper is taken as stuck (and the
+/// pipeline passed, unchecked).
+const TIMEOUT_MS: i32 = 180_000;
+
+const KIND_GRAPHICS: u8 = 1;
+const KIND_COMPUTE: u8 = 2;
+const KIND_STREAM: u8 = 3;
+
+const SLOT_GRAPHICS: usize = 10;
+const SLOT_COMPUTE: usize = 11;
+const SLOT_ROOT_SIGNATURE: usize = 16;
+const SLOT_STREAM: usize = 47; // ID3D12Device2::CreatePipelineState
+
+// ---- a pipeline, packed for the helper ----
+
+/// A pipeline description and all it points to in one buffer: pointer fields hold an
+/// offset into it plus one (0: null), listed in `ptrs`; root signature fields are
+/// listed in `roots` with the bytes to make them from (the field itself 0).
+#[derive(Default)]
+struct Pack {
+    data: Vec<u8>,
+    ptrs: Vec<u64>,
+    roots: Vec<(u64, u64, u64)>,
+    /// The shaders, for keeping when the pipeline aborts.
+    shaders: Vec<(u64, u64)>,
+}
+
+impl Pack {
+    fn put(&mut self, bytes: &[u8]) -> usize {
+        let at = self.data.len().next_multiple_of(16);
+        self.data.resize(at, 0);
+        self.data.extend_from_slice(bytes);
+        at
+    }
+
+    fn word(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.data[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    fn u32_at(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.data[at..at + 4].try_into().expect("4 bytes"))
+    }
+
+    fn set_word(&mut self, at: usize, v: u64) {
+        self.data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Points the pointer field at `at` to `target` in the buffer (or null).
+    fn point(&mut self, at: usize, target: Option<usize>) {
+        match target {
+            Some(t) => {
+                self.set_word(at, t as u64 + 1);
+                self.ptrs.push(at as u64);
+            }
+            None => self.set_word(at, 0),
+        }
+    }
+
+    /// The `len` bytes the title's pointer field at `at` points to, copied in.
+    fn follow(&mut self, at: usize, len: usize) {
+        let p = self.word(at) as usize;
+        if p == 0 || len == 0 {
+            self.point(at, None);
+            return;
+        }
+        // SAFETY: the title's description points at `len` live bytes there.
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+        let t = self.put(&bytes);
+        self.point(at, Some(t));
+    }
+
+    /// The NUL-terminated string the pointer field at `at` points to, copied in.
+    fn string(&mut self, at: usize) {
+        let p = self.word(at) as usize;
+        if p == 0 {
+            return;
+        }
+        // SAFETY: the title's NUL-terminated name.
+        let s = unsafe { CStr::from_ptr(p as *const i8) }.to_bytes_with_nul().to_vec();
+        let t = self.put(&s);
+        self.point(at, Some(t));
+    }
+
+    fn bytecode(&mut self, at: usize) {
+        let len = self.word(at + offset_of!(D3D12_SHADER_BYTECODE, BytecodeLength)) as usize;
+        self.follow(at + offset_of!(D3D12_SHADER_BYTECODE, pShaderBytecode), len);
+        let p = self.word(at + offset_of!(D3D12_SHADER_BYTECODE, pShaderBytecode));
+        if p != 0 {
+            self.shaders.push((p - 1, len as u64));
+        }
+    }
+
+    /// The root signature field at `at`: false when its bytes are not known.
+    fn root(&mut self, at: usize) -> bool {
+        let p = self.word(at) as usize;
+        if p == 0 {
+            return true;
+        }
+        let Some(blob) = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&p).cloned() else {
+            return false;
+        };
+        let t = self.put(&blob);
+        self.roots.push((at as u64, t as u64, blob.len() as u64));
+        self.set_word(at, 0);
+        true
+    }
+
+    fn input_layout(&mut self, at: usize) {
+        type E = D3D12_INPUT_ELEMENT_DESC;
+        let n = self.u32_at(at + offset_of!(D3D12_INPUT_LAYOUT_DESC, NumElements)) as usize;
+        let field = at + offset_of!(D3D12_INPUT_LAYOUT_DESC, pInputElementDescs);
+        self.follow(field, n * size_of::<E>());
+        let arr = self.word(field) as usize;
+        if arr != 0 {
+            for i in 0..n {
+                self.string(arr - 1 + i * size_of::<E>() + offset_of!(E, SemanticName));
+            }
+        }
+    }
+
+    fn stream_output(&mut self, at: usize) {
+        type S = D3D12_STREAM_OUTPUT_DESC;
+        type E = D3D12_SO_DECLARATION_ENTRY;
+        let n = self.u32_at(at + offset_of!(S, NumEntries)) as usize;
+        let strides = self.u32_at(at + offset_of!(S, NumStrides)) as usize;
+        let field = at + offset_of!(S, pSODeclaration);
+        self.follow(field, n * size_of::<E>());
+        let arr = self.word(field) as usize;
+        if arr != 0 {
+            for i in 0..n {
+                self.string(arr - 1 + i * size_of::<E>() + offset_of!(E, SemanticName));
+            }
+        }
+        self.follow(at + offset_of!(S, pBufferStrides), strides * 4);
+    }
+
+    fn view_instancing(&mut self, at: usize) {
+        type V = D3D12_VIEW_INSTANCING_DESC;
+        let n = self.u32_at(at + offset_of!(V, ViewInstanceCount)) as usize;
+        self.follow(at + offset_of!(V, pViewInstanceLocations), n * size_of::<D3D12_VIEW_INSTANCE_LOCATION>());
+    }
+
+    /// A cached pipeline is the title's process's own: left out.
+    fn uncached(&mut self, at: usize) {
+        self.set_word(at + offset_of!(D3D12_CACHED_PIPELINE_STATE, pCachedBlob), 0);
+        self.set_word(at + offset_of!(D3D12_CACHED_PIPELINE_STATE, CachedBlobSizeInBytes), 0);
+    }
+
+    /// The message for the helper: kind, the description's place, the lists, the buffer.
+    fn message(&self, kind: u8, desc: usize) -> Vec<u8> {
+        let mut m = vec![kind];
+        for v in [desc as u32, self.ptrs.len() as u32, self.roots.len() as u32, self.data.len() as u32] {
+            m.extend(v.to_le_bytes());
+        }
+        for p in &self.ptrs {
+            m.extend(p.to_le_bytes());
+        }
+        for (a, b, c) in &self.roots {
+            for v in [a, b, c] {
+                m.extend(v.to_le_bytes());
+            }
+        }
+        m.extend(&self.data);
+        m
+    }
+}
+
+fn as_bytes<T>(v: &T) -> &[u8] {
+    // SAFETY: the plain bytes of a description the caller holds.
+    unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }
+}
+
+fn pack_graphics(d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Option<(Pack, usize)> {
+    type G = D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+    let mut p = Pack::default();
+    let b = p.put(as_bytes(d));
+    if !p.root(b + offset_of!(G, pRootSignature)) {
+        return None;
+    }
+    for f in [offset_of!(G, VS), offset_of!(G, PS), offset_of!(G, DS), offset_of!(G, HS), offset_of!(G, GS)] {
+        p.bytecode(b + f);
+    }
+    p.stream_output(b + offset_of!(G, StreamOutput));
+    p.input_layout(b + offset_of!(G, InputLayout));
+    p.uncached(b + offset_of!(G, CachedPSO));
+    Some((p, b))
+}
+
+fn pack_compute(d: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Option<(Pack, usize)> {
+    type C = D3D12_COMPUTE_PIPELINE_STATE_DESC;
+    let mut p = Pack::default();
+    let b = p.put(as_bytes(d));
+    if !p.root(b + offset_of!(C, pRootSignature)) {
+        return None;
+    }
+    p.bytecode(b + offset_of!(C, CS));
+    p.uncached(b + offset_of!(C, CachedPSO));
+    Some((p, b))
+}
+
+/// The size and alignment of a stream subobject's description, by its type.
+fn inner(t: i32) -> Option<(usize, usize)> {
+    use std::mem::{align_of as a, size_of as s};
+    macro_rules! of {
+        ($t:ty) => {
+            Some((s::<$t>(), a::<$t>()))
+        };
+    }
+    match D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(t) {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => of!(*mut c_void),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => of!(D3D12_SHADER_BYTECODE),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => of!(D3D12_STREAM_OUTPUT_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => of!(D3D12_BLEND_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK => of!(u32),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => of!(D3D12_RASTERIZER_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 => of!(D3D12_RASTERIZER_DESC1),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 => of!(D3D12_RASTERIZER_DESC2),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => of!(D3D12_DEPTH_STENCIL_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => of!(D3D12_DEPTH_STENCIL_DESC1),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 => of!(D3D12_DEPTH_STENCIL_DESC2),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => of!(D3D12_INPUT_LAYOUT_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => of!(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => of!(D3D12_PRIMITIVE_TOPOLOGY_TYPE),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => of!(D3D12_RT_FORMAT_ARRAY),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => of!(DXGI_FORMAT),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => of!(DXGI_SAMPLE_DESC),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO => of!(D3D12_CACHED_PIPELINE_STATE),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => of!(D3D12_PIPELINE_STATE_FLAGS),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => of!(D3D12_VIEW_INSTANCING_DESC),
+        _ => None,
+    }
+}
+
+/// A pipeline stream: subobjects pointer-aligned, each a type and its description at
+/// the description's alignment. None for a type not known here (passed unchecked).
+fn pack_stream(d: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Option<(Pack, usize)> {
+    let src = d.pPipelineStateSubobjectStream as *const u8;
+    if src.is_null() || d.SizeInBytes == 0 {
+        return None;
+    }
+    let mut p = Pack::default();
+    // SAFETY: the stream the caller sized.
+    let s = p.put(unsafe { std::slice::from_raw_parts(src, d.SizeInBytes) });
+    let mut at = 0usize;
+    while at + 4 <= d.SizeInBytes {
+        let t = p.u32_at(s + at) as i32;
+        let (size, align) = inner(t)?;
+        let o = s + at + 4usize.next_multiple_of(align);
+        if o + size > s + d.SizeInBytes {
+            return None;
+        }
+        match D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(t) {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => {
+                if !p.root(o) {
+                    return None;
+                }
+            }
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
+            | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => p.bytecode(o),
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => p.input_layout(o),
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => p.stream_output(o),
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => p.view_instancing(o),
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO => p.uncached(o),
+            _ => {}
+        }
+        at += (o - s - at + size).next_multiple_of(8);
+    }
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: d.SizeInBytes, pPipelineStateSubobjectStream: std::ptr::null_mut() };
+    let b = p.put(as_bytes(&desc));
+    p.point(b + offset_of!(D3D12_PIPELINE_STATE_STREAM_DESC, pPipelineStateSubobjectStream), Some(s));
+    Some((p, b))
+}
 
 // ---- the helper process ----
 
-type IrCreate = unsafe extern "C" fn() -> *mut c_void;
-type IrFromDxil = unsafe extern "C" fn(*const u8, usize, i32) -> *mut c_void;
-type IrCompile = unsafe extern "C" fn(*mut c_void, *const i8, *const c_void, *mut *mut c_void) -> *mut c_void;
-type IrDestroy = unsafe extern "C" fn(*mut c_void);
-
-/// `calvados --convert-check <libmetalirconverter.dylib>`: converts each shader read
-/// from stdin (a u32 length, then the DXIL container) and answers one byte on stdout. A
-/// shader the converter aborts on ends this process, which is the answer. The
-/// converter prints its fatal message on stdout, so the answers keep stdout's pipe for
-/// themselves and stdout becomes stderr (the helper's log).
-pub fn serve(lib: &str) -> ! {
+/// `calvados --convert-check <D3DMetal>`: makes each pipeline read from stdin (a u32
+/// length, then a [`Pack::message`]) on a D3DMetal device of its own and answers one
+/// byte on stdout. A pipeline whose making aborts ends this process, which is the
+/// answer. D3DMetal's converter prints its fatal message on stdout, so the answers keep
+/// stdout's pipe for themselves and stdout becomes stderr (the helper's log).
+pub fn serve(d3dmetal: &str) -> ! {
     use std::os::fd::FromRawFd;
     // SAFETY: duplicating this process's own standard descriptors.
-    let answers = unsafe {
+    let mut answers = unsafe {
         let fd = libc::dup(1);
         libc::dup2(2, 1);
         std::fs::File::from_raw_fd(fd)
     };
-    let symbols = (|| {
-        let c = CString::new(lib).ok()?;
-        // SAFETY: loading Apple's converter library.
-        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if h.is_null() {
-            return None;
+    // SAFETY: set before any other thread of this process exists.
+    unsafe { std::env::set_var("CALVADOS_D3DMETAL", d3dmetal) };
+    let d = match super::d3dmetal::get() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("calvados: convert check helper: {e}");
+            std::process::exit(3);
         }
-        let sym = |n: &str| {
-            let n = CString::new(n).ok()?;
-            // SAFETY: a lookup in the handle just opened.
-            let p = unsafe { libc::dlsym(h, n.as_ptr()) };
-            (!p.is_null()).then_some(p)
-        };
-        // SAFETY: the converter's C API (metal_irconverter.h) has these signatures.
-        unsafe {
-            Some((
-                std::mem::transmute::<*mut c_void, IrCreate>(sym("IRCompilerCreate")?),
-                std::mem::transmute::<*mut c_void, IrFromDxil>(sym("IRObjectCreateFromDXIL")?),
-                std::mem::transmute::<*mut c_void, IrCompile>(sym("IRCompilerAllocCompileAndLink")?),
-                std::mem::transmute::<*mut c_void, IrDestroy>(sym("IRObjectDestroy")?),
-                std::mem::transmute::<*mut c_void, IrDestroy>(sym("IRErrorDestroy")?),
-            ))
-        }
-    })();
-    let Some((create, from_dxil, compile, destroy, destroy_error)) = symbols else {
-        eprintln!("calvados: convert check: {lib} has no converter API");
-        std::process::exit(3);
     };
-    // SAFETY: a new compiler, used by this thread alone.
-    let compiler = unsafe { create() };
-    let (mut input, mut output) = (std::io::stdin().lock(), answers);
+    let (mut device, mut two) = (0usize, 0usize);
+    // SAFETY: D3DMetal's export and the device's QueryInterface (win64), out pointers ours.
+    unsafe {
+        let Some(create) = d.sym("D3D12CreateDevice") else { std::process::exit(3) };
+        let create: extern "win64" fn(usize, u32, usize, *mut usize) -> i32 = std::mem::transmute(create);
+        if create(0, 0xc000, d.iid("IID_ID3D12Device"), &mut device) < 0 || device == 0 {
+            eprintln!("calvados: convert check helper: no D3DMetal device");
+            std::process::exit(3);
+        }
+        let qi: extern "win64" fn(usize, usize, *mut usize) -> i32 = std::mem::transmute(super::d3dmetal::method(device, 0));
+        qi(device, d.iid("IID_ID3D12Device2"), &mut two);
+    }
+    let mut roots: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut input = std::io::stdin().lock();
     loop {
         let mut len = [0u8; 4];
         if input.read_exact(&mut len).is_err() {
             std::process::exit(0);
         }
-        let mut dxil = vec![0u8; u32::from_le_bytes(len) as usize];
-        if input.read_exact(&mut dxil).is_err() {
+        let mut m = vec![0u8; u32::from_le_bytes(len) as usize];
+        if input.read_exact(&mut m).is_err() {
             std::process::exit(0);
         }
-        // SAFETY: the container read above outlives the object (not owned: 0).
-        let answer = unsafe {
-            let object = from_dxil(dxil.as_ptr(), dxil.len(), 0);
-            if object.is_null() {
-                REFUSED
-            } else {
-                let mut error = std::ptr::null_mut();
-                let out = compile(compiler, std::ptr::null(), object, &mut error);
-                if !error.is_null() {
-                    destroy_error(error);
-                }
-                if !out.is_null() {
-                    destroy(out);
-                }
-                destroy(object);
-                if out.is_null() { REFUSED } else { CONVERTED }
-            }
-        };
-        if output.write_all(&[answer]).and_then(|()| output.flush()).is_err() {
+        let answer = make(d, device, two, &m, &mut roots);
+        if answers.write_all(&[answer]).and_then(|()| answers.flush()).is_err() {
             std::process::exit(0);
         }
     }
+}
+
+/// Makes the pipeline of message `m` on `device` (`two`: its ID3D12Device2).
+fn make(d: &super::d3dmetal::D3dMetal, device: usize, two: usize, m: &[u8], roots: &mut HashMap<[u8; 32], usize>) -> u8 {
+    let u32_at = |at: usize| u32::from_le_bytes(m[at..at + 4].try_into().expect("4 bytes")) as usize;
+    let u64_at = |at: usize| u64::from_le_bytes(m[at..at + 8].try_into().expect("8 bytes")) as usize;
+    let kind = m[0];
+    let (desc, nptr, nroot, size) = (u32_at(1), u32_at(5), u32_at(9), u32_at(13));
+    let lists = 17;
+    let data = lists + nptr * 8 + nroot * 24;
+    // The buffer, 16-aligned, its pointer fields made pointers again.
+    let mut buf = vec![0u128; size.div_ceil(16)];
+    let base = buf.as_mut_ptr() as usize;
+    // SAFETY: `size` bytes into a buffer at least that long.
+    unsafe { std::ptr::copy_nonoverlapping(m[data..].as_ptr(), base as *mut u8, size) };
+    let write = |at: usize, v: usize| {
+        // SAFETY: a pointer field inside the buffer.
+        unsafe { ((base + at) as *mut usize).write_unaligned(v) }
+    };
+    for i in 0..nptr {
+        let at = u64_at(lists + i * 8);
+        // SAFETY: as above.
+        let v = unsafe { ((base + at) as *const usize).read_unaligned() };
+        if v != 0 {
+            write(at, base + v - 1);
+        }
+    }
+    for i in 0..nroot {
+        let e = lists + nptr * 8 + i * 24;
+        let (at, off, len) = (u64_at(e), u64_at(e + 8), u64_at(e + 16));
+        // SAFETY: the root signature's bytes inside the buffer.
+        let blob = unsafe { std::slice::from_raw_parts((base + off) as *const u8, len) };
+        let key = *blake3::hash(blob).as_bytes();
+        let rs = *roots.entry(key).or_insert_with(|| {
+            let mut rs = 0usize;
+            // SAFETY: CreateRootSignature (slot 16) with the bytes and an out pointer.
+            unsafe {
+                let f: extern "win64" fn(usize, u32, *const u8, usize, usize, *mut usize) -> i32 =
+                    std::mem::transmute(super::d3dmetal::method(device, SLOT_ROOT_SIGNATURE));
+                f(device, 0, blob.as_ptr(), blob.len(), d.iid("IID_ID3D12RootSignature"), &mut rs);
+            }
+            rs
+        });
+        if rs == 0 {
+            return REFUSED;
+        }
+        write(at, rs);
+    }
+    let (object, slot) = match kind {
+        KIND_GRAPHICS => (device, SLOT_GRAPHICS),
+        KIND_COMPUTE => (device, SLOT_COMPUTE),
+        KIND_STREAM if two != 0 => (two, SLOT_STREAM),
+        _ => return REFUSED,
+    };
+    let mut pso = 0usize;
+    // SAFETY: D3DMetal's pipeline method on a description inside the buffer.
+    let hr = unsafe {
+        let f: extern "win64" fn(usize, usize, usize, *mut usize) -> i32 = std::mem::transmute(super::d3dmetal::method(object, slot));
+        f(object, base + desc, d.iid("IID_ID3D12PipelineState"), &mut pso)
+    };
+    if pso != 0 {
+        // SAFETY: Release (slot 2) of the pipeline just made.
+        unsafe {
+            let release: extern "win64" fn(usize) -> u32 = std::mem::transmute(super::d3dmetal::method(pso, 2));
+            release(pso);
+        }
+    }
+    drop(buf);
+    if hr >= 0 { MADE } else { REFUSED }
 }
 
 // ---- the pool of helpers ----
@@ -131,8 +460,8 @@ struct Helper {
 }
 
 struct Guard {
-    lib: PathBuf,
-    /// The converter build's folder: `ok/<hash>` and `aborts/<hash>.dxil` (and `.txt`).
+    d3dmetal: PathBuf,
+    /// The converter build's folder: `ok/<hash>` and `aborts/<hash>-<n>.dxil` (and `.txt`).
     dir: PathBuf,
     idle: Mutex<Vec<Helper>>,
     known: Mutex<HashMap<[u8; 32], bool>>,
@@ -140,6 +469,9 @@ struct Guard {
 }
 
 static GUARD: OnceLock<Option<Guard>> = OnceLock::new();
+
+/// The bytes each root signature of the device was made from, by its pointer.
+static ROOTS: std::sync::LazyLock<Mutex<HashMap<usize, Arc<[u8]>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn guard() -> Option<&'static Guard> {
     GUARD.get().and_then(Option::as_ref)
@@ -156,13 +488,15 @@ fn start(d3dmetal: &Path) -> Option<Guard> {
         .iter()
         .map(|at| framework.join(at))
         .find(|p| p.exists())?;
-    // The converter's build: its path, size and time.
-    let meta = std::fs::metadata(&lib).ok()?;
+    // The build of D3DMetal and its converter: their paths, sizes and times.
     let mut h = blake3::Hasher::new();
-    h.update(lib.as_os_str().as_encoded_bytes());
-    h.update(&meta.len().to_le_bytes());
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    h.update(&mtime.to_le_bytes());
+    for f in [d3dmetal, lib.as_path()] {
+        let meta = std::fs::metadata(f).ok()?;
+        h.update(f.as_os_str().as_encoded_bytes());
+        h.update(&meta.len().to_le_bytes());
+        let t = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        h.update(&t.to_le_bytes());
+    }
     let build = h.finalize().to_hex();
     let root = match std::env::var_os("CALVADOS_CONVERT_CHECK_DIR") {
         Some(d) => PathBuf::from(d),
@@ -172,7 +506,7 @@ fn start(d3dmetal: &Path) -> Option<Guard> {
     std::fs::create_dir_all(dir.join("ok")).ok()?;
     std::fs::create_dir_all(dir.join("aborts")).ok()?;
     Some(Guard {
-        lib,
+        d3dmetal: d3dmetal.to_owned(),
         dir,
         idle: Mutex::new(Vec::new()),
         known: Mutex::new(HashMap::new()),
@@ -187,7 +521,7 @@ impl Guard {
         let err = std::fs::File::create(&log).ok()?;
         let mut child = Command::new(std::env::current_exe().ok()?)
             .arg("--convert-check")
-            .arg(&self.lib)
+            .arg(&self.d3dmetal)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(err)
@@ -196,20 +530,22 @@ impl Guard {
         Some(Helper { stdin: child.stdin.take()?, stdout: child.stdout.take()?, child, log })
     }
 
-    /// Whether D3DMetal's converter takes `dxil` without aborting.
-    fn converts(&self, dxil: &[u8]) -> bool {
-        let hash = *blake3::hash(dxil).as_bytes();
+    /// Whether D3DMetal makes the pipeline packed in `p` without aborting.
+    fn makes(&self, kind: u8, p: &Pack, desc: usize) -> bool {
+        let m = p.message(kind, desc);
+        let hash = *blake3::hash(&m).as_bytes();
         if let Some(&ok) = self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&hash) {
             return ok;
         }
         let hex = blake3::Hash::from(hash).to_hex();
-        let (ok_mark, kept) = (self.dir.join("ok").join(hex.as_str()), self.dir.join("aborts").join(format!("{hex}.dxil")));
+        let ok_mark = self.dir.join("ok").join(hex.as_str());
+        let bad_mark = self.dir.join("aborts").join(format!("{hex}.txt"));
         let answer = if ok_mark.exists() {
             Some(true)
-        } else if kept.exists() {
+        } else if bad_mark.exists() {
             Some(false)
         } else {
-            self.ask(dxil, &hex, &ok_mark, &kept)
+            self.ask(&m, p, &ok_mark, &bad_mark, &hex)
         };
         match answer {
             Some(ok) => {
@@ -220,43 +556,47 @@ impl Guard {
         }
     }
 
-    fn ask(&self, dxil: &[u8], hex: &str, ok_mark: &Path, kept: &Path) -> Option<bool> {
+    fn ask(&self, m: &[u8], p: &Pack, ok_mark: &Path, bad_mark: &Path, hex: &str) -> Option<bool> {
         let taken = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut h = taken.or_else(|| self.spawn())?;
         let sent = h
             .stdin
-            .write_all(&(dxil.len() as u32).to_le_bytes())
-            .and_then(|()| h.stdin.write_all(dxil))
+            .write_all(&(m.len() as u32).to_le_bytes())
+            .and_then(|()| h.stdin.write_all(m))
             .and_then(|()| h.stdin.flush());
         let mut byte = [0u8; 1];
         let got = sent.is_ok()
             && ready(&h.stdout, TIMEOUT_MS) == Ready::Yes
             && h.stdout.read_exact(&mut byte).is_ok()
-            && matches!(byte[0], CONVERTED | REFUSED);
+            && matches!(byte[0], MADE | REFUSED);
         if got {
             self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(h);
             let _ = std::fs::File::create(ok_mark);
-            return Some(true); // converted, or refused as an error D3DMetal reports
+            return Some(true);
         }
         if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
-            // Still converting after the timeout: stuck, not aborted.
             let _ = h.child.kill();
             let _ = h.child.wait();
-            eprintln!("calvados: convert check: a shader took over {} s to convert; passed unchecked", TIMEOUT_MS / 1000);
+            eprintln!("calvados: convert check: a pipeline took over {} s to make; passed unchecked", TIMEOUT_MS / 1000);
             return None;
         }
-        // The helper ended on this shader: the converter aborts on it.
+        // The helper ended on this pipeline: D3DMetal aborts making it.
         let status = h.child.wait().map(|s| format!("{s}")).unwrap_or_default();
-        let message = std::fs::read_to_string(&h.log).unwrap_or_default();
-        let message = message.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").trim().to_owned();
-        let _ = std::fs::write(kept, dxil);
-        let _ = std::fs::write(kept.with_extension("txt"), format!("{status}\n{message}\n"));
+        let log = std::fs::read_to_string(&h.log).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+        let message = lines.iter().rev().find(|l| l.contains("Fatal")).or(lines.last()).map_or("", |l| l.trim()).to_owned();
+        for (i, &(off, len)) in p.shaders.iter().enumerate() {
+            let (off, len) = (off as usize, len as usize);
+            if let Some(bytes) = p.data.get(off..off + len) {
+                let _ = std::fs::write(self.dir.join("aborts").join(format!("{hex}-{i}.dxil")), bytes);
+            }
+        }
+        let _ = std::fs::write(bad_mark, format!("{status}\n{message}\n"));
         eprintln!(
-            "calvados: D3DMetal's converter aborts on a shader ({message}); its pipeline is refused instead of the process \
-             ending. Kept: {}",
-            kept.display()
+            "calvados: D3DMetal aborts making a pipeline ({message}); it is refused instead of the process ending. \
+             Its shaders: {}/{hex}-*.dxil",
+            self.dir.join("aborts").display()
         );
-        let _ = hex;
         Some(false)
     }
 }
@@ -282,11 +622,8 @@ fn ready(out: &ChildStdout, ms: i32) -> Ready {
     }
 }
 
-// ---- the device's pipeline methods ----
+// ---- the device's methods ----
 
-const SLOT_GRAPHICS: usize = 10;
-const SLOT_COMPUTE: usize = 11;
-const SLOT_STREAM: usize = 47; // ID3D12Device2::CreatePipelineState
 /// The words copied into a device's own table, around D3DMetal's: before it the C++
 /// offset, type and the offsets its virtual-inheritance thunks read (down to -56 bytes
 /// in D3DMetal), after it every method: ID3D12Device14's 82 and any of D3DMetal's own
@@ -320,8 +657,8 @@ fn original(this: *mut c_void, slot: usize) -> usize {
     unsafe { *((was as *const usize).add(slot)) }
 }
 
-/// Wraps the pipeline methods of `device` (from D3DMetal's `D3D12CreateDevice`),
-/// and of its `ID3D12Device2` when D3DMetal gives that apart.
+/// Wraps the pipeline and root signature methods of `device` (from D3DMetal's
+/// `D3D12CreateDevice`), and of its `ID3D12Device2` when D3DMetal gives that apart.
 pub fn hook(device: usize) {
     let g = GUARD.get_or_init(|| super::d3dmetal::get().ok().and_then(|d| start(&d.path)));
     if g.is_none() || device == 0 {
@@ -364,6 +701,7 @@ pub fn hook(device: usize) {
         };
         words[BEFORE + SLOT_GRAPHICS] = graphics as *const () as usize;
         words[BEFORE + SLOT_COMPUTE] = compute as *const () as usize;
+        words[BEFORE + SLOT_ROOT_SIGNATURE] = root_signature as *const () as usize;
         words[BEFORE + SLOT_STREAM] = stream as *const () as usize;
         let copy: &'static mut [usize] = Box::leak(words.into_boxed_slice());
         let ours = copy.as_ptr() as usize + BEFORE * 8;
@@ -372,20 +710,50 @@ pub fn hook(device: usize) {
         unsafe { (object as *mut usize).write(ours) };
     }
     if let Some(g) = guard() {
-        eprintln!("calvados: convert check on: shaders are converted by a helper before D3DMetal makes a pipeline ({})", g.dir.display());
+        eprintln!(
+            "calvados: convert check on: each new pipeline is made by a helper on D3DMetal first ({})",
+            g.dir.display()
+        );
     }
-}
-
-fn shader_ok(code: &D3D12_SHADER_BYTECODE) -> bool {
-    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
-        return true;
-    }
-    // SAFETY: the caller's bytecode, for the length it gives.
-    let bytes = unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) };
-    guard().is_none_or(|g| g.converts(bytes))
 }
 
 type Create<D> = extern "win64" fn(*mut c_void, *const D, *const c_void, *mut *mut c_void) -> i32;
+
+/// Whether the pipeline may go to D3DMetal: packed and made by a helper first.
+fn allowed(kind: u8, packed: Option<(Pack, usize)>) -> bool {
+    let Some(g) = guard() else { return true };
+    let Some((p, desc)) = packed else {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "calvados: convert check: a pipeline could not be copied for the helper (its root signature or a \
+                 stream part unknown); such pipelines pass unchecked"
+            );
+        }
+        return true;
+    };
+    g.makes(kind, &p, desc)
+}
+
+extern "win64" fn root_signature(
+    this: *mut c_void,
+    node: u32,
+    blob: *const u8,
+    len: usize,
+    iid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: D3DMetal's method of this slot.
+    let f: extern "win64" fn(*mut c_void, u32, *const u8, usize, *const c_void, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(original(this, SLOT_ROOT_SIGNATURE)) };
+    let hr = f(this, node, blob, len, iid, out);
+    if hr >= 0 && !out.is_null() && !blob.is_null() && len > 0 {
+        // SAFETY: the root signature just made, and the bytes it was made from.
+        let (rs, bytes) = unsafe { (*out as usize, std::slice::from_raw_parts(blob, len)) };
+        ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(rs, Arc::from(bytes));
+    }
+    hr
+}
 
 extern "win64" fn graphics(
     this: *mut c_void,
@@ -395,7 +763,7 @@ extern "win64" fn graphics(
 ) -> i32 {
     // SAFETY: the caller's description.
     if let Some(d) = unsafe { desc.as_ref() }
-        && ![&d.VS, &d.PS, &d.DS, &d.HS, &d.GS].into_iter().all(shader_ok)
+        && !allowed(KIND_GRAPHICS, pack_graphics(d))
     {
         return E_INVALIDARG;
     }
@@ -412,7 +780,7 @@ extern "win64" fn compute(
 ) -> i32 {
     // SAFETY: the caller's description.
     if let Some(d) = unsafe { desc.as_ref() }
-        && !shader_ok(&d.CS)
+        && !allowed(KIND_COMPUTE, pack_compute(d))
     {
         return E_INVALIDARG;
     }
@@ -429,7 +797,7 @@ extern "win64" fn stream(
 ) -> i32 {
     // SAFETY: the caller's description and its stream.
     if let Some(d) = unsafe { desc.as_ref() }
-        && !stream_shaders(d).iter().all(shader_ok)
+        && !allowed(KIND_STREAM, pack_stream(d))
     {
         return E_INVALIDARG;
     }
@@ -438,91 +806,14 @@ extern "win64" fn stream(
     f(this, desc, iid, out)
 }
 
-/// The size and alignment of a stream subobject's description, by its type.
-fn inner(t: i32) -> Option<(usize, usize)> {
-    use std::mem::{align_of as a, size_of as s};
-    macro_rules! of {
-        ($t:ty) => {
-            Some((s::<$t>(), a::<$t>()))
-        };
-    }
-    let t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(t);
-    match t {
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE => of!(*mut c_void),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
-        | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => of!(D3D12_SHADER_BYTECODE),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT => of!(D3D12_STREAM_OUTPUT_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => of!(D3D12_BLEND_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK => of!(u32),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => of!(D3D12_RASTERIZER_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1 => of!(D3D12_RASTERIZER_DESC1),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2 => of!(D3D12_RASTERIZER_DESC2),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => of!(D3D12_DEPTH_STENCIL_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => of!(D3D12_DEPTH_STENCIL_DESC1),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 => of!(D3D12_DEPTH_STENCIL_DESC2),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => of!(D3D12_INPUT_LAYOUT_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => of!(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => of!(D3D12_PRIMITIVE_TOPOLOGY_TYPE),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => of!(D3D12_RT_FORMAT_ARRAY),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => of!(DXGI_FORMAT),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => of!(DXGI_SAMPLE_DESC),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO => of!(D3D12_CACHED_PIPELINE_STATE),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS => of!(D3D12_PIPELINE_STATE_FLAGS),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING => of!(D3D12_VIEW_INSTANCING_DESC),
-        _ => None,
-    }
-}
-
-/// The shaders of a pipeline stream: subobjects pointer-aligned, each a type and its
-/// description at the description's alignment. A type not known here ends the walk
-/// (the shaders after it pass unchecked).
-fn stream_shaders(d: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Vec<D3D12_SHADER_BYTECODE> {
-    let base = d.pPipelineStateSubobjectStream as *const u8;
-    let mut shaders = Vec::new();
-    if base.is_null() {
-        return shaders;
-    }
-    let mut at = 0usize;
-    while at + 4 <= d.SizeInBytes {
-        // SAFETY: within the stream the caller sized.
-        let t = unsafe { base.add(at).cast::<i32>().read_unaligned() };
-        let Some((size, align)) = inner(t) else { break };
-        let offset = 4usize.next_multiple_of(align);
-        if at + offset + size > d.SizeInBytes {
-            break;
-        }
-        if size == std::mem::size_of::<D3D12_SHADER_BYTECODE>()
-            && matches!(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(t),
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
-                    | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS
-            )
-        {
-            // SAFETY: a shader subobject's description, within the stream.
-            shaders.push(unsafe { base.add(at + offset).cast::<D3D12_SHADER_BYTECODE>().read_unaligned() });
-        }
-        at += (offset + size).next_multiple_of(8);
-    }
-    shaders
-}
+// ---- the test ----
 
 /// `calvados --convert-check-test <shader.dxil>...`: makes each shader into a compute
-/// pipeline, from a description and from a stream, on a device from Calvados'
-/// `D3D12CreateDevice` (which wraps its methods; `CALVADOS_CONVERT_CHECK=0`: unwrapped),
-/// and prints what creation returned. Reaching the end is the test: the
-/// process was not ended by D3DMetal's converter.
+/// pipeline, from a description and from a stream, with a root signature (or none), on a device
+/// from Calvados' `D3D12CreateDevice` (which wraps its methods;
+/// `CALVADOS_CONVERT_CHECK=0`: unwrapped), then from four threads at once, and prints
+/// what creation returned. Reaching the end is the test: D3DMetal did not end the
+/// process, and nothing waits for good.
 pub fn self_test(files: &[String]) -> i32 {
     let d = match super::d3dmetal::get() {
         Ok(d) => d,
@@ -532,56 +823,133 @@ pub fn self_test(files: &[String]) -> i32 {
         }
     };
     let mut device = 0usize;
-    // SAFETY: D3DMetal's export (win64) with an out pointer, then the device's
-    // CreateComputePipelineState (slot 11) on descriptions pointing at live bytes.
-    unsafe {
-        // The export larp-gpu's own D3D12CreateDevice binds to, which wraps the device.
-        let hr = super::platform::D3D12CreateDevice(0, 0xc000, d.iid("IID_ID3D12Device"), &raw mut device as usize);
-        if (hr as i32) < 0 || device == 0 {
-            eprintln!("calvados: no D3DMetal device");
-            return 2;
+    let hr = super::platform::D3D12CreateDevice(0, 0xc000, d.iid("IID_ID3D12Device"), &raw mut device as usize);
+    if (hr as i32) < 0 || device == 0 {
+        eprintln!("calvados: no D3DMetal device");
+        return 2;
+    }
+    // An empty root signature (version 1.0), through the wrapped CreateRootSignature;
+    // `CALVADOS_CONVERT_CHECK_TEST_ROOT=none`: none. D3DMetal converts a pipeline's shader
+    // when it makes it, unless its root signature leaves the shader's resources out
+    // (as the empty one does this test's): then it gives up before converting.
+    let root = if std::env::var("CALVADOS_CONVERT_CHECK_TEST_ROOT").is_ok_and(|v| v == "none") {
+        println!("root signature: none");
+        0
+    } else {
+        let mut blob = 0usize;
+        let mut rs = 0usize;
+        // SAFETY: D3DMetal's serializer (win64) on an empty description, then the
+        // device's CreateRootSignature (slot 16) on its bytes (ID3DBlob slots 3 and 4).
+        unsafe {
+            let desc = [0u64; 5]; // no parameters, no samplers, no flags
+            if let Some(ser) = d.sym("D3D12SerializeRootSignature") {
+                let ser: extern "win64" fn(*const u64, u32, *mut usize, *mut usize) -> i32 = std::mem::transmute(ser);
+                let mut err = 0usize;
+                if ser(desc.as_ptr(), 1, &mut blob, &mut err) >= 0 && blob != 0 {
+                    let ptr: extern "win64" fn(usize) -> *const u8 = std::mem::transmute(super::d3dmetal::method(blob, 3));
+                    let size: extern "win64" fn(usize) -> usize = std::mem::transmute(super::d3dmetal::method(blob, 4));
+                    let f: extern "win64" fn(usize, u32, *const u8, usize, usize, *mut usize) -> i32 =
+                        std::mem::transmute(super::d3dmetal::method(device, SLOT_ROOT_SIGNATURE));
+                    f(device, 0, ptr(blob), size(blob), d.iid("IID_ID3D12RootSignature"), &mut rs);
+                }
+            }
         }
-        for f in files {
-            let Ok(bytes) = std::fs::read(f) else {
-                eprintln!("calvados: cannot read {f}");
-                return 2;
-            };
+        println!("root signature: {}", if rs != 0 { "made" } else { "none" });
+        rs
+    };
+    let compute_once = |bytes: &[u8]| -> i32 {
+        // SAFETY: the device's CreateComputePipelineState (slot 11) on a description
+        // pointing at live bytes; the root signature field is a borrowed pointer.
+        unsafe {
             let mut desc: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::mem::zeroed();
+            (&raw mut desc.pRootSignature).cast::<usize>().write(root);
             desc.CS = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
             let make: Create<D3D12_COMPUTE_PIPELINE_STATE_DESC> = std::mem::transmute(super::d3dmetal::method(device, SLOT_COMPUTE));
             let mut pso = std::ptr::null_mut();
             let hr = make(device as *mut c_void, &desc, d.iid("IID_ID3D12PipelineState") as *const c_void, &mut pso);
             std::mem::forget(desc);
-            println!("{f}: CreateComputePipelineState hr={:#010x}{}", hr as u32, if hr == E_INVALIDARG { " (refused)" } else { "" });
-            // The same as a pipeline stream (ID3D12Device2::CreatePipelineState), laid out
-            // as larp-gpu lays its streams out: a root signature, then the shader.
-            #[repr(C, align(8))]
-            struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
-            #[repr(C)]
-            struct Stream(Sub<usize>, Sub<D3D12_SHADER_BYTECODE>);
-            let mut st = Stream(
-                Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, 0),
-                Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                }),
-            );
-            let sd = D3D12_PIPELINE_STATE_STREAM_DESC {
-                SizeInBytes: std::mem::size_of::<Stream>(),
-                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut st).cast(),
-            };
+            hr
+        }
+    };
+    let refused = |hr: i32| if hr == E_INVALIDARG { " (refused)" } else { "" };
+    let mut blobs = Vec::new();
+    for f in files {
+        let Ok(bytes) = std::fs::read(f) else {
+            eprintln!("calvados: cannot read {f}");
+            return 2;
+        };
+        let hr = compute_once(&bytes);
+        println!("{f}: CreateComputePipelineState hr={:#010x}{}", hr as u32, refused(hr));
+        // The same as a pipeline stream (ID3D12Device2::CreatePipelineState), laid out as
+        // larp-gpu lays its streams out: a root signature, then the shader.
+        #[repr(C, align(8))]
+        struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+        #[repr(C)]
+        struct Stream(Sub<usize>, Sub<D3D12_SHADER_BYTECODE>);
+        let mut st = Stream(
+            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root),
+            Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            }),
+        );
+        let sd = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: size_of::<Stream>(),
+            pPipelineStateSubobjectStream: std::ptr::from_mut(&mut st).cast(),
+        };
+        // SAFETY: QueryInterface, the stream method (slot 47) and Release on the device.
+        unsafe {
             let qi: extern "win64" fn(usize, usize, *mut usize) -> i32 = std::mem::transmute(super::d3dmetal::method(device, 0));
             let mut two = 0usize;
             if qi(device, d.iid("IID_ID3D12Device2"), &mut two) >= 0 && two != 0 {
                 let make: Create<D3D12_PIPELINE_STATE_STREAM_DESC> = std::mem::transmute(super::d3dmetal::method(two, SLOT_STREAM));
                 let mut pso = std::ptr::null_mut();
                 let hr = make(two as *mut c_void, &sd, d.iid("IID_ID3D12PipelineState") as *const c_void, &mut pso);
-                println!("{f}: CreatePipelineState (stream) hr={:#010x}{}", hr as u32, if hr == E_INVALIDARG { " (refused)" } else { "" });
+                println!("{f}: CreatePipelineState (stream) hr={:#010x}{}", hr as u32, refused(hr));
                 let release: extern "win64" fn(usize) -> u32 = std::mem::transmute(super::d3dmetal::method(two, 2));
                 release(two);
             }
         }
+        blobs.push(bytes);
     }
+    // Every device interface D3DMetal gives, asked for twice: each must come back wrapped.
+    // SAFETY: QueryInterface and Release (slots 0 and 2) on the device.
+    unsafe {
+        let mut unwrapped = 0;
+        for i in 0..=14 {
+            let name = if i == 0 { "IID_ID3D12Device".to_owned() } else { format!("IID_ID3D12Device{i}") };
+            for _ in 0..2 {
+                let qi: extern "win64" fn(usize, usize, *mut usize) -> i32 = std::mem::transmute(super::d3dmetal::method(device, 0));
+                let mut p = 0usize;
+                if qi(device, d.iid(&name), &mut p) < 0 || p == 0 {
+                    continue;
+                }
+                let table = *(p as *const usize);
+                if !TABLES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.0 == table) {
+                    unwrapped += 1;
+                    println!("{name}: {p:#x}, NOT wrapped");
+                }
+                let release: extern "win64" fn(usize) -> u32 = std::mem::transmute(super::d3dmetal::method(p, 2));
+                release(p);
+            }
+        }
+        println!("device interfaces not wrapped: {unwrapped}");
+    }
+    // Pipelines from four threads at once, each file three times.
+    let (made, no) = (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    for bytes in &blobs {
+                        let n = if compute_once(bytes) == E_INVALIDARG { &no } else { &made };
+                        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    println!("concurrent (4 threads): {} made, {} refused", made.into_inner(), no.into_inner());
     // The device's other methods, through its copied table: a command queue (slot 8).
     // SAFETY: CreateCommandQueue with a DIRECT queue description and an out pointer.
     unsafe {
