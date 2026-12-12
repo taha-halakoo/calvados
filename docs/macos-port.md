@@ -59,12 +59,40 @@ The shader translator, the hardest and most valuable part, is portable as is.
 5. **Placeholder memory.** xmem's console memory model needs reserve / commit /
    map-view semantics. On macOS this is `mach_vm_allocate`, `mach_vm_map` of
    memory entries and `mach_vm_protect`, which can express all of it directly.
-6. **GPU.** `larp-shader` already lowers console GCN/RDNA code to DXIL.
+6. **GPU.** (See "The renderer" above: D3DMetal in-process.) `larp-shader` already lowers console GCN/RDNA code to DXIL.
    Apple's Metal Shader Converter (`libmetalirconverter`) turns DXIL into Metal
    IR, so the translator is reused unchanged. The renderer is rewritten on Metal
    with full control of stage linking, so the D3D12-vs-Metal mismatches seen
    through D3DMetal (unwritten interpolants, mismatched widths) are fixed where
    pipelines are built instead of dropping the pipeline.
+
+## The renderer: D3DMetal in-process (spike result, December 2026)
+
+Apple's D3DMetal (`D3DMetal.framework`, the D3D12-on-Metal translator of the Game
+Porting Toolkit, x86-64) runs **inside vodka-mac's own process, without Wine**:
+
+- The framework imports only Apple frameworks and its shader converter
+  (`libmetalirconverter`); everything Wine-specific lives in `libd3dshared`, the
+  adapter Wine loads. `D3DMetal.framework` exports `D3D12CreateDevice`,
+  `CreateDXGIFactory*`, `D3D12SerializeVersionedRootSignature`, IIDs and a host
+  hook, `GFXT_Initialize` (`GFXTOSInterface`: Monitor, Event, Paths, Adapter,
+  Registry, Libraries, Allocations), through which a host supplies windows.
+- Its entry points and **every COM method use the Microsoft x64 convention**
+  (`ms_abi`), so title code, the host (`extern "win64"`) and D3DMetal share one ABI.
+  Struct-returning methods use MSVC's hidden result pointer.
+- `spikes/d3dmetal_device.c`: device, `GetNodeCount`, `CheckFeatureSupport`
+  (Enhanced Barriers supported), command queue.
+- `spikes/d3dmetal_frame.c`: a full frame (allocator, list, RTV heap, committed
+  render target and readback buffer, clear, barrier, `CopyTextureRegion`, fence)
+  renders on the Mac's GPU and reads back the exact clear colour.
+
+So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
+D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
+`win64` vtables for larp-gpu on macOS, the window (an AppKit window and a
+`GFXTOSInterface` host so D3DMetal's swap chain presents into it), and the
+pipeline-linking fix in larp's shader translator (vertex outputs padded to what the
+pixel shader reads, matching widths), which D3DMetal needs and which the run under
+Wine showed.
 
 ## Milestones
 
