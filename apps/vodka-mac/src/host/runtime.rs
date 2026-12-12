@@ -95,7 +95,7 @@ pub type Interface = (Guid, Guid, &'static Object);
 
 /// The areas implemented so far.
 fn interfaces() -> Vec<Interface> {
-    [super::xasync::INTERFACES, super::xuser::INTERFACES, super::xnetworking::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
+    [super::xasync::INTERFACES, super::xuser::INTERFACES, super::xnetworking::INTERFACES, super::xpackage::INTERFACES, super::local_storage::INTERFACES, super::display::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
 }
 
 /// Provider GUIDs (data1) to area names, for the log (from larp-hle).

@@ -241,7 +241,7 @@ extern "win64" fn GetLocaleInfoEx(_name: *const u16, kind: u32, data: *mut u16, 
     emit(&out, data, cap)
 }
 
-extern "win64" fn GetUserDefaultLocaleName(buf: *mut u16, cap: i32) -> i32 {
+pub extern "win64" fn GetUserDefaultLocaleName(buf: *mut u16, cap: i32) -> i32 {
     let out: Vec<u16> = "en-US\0".encode_utf16().collect();
     emit(&out, buf, cap)
 }
