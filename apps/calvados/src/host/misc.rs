@@ -366,7 +366,11 @@ extern "win64" fn CreateWindowExA(
     // SAFETY: an optional NUL-terminated window name.
     let title = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
     let hwnd = WINDOW.fetch_add(0x10, Ordering::Relaxed);
-    eprintln!("calvados: the title made its window \"{title}\" ({w}x{h}) — drawn by the Metal renderer in milestone 5");
+    crate::gpu::create_window(hwnd, w, h);
+    eprintln!(
+        "calvados: the title made its window \"{title}\" ({w}x{h}): opened as \"{}\"",
+        crate::gpu::WINDOW_TITLE
+    );
     hwnd
 }
 

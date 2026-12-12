@@ -105,6 +105,29 @@ directly; `GFXT_Initialize` would demand every interface at once. Each object is
 | Monitor | 2 | `QueryMonitorInfo(i, {u64 handle; u32 hz, w, h, w, h, pad})`, `QueryDisplayMode(mon, devname, mode, {bpp, w, h, hz*1000, 1000})`, `QueryDescription(mon, {top, left, right, bottom, wchar name[32]})`, `ChangeDisplayMode` | the main display (DXGI outputs; without it a swap chain has no containing output) |
 | Event | 3 | `CreateEvent`, `SetEvent`, `ClearEvent`, `PulseEvent`, `CloseEvent`, `CreateSemaphore`, `WaitSemaphore`, `SignalSemaphore`, `CloseSemaphore`, `DuplicateEvent`, `DuplicateSemaphore`, `DispatchFunction(fn, async, data, size)` | host::sync kernel objects (fence `SetEventOnCompletion` and the frame-latency semaphore) |
 
+### Built into Calvados (milestone 5, first half)
+
+- `src/gpu/appkit.m` (built by `build.rs`): AppKit runs on the main thread; the
+  title runs on its own thread. `CreateWindowExA` opens a real window, titled
+  "Calvados" whatever the title calls it, with a `CAMetalLayer` at the title's
+  render size.
+- `src/gpu/d3dmetal.rs`: finds D3DMetal (`CALVADOS_D3DMETAL`, then
+  `~/Games/engines/*`, then the Game Porting Toolkit app), loads it, fills its host
+  globals with the four objects above (events are Calvados' own kernel objects, so a
+  title's event handles work in `SetEventOnCompletion`), and makes the device, queue
+  and DXGI factory.
+- `src/host/d3d12x.rs`: `D3D12XboxCreateDevice` brings all of that up, presents
+  Calvados' first frame (amber) into the title's window through a swap chain, and
+  stops there with the progress panel: the title's own Xbox device comes from
+  larp-gpu, which is next.
+
+Next: build larp-gpu for macOS on D3DMetal. It reaches D3D12 through the `windows`
+crate, whose COM calls are `extern "system"` (SysV on macOS, but D3DMetal is
+`win64`), builds D3D12MA (C++, Windows headers) and uses about fifteen groups of
+Win32 calls (memory, threads, events, module lookup). The plan: a patched `windows`
+crate with `win64` vtables, Win32 calls routed to Calvados' host, and D3D12MA built
+against the D3D12 headers on macOS.
+
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
 `win64` vtables for larp-gpu on macOS, the window host above moved into

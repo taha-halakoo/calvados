@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod d3d12x;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
@@ -68,6 +69,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(net::exports())
             .chain(gameinput::exports())
             .chain(dstorage::exports())
+            .chain(d3d12x::exports())
         {
             t.insert(e.0, e.1);
         }

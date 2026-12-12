@@ -10,6 +10,7 @@
 compile_error!("calvados builds for x86_64-apple-darwin (the title's code is x86-64; it runs under Rosetta 2)");
 
 mod crash;
+mod gpu;
 mod host;
 mod image;
 mod modules;
@@ -98,7 +99,12 @@ fn main() -> Result<()> {
     let stack = (exe.m.info.stack_reserve as usize).max(64 << 20);
     eprintln!("calvados: starting the title (entry title+{:#x})", exe.m.info.entry_rva);
 
-    let runner = std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
+    // AppKit lives on the main thread; the title runs on its own thread and ends the process.
+    gpu::init(|| {
+        eprintln!("calvados: window closed");
+        host::ucrt::flush_all();
+    });
+    std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
         thread::enter();
         run_dll_inits();
         progress::stage(progress::DLLS);
@@ -109,10 +115,11 @@ fn main() -> Result<()> {
         }
         // SAFETY: the title's entry point (an EXE's: no arguments).
         let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(entry) };
-        f()
+        let code = f();
+        eprintln!("calvados: the title's entry point returned {code}");
+        progress::panel(&format!("the title's entry point returning {code}"));
+        host::ucrt::flush_all();
+        std::process::exit(code as i32)
     })?;
-    let code = runner.join().map_err(|_| anyhow::anyhow!("the title thread panicked"))?;
-    eprintln!("calvados: the title's entry point returned {code}");
-    progress::panel(&format!("the title's entry point returning {code}"));
-    Ok(())
+    gpu::run()
 }

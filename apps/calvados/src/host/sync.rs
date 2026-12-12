@@ -480,6 +480,46 @@ pub fn signal_event(h: Handle) {
     SetEvent(h);
 }
 
+// ---- for host code outside the title's calls (D3DMetal's event host) ----
+
+/// A new event.
+pub fn create_event(manual: bool, initial: bool) -> Handle {
+    create(Obj::Event { manual, signaled: initial })
+}
+
+/// Unsignals an event.
+pub fn reset_event(h: Handle) {
+    ResetEvent(h);
+}
+
+/// A new semaphore.
+pub fn create_semaphore(initial: i32, max: i32) -> Handle {
+    create(Obj::Semaphore { count: initial, max: max.max(1) })
+}
+
+/// Releases a semaphore `n` times.
+pub fn release_semaphore(h: Handle, n: i32) -> bool {
+    ReleaseSemaphore(h, n, std::ptr::null_mut()) != 0
+}
+
+/// Waits for one object, as `WaitForSingleObject`.
+pub fn wait(h: Handle, ms: u32) -> u32 {
+    wait_many(&[h], false, ms)
+}
+
+/// A second handle to the object behind `h`, as `DuplicateHandle` (0 if `h` is not one).
+pub fn duplicate(h: Handle) -> Handle {
+    let mut t = table();
+    let Some(&id) = t.handles.get(&h) else { return 0 };
+    if let Some((_, refs)) = t.objs.get_mut(&id) {
+        *refs += 1;
+    }
+    let d = t.next;
+    t.next += 4;
+    t.handles.insert(d, id);
+    d
+}
+
 // ---- time slices ----
 
 extern "win64" fn Sleep(ms: u32) {

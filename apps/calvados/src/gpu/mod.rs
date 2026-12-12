@@ -1,0 +1,112 @@
+//! The title's windows (AppKit, `appkit.m`) and its GPU: Apple's D3DMetal running in this
+//! process ([`d3dmetal`]).
+
+pub mod d3dmetal;
+
+use std::ffi::{CString, c_char, c_void};
+use std::sync::Mutex;
+
+/// What the title's windows are called (the title's own name for them is logged).
+pub const WINDOW_TITLE: &str = "Calvados";
+
+unsafe extern "C" {
+    fn calvados_app_init(on_close: extern "C" fn());
+    fn calvados_app_run();
+    fn calvados_window_create(title: *const c_char, width: i32, height: i32) -> *mut c_void;
+    fn calvados_window_view(w: *mut c_void) -> *mut c_void;
+    fn calvados_window_layer(w: *mut c_void) -> *mut c_void;
+    fn calvados_layer_configure(layer: *mut c_void, format: usize, width: f64, height: f64);
+    fn calvados_layer_size(layer: *mut c_void, width: *mut f64, height: *mut f64);
+    fn calvados_layer_next_drawable(layer: *mut c_void) -> *mut c_void;
+    fn calvados_main_display(width: *mut u32, height: *mut u32, hz: *mut u32);
+    fn calvados_gpu_name(out: *mut c_char, size: usize);
+}
+
+/// A window of the title: its handle (the title's HWND) and the AppKit objects behind it.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub hwnd: usize,
+    pub view: usize,
+    pub layer: usize,
+}
+
+static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+static CLOSE_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+extern "C" fn window_closed() {
+    let hook = *CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f();
+    }
+    std::process::exit(0);
+}
+
+/// Main thread, before the title starts. `on_close` runs when the user closes a title window.
+pub fn init(on_close: fn()) {
+    *CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_close);
+    // SAFETY: called once, on the main thread.
+    unsafe { calvados_app_init(window_closed) };
+}
+
+/// Main thread: AppKit's loop, for the rest of the process.
+pub fn run() -> ! {
+    // SAFETY: on the main thread, after `init`.
+    unsafe { calvados_app_run() };
+    std::process::exit(0)
+}
+
+/// Opens a window for the title's `hwnd`; `width` x `height` is its render size.
+pub fn create_window(hwnd: usize, width: i32, height: i32) -> Window {
+    let title = CString::new(WINDOW_TITLE).expect("no NUL");
+    // SAFETY: a NUL-terminated title; AppKit work happens on the main thread.
+    let w = unsafe { calvados_window_create(title.as_ptr(), width, height) };
+    // SAFETY: `w` is the window just made.
+    let win = unsafe {
+        Window { hwnd, view: calvados_window_view(w) as usize, layer: calvados_window_layer(w) as usize }
+    };
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push(win);
+    win
+}
+
+/// The window for `hwnd` (or the first one, for a handle we did not make).
+pub fn window(hwnd: usize) -> Option<Window> {
+    let ws = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    ws.iter().find(|w| w.hwnd == hwnd).or(ws.first()).copied()
+}
+
+/// Sets a layer's pixel format (MTLPixelFormat, 0 keeps it) and drawable size (0 keeps it).
+pub fn configure_layer(layer: usize, format: usize, width: u32, height: u32) {
+    // SAFETY: a layer from `create_window`.
+    unsafe { calvados_layer_configure(layer as *mut c_void, format, f64::from(width), f64::from(height)) };
+}
+
+/// A layer's drawable size.
+pub fn layer_size(layer: usize) -> (u32, u32) {
+    let (mut w, mut h) = (0.0, 0.0);
+    // SAFETY: a layer from `create_window`; two out values.
+    unsafe { calvados_layer_size(layer as *mut c_void, &mut w, &mut h) };
+    (w as u32, h as u32)
+}
+
+/// The layer's next drawable (+0), or null.
+pub fn next_drawable(layer: usize) -> *mut c_void {
+    // SAFETY: a layer from `create_window`.
+    unsafe { calvados_layer_next_drawable(layer as *mut c_void) }
+}
+
+/// The main display's mode: (width, height, refresh rate in Hz).
+pub fn main_display() -> (u32, u32, u32) {
+    let (mut w, mut h, mut hz) = (0, 0, 0);
+    // SAFETY: three out values.
+    unsafe { calvados_main_display(&mut w, &mut h, &mut hz) };
+    (w, h, hz)
+}
+
+/// The Mac's GPU, by name.
+pub fn gpu_name() -> String {
+    let mut buf = [0 as c_char; 128];
+    // SAFETY: a buffer of its stated size.
+    unsafe { calvados_gpu_name(buf.as_mut_ptr(), buf.len()) };
+    // SAFETY: NUL-terminated by `snprintf`.
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}

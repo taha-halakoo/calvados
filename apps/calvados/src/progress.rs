@@ -26,6 +26,7 @@ pub const DLLS: usize = 1;
 pub const CRT: usize = 2;
 pub const GAME: usize = 3;
 pub const XBOX: usize = 4;
+pub const GPU: usize = 5;
 
 static REACHED: AtomicUsize = AtomicUsize::new(usize::MAX);
 static START: Mutex<Option<Instant>> = Mutex::new(None);
@@ -72,8 +73,8 @@ const MILESTONES: [Milestone; 7] = [
     Milestone { name: "M2 Windows core (kernel, CRT, files)", weight: 15.0 },
     Milestone { name: "M3 exceptions (SEH, C++ throw, unwind)", weight: 10.0 },
     Milestone { name: "M4 Xbox system (xmem, storage)", weight: 15.0 },
-    Milestone { name: "M5 Metal renderer: first frame", weight: 25.0 },
-    Milestone { name: "M6 Metal renderer: the world", weight: 20.0 },
+    Milestone { name: "M5 renderer (D3DMetal): first frame", weight: 25.0 },
+    Milestone { name: "M6 renderer (D3DMetal): the world", weight: 20.0 },
     Milestone { name: "M7 audio and input", weight: 10.0 },
 ];
 
@@ -82,7 +83,7 @@ const NETWORK: usize = usize::MAX;
 /// Imports that are bound to host code which only stands in for now.
 const PLACEHOLDERS: &[&str] = &[
     "RaiseException", "AddVectoredExceptionHandler", "RemoveVectoredExceptionHandler", "SetUnhandledExceptionFilter",
-    "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "signal", "RegisterClassExA", "CreateWindowExA",
+    "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "signal", "RegisterClassExA",
     "DefWindowProcA", "ShowWindow", "PeekMessageA", "DispatchMessageA", "TranslateMessage",
 ];
 
@@ -134,12 +135,21 @@ fn ratio((done, total): (usize, usize)) -> f64 {
     if total == 0 { 0.0 } else { done as f64 / total as f64 }
 }
 
+/// The renderer's steps (milestone 5), and whether each is done.
+const RENDERER: [(&str, bool); 5] = [
+    ("D3DMetal in calvados' process", true),
+    ("window, display and event host for D3DMetal", true),
+    ("larp-gpu built for macOS on D3DMetal", false),
+    ("the title's Xbox D3D12 device", false),
+    ("the title's first frame", false),
+];
+
 /// Completion of each milestone, 0..1.
 fn completion() -> [f64; 7] {
     let (c, _) = counts();
-    // Renderer milestones also need the Metal backend, which does not exist yet:
-    // their imports are only a small part of that work.
-    let renderer_ready = 0.0;
+    // Renderer milestones also need the renderer itself: their imports are only a small
+    // part of that work.
+    let renderer_ready = RENDERER.iter().filter(|s| s.1).count() as f64 / RENDERER.len() as f64;
     [
         1.0,
         ratio(c[1]),
@@ -174,7 +184,11 @@ pub fn panel(stopped_by: &str) {
         let detail = match i {
             0 => "loader works".to_owned(),
             5 => "starts after M5".to_owned(),
-            4 => format!("{}/{} imports; Metal backend not started", c[i].0, c[i].1),
+            4 => {
+                let done = RENDERER.iter().filter(|s| s.1).count();
+                let next = RENDERER.iter().find(|s| !s.1).map_or("done", |s| s.0);
+                format!("{}/{} imports; renderer {done}/{}, next: {next}", c[i].0, c[i].1, RENDERER.len())
+            }
             _ => format!("{}/{} imports", c[i].0, c[i].1),
         };
         eprintln!("   {:<40} {}  {:3}%  {}", m.name, bar(comp[i]), (comp[i] * 100.0).round() as u32, detail);
