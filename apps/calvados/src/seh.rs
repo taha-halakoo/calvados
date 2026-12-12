@@ -1,0 +1,157 @@
+//! Windows exception dispatch for the title (milestone 3, first part: breakpoints).
+//!
+//! Titles assert with `int3`. On Windows that is an exception (STATUS_BREAKPOINT) the
+//! title's own handlers see, and a title's assert handler may log it and go on; under
+//! Calvados it was always fatal. Now a breakpoint in the title's code is dispatched as
+//! Windows does: the signal handler builds a `CONTEXT` and an `EXCEPTION_RECORD` on the
+//! faulting thread's stack and sends the thread to [`dispatch`], which runs the title's
+//! vectored handlers, then its unhandled-exception filter. One that answers
+//! `EXCEPTION_CONTINUE_EXECUTION` resumes the thread from the context it may have
+//! changed; otherwise the crash is reported as before.
+//!
+//! Layouts are Windows x64's: `CONTEXT` (0x4d0 bytes, `FltSave` in `FXSAVE` format, which
+//! is also how macOS saves the float state), `EXCEPTION_RECORD` (0x98).
+
+use std::sync::Mutex;
+
+const CONTEXT_SIZE: usize = 0x4d0;
+const RECORD_SIZE: usize = 0x98;
+/// CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT.
+const CONTEXT_FULL: u32 = 0x0010_001f;
+const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+
+/// Offsets of Windows' x64 `CONTEXT`.
+mod at {
+    pub const FLAGS: usize = 0x30;
+    pub const MXCSR: usize = 0x34;
+    pub const CS: usize = 0x38;
+    pub const SS: usize = 0x42;
+    pub const EFLAGS: usize = 0x44;
+    pub const RAX: usize = 0x78;
+    pub const RSP: usize = 0x98;
+    pub const RIP: usize = 0xf8;
+    pub const FLTSAVE: usize = 0x100;
+}
+
+/// Sends a thread that hit `int3` in the title's code to [`dispatch`]: false when the
+/// breakpoint is not the title's (the caller reports it as a crash).
+pub fn redirect_breakpoint(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc::__darwin_x86_float_state64) -> bool {
+    let at = ss.__rip as usize - 1; // the int3, as Windows reports it
+    if crate::modules::module_at(at).is_none() {
+        return false;
+    }
+    // SAFETY: the byte before the faulting address is the title's mapped code.
+    if unsafe { *(at as *const u8) } != 0xcc {
+        return false;
+    }
+    // On the thread's stack, below what it uses: the context (16-aligned), the record, and
+    // a call frame for `dispatch` (shadow space, a return address of 0).
+    let base = (ss.__rsp as usize - 0x200 - CONTEXT_SIZE - RECORD_SIZE - 0x10) & !0xf;
+    let (ctx, record) = (base, base + CONTEXT_SIZE);
+    // SAFETY: free stack below the thread's stack pointer (Windows code keeps no red zone).
+    unsafe {
+        std::ptr::write_bytes(base as *mut u8, 0, CONTEXT_SIZE + RECORD_SIZE);
+        let w64 = |off: usize, v: u64| ((ctx + off) as *mut u64).write(v);
+        let w32 = |off: usize, v: u32| ((ctx + off) as *mut u32).write(v);
+        w32(at::FLAGS, CONTEXT_FULL);
+        w32(at::MXCSR, fs.__fpu_mxcsr);
+        ((ctx + at::CS) as *mut u16).write(0x33);
+        ((ctx + at::SS) as *mut u16).write(0x2b);
+        w32(at::EFLAGS, ss.__rflags as u32);
+        let gprs = [
+            ss.__rax, ss.__rcx, ss.__rdx, ss.__rbx, ss.__rsp, ss.__rbp, ss.__rsi, ss.__rdi, ss.__r8, ss.__r9, ss.__r10,
+            ss.__r11, ss.__r12, ss.__r13, ss.__r14, ss.__r15,
+        ];
+        for (i, v) in gprs.into_iter().enumerate() {
+            w64(at::RAX + i * 8, v);
+        }
+        w64(at::RIP, at as u64);
+        // The float state from `__fpu_fcw` on is an FXSAVE image, as FltSave is.
+        std::ptr::copy_nonoverlapping((fs as *const _ as *const u8).add(8), (ctx + at::FLTSAVE) as *mut u8, 512);
+        (record as *mut u32).write(STATUS_BREAKPOINT);
+        ((record + 0x10) as *mut u64).write(at as u64);
+        ((record + 0x18) as *mut u32).write(1); // one parameter: BREAKPOINT_BREAK (0)
+        let frame = base - 0x28;
+        (frame as *mut u64).write(0);
+        ss.__rsp = frame as u64;
+    }
+    ss.__rip = dispatch as *const () as u64;
+    ss.__rcx = record as u64;
+    ss.__rdx = ctx as u64;
+    true
+}
+
+/// Breakpoints the title's handlers continued at without moving past: (address, count).
+static REPEATS: Mutex<(usize, u32)> = Mutex::new((0, 0));
+
+/// Runs the title's handlers for the exception at `record` (thread state at `ctx`).
+extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
+    let pointers = [record as usize, ctx as usize];
+    // SAFETY: the record and context `redirect_breakpoint` built on this thread's stack.
+    let address = unsafe { ((record as usize + 0x10) as *const usize).read() };
+    let mut handlers = crate::host::misc::vectored_handlers();
+    let filter = crate::host::kernel::unhandled_filter();
+    if filter != 0 {
+        handlers.push(filter);
+    }
+    for h in handlers {
+        // SAFETY: the title's PVECTORED_EXCEPTION_HANDLER / unhandled filter (Microsoft x64).
+        let f: extern "win64" fn(*const usize) -> i32 = unsafe { std::mem::transmute(h) };
+        if f(pointers.as_ptr()) == EXCEPTION_CONTINUE_EXECUTION {
+            // SAFETY: the context, as the handler left it.
+            let rip = unsafe { ((ctx as usize + at::RIP) as *const usize).read() };
+            if rip == address {
+                let mut r = REPEATS.lock().unwrap_or_else(|e| e.into_inner());
+                *r = if r.0 == address { (address, r.1 + 1) } else { (address, 1) };
+                if r.1 >= 3 {
+                    // Continued at the int3 again and again: past it, as a debugger would.
+                    if r.1 == 3 {
+                        eprintln!(
+                            "calvados: the title's handler continues at its breakpoint {} without moving past it: stepping over it",
+                            crate::modules::describe(address)
+                        );
+                    }
+                    // SAFETY: as above.
+                    unsafe { ((ctx as usize + at::RIP) as *mut usize).write(address + 1) };
+                }
+            }
+            // SAFETY: a whole context for this thread (it was this thread's own state).
+            unsafe { resume(ctx) }
+        }
+    }
+    crate::crash::fatal_breakpoint(address)
+}
+
+/// Resumes this thread from the Windows `CONTEXT` at `ctx`: every general register, the
+/// flags, the FXSAVE state, then a jump to `Rip` on stack `Rsp`.
+#[unsafe(naked)]
+unsafe extern "win64" fn resume(ctx: *mut u8) -> ! {
+    core::arch::naked_asm!(
+        "mov rax, [rcx + 0x98]",
+        "sub rax, 16",
+        "mov rdx, [rcx + 0xf8]",
+        "mov [rax + 8], rdx",
+        "mov edx, [rcx + 0x44]",
+        "mov [rax], rdx",
+        "fxrstor [rcx + 0x100]",
+        "mov rsp, rax",
+        "mov rax, [rcx + 0x78]",
+        "mov rdx, [rcx + 0x88]",
+        "mov rbx, [rcx + 0x90]",
+        "mov rbp, [rcx + 0xa0]",
+        "mov rsi, [rcx + 0xa8]",
+        "mov rdi, [rcx + 0xb0]",
+        "mov r8, [rcx + 0xb8]",
+        "mov r9, [rcx + 0xc0]",
+        "mov r10, [rcx + 0xc8]",
+        "mov r11, [rcx + 0xd0]",
+        "mov r12, [rcx + 0xd8]",
+        "mov r13, [rcx + 0xe0]",
+        "mov r14, [rcx + 0xe8]",
+        "mov r15, [rcx + 0xf0]",
+        "mov rcx, [rcx + 0x80]",
+        "popfq",
+        "ret",
+    )
+}

@@ -220,6 +220,11 @@ extern "win64" fn OutputDebugStringA(s: *const u8) {
 
 static UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's unhandled-exception filter (0: none), for exception dispatch (`crate::seh`).
+pub fn unhandled_filter() -> usize {
+    UNHANDLED_FILTER.load(Ordering::Acquire)
+}
+
 extern "win64" fn SetUnhandledExceptionFilter(f: usize) -> usize {
     UNHANDLED_FILTER.swap(f, Ordering::AcqRel)
 }

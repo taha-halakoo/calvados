@@ -15,6 +15,7 @@ mod host;
 mod image;
 mod modules;
 mod progress;
+mod seh;
 mod stubs;
 mod thread;
 mod trace;

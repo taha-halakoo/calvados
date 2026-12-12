@@ -117,6 +117,14 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
             return;
         }
     }
+    if sig == libc::SIGTRAP {
+        // SAFETY: as above; the float state is read only.
+        let mc = unsafe { &mut *(*(ctx as *mut libc::ucontext_t)).uc_mcontext };
+        let fs = mc.__fs;
+        if crate::seh::redirect_breakpoint(&mut mc.__ss, &fs) {
+            return; // the title's own handlers get it (`crate::seh::dispatch`)
+        }
+    }
     if REPORTING.swap(true, Ordering::AcqRel) {
         loop {
             // SAFETY: parks this thread until the reporting thread ends the process.
@@ -181,6 +189,24 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     crate::progress::panel(&format!("{name} at {}", place(rip)));
     crate::host::ucrt::flush_all();
     std::process::exit(4);
+}
+
+/// A breakpoint in the title that none of its handlers took: reported as a crash.
+pub fn fatal_breakpoint(address: usize) -> ! {
+    if REPORTING.swap(true, Ordering::AcqRel) {
+        loop {
+            // SAFETY: parks this thread until the reporting thread ends the process.
+            unsafe { libc::pause() };
+        }
+    }
+    crate::host::ucrt::flush_all();
+    eprintln!();
+    eprintln!("calvados: SIGTRAP (breakpoint) in the title, which none of its exception handlers took");
+    eprintln!("           at {}", place(address));
+    crate::trace::dump(60);
+    crate::progress::panel(&format!("SIGTRAP (breakpoint) at {}", place(address)));
+    crate::host::ucrt::flush_all();
+    std::process::exit(4)
 }
 
 /// Installs the reporter for the title's faults.

@@ -82,7 +82,7 @@ const NETWORK: usize = usize::MAX;
 
 /// Imports that are bound to host code which only stands in for now.
 const PLACEHOLDERS: &[&str] = &[
-    "RaiseException", "AddVectoredExceptionHandler", "RemoveVectoredExceptionHandler", "SetUnhandledExceptionFilter",
+    "RaiseException",
     "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "signal", "RegisterClassExA",
     "DefWindowProcA", "ShowWindow", "PeekMessageA", "DispatchMessageA", "TranslateMessage",
 ];
