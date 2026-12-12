@@ -20,6 +20,7 @@ mod patch;
 mod progress;
 mod seh;
 mod stubs;
+mod symbols;
 mod thread;
 mod trace;
 

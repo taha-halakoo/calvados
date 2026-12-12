@@ -12,24 +12,9 @@ fn place(at: usize) -> String {
     host_place(at).unwrap_or_else(|| format!("{at:#x}"))
 }
 
-/// Host code at `at`, as `symbol+offset (image)`.
+/// Host code at `at`, by its image's own symbol table (`crate::symbols`).
 fn host_place(at: usize) -> Option<String> {
-    // SAFETY: an address lookup; `dladdr` reads only the loaded images' tables.
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        if at < 0x1000 || libc::dladdr(at as *const libc::c_void, &mut info) == 0 || info.dli_fbase.is_null() {
-            return None;
-        }
-        let image = std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy();
-        let image = image.rsplit('/').next().unwrap_or("?").to_owned();
-        // Calvados' own functions are not exported: their nearest exported name would
-        // mislead, so they are an offset (`atos -o calvados 0x10000+offset`).
-        if image == "calvados" || info.dli_sname.is_null() {
-            return Some(format!("{image}+{:#x}", at - info.dli_fbase as usize));
-        }
-        let sym = std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy();
-        Some(format!("{sym}+{:#x} ({image})", at - info.dli_saddr as usize))
-    }
+    crate::symbols::describe(at)
 }
 
 /// Set by the first thread to report a fault: the others wait for the process to end.
@@ -70,6 +55,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
         libc::SIGILL => "SIGILL (illegal instruction)",
         libc::SIGFPE => "SIGFPE (arithmetic)",
         libc::SIGTRAP => "SIGTRAP (breakpoint)",
+        libc::SIGABRT => "SIGABRT (abort: an uncaught C++ exception or a failed check)",
         _ => "signal",
     };
     crate::host::ucrt::flush_all();
@@ -98,14 +84,20 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
         let ret = unsafe { *(rsp as *const usize) };
         eprintln!("           called from {}", place(ret));
     }
-    // SAFETY: reading up to 48 return-address candidates from the faulting stack.
-    let words = unsafe { std::slice::from_raw_parts(rsp as *const usize, 48) };
-    let frames: Vec<String> = words
-        .iter()
-        .filter(|&&w| crate::modules::module_at(w).is_some() || host_place(w).is_some_and(|p| p.contains('(') || p.starts_with("calvados+")))
-        .take(12)
-        .map(|&w| place(w))
-        .collect();
+    // Return-address candidates on the faulting stack: code of the title or of a loaded
+    // image. An abort unwinds through many frames first, so it looks deeper.
+    let (depth, most) = if sig == libc::SIGABRT { (2048, 40) } else { (128, 16) };
+    let mut frames: Vec<String> = Vec::new();
+    for i in 0..depth {
+        // SAFETY: the faulting thread's stack, read word by word up to a mapped limit.
+        let Some(w) = (unsafe { readable_word(rsp + i * 8) }) else { break };
+        if crate::modules::module_at(w).is_some() || host_place(w).is_some() {
+            frames.push(place(w));
+            if frames.len() == most {
+                break;
+            }
+        }
+    }
     if !frames.is_empty() {
         eprintln!("           code addresses on the stack:");
         for f in frames {
@@ -116,6 +108,22 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     crate::progress::panel(&format!("{name} at {}", place(rip)));
     crate::host::ucrt::flush_all();
     std::process::exit(4);
+}
+
+/// The word at `at`, if its page is mapped and readable.
+///
+/// # Safety
+/// Reads memory: only after checking its page with `mincore`-free `mach_vm_read`.
+unsafe fn readable_word(at: usize) -> Option<usize> {
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
+    }
+    let mut word = 0usize;
+    let mut got = 0u64;
+    // SAFETY: the kernel copies 8 bytes into our local, or fails for an unmapped page.
+    let r = unsafe { mach_vm_read_overwrite(mach_task_self(), at as u64, 8, (&raw mut word) as u64, &mut got) };
+    (r == 0).then_some(word)
 }
 
 /// A breakpoint in the title that none of its handlers took: reported as a crash.
@@ -138,7 +146,7 @@ pub fn fatal_breakpoint(address: usize) -> ! {
 
 /// Installs the reporter for the title's faults.
 pub fn install() {
-    for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] {
+    for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGABRT] {
         // SAFETY: a plain SA_SIGINFO handler installation.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
