@@ -56,6 +56,8 @@ pub fn run_dll_inits() {
 }
 
 fn main() -> Result<()> {
+    // First, before any library maps memory there: the title's 32-bit address space.
+    host::low::reserve();
     let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;
     let path = std::path::PathBuf::from(path);
     progress::start();
@@ -65,6 +67,8 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_target(false).init();
     eprintln!("calvados: loading {}", path.display());
+    let (low, _) = host::low::sizes();
+    eprintln!("  32-bit memory: {} MiB reserved below 4 GiB for the title", low >> 20);
 
     trace::init();
     let exe = modules::load_exe(&path)?;

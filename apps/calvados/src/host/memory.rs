@@ -118,8 +118,7 @@ extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) -> Bool {
             crate::thread::set_last_error(487);
             return FALSE;
         };
-        // SAFETY: unmaps a whole reservation this module made.
-        unsafe { libc::munmap(addr as *mut libc::c_void, r.size) };
+        unmap(addr, r.size);
         return TRUE;
     }
     if kind & MEM_DECOMMIT != 0 {
@@ -238,8 +237,17 @@ pub fn register(base: usize, size: usize, protect: u32, committed: bool) {
 /// Releases a registered reservation.
 pub fn release(base: usize) {
     if let Some(r) = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base) {
-        // SAFETY: unmaps a whole registered reservation.
-        unsafe { libc::munmap(base as *mut libc::c_void, r.size) };
+        unmap(base, r.size);
+    }
+}
+
+/// Unmaps a released reservation; 32-bit memory goes back to its arena instead.
+fn unmap(base: usize, size: usize) {
+    if super::low::contains(base) {
+        super::low::free(base, size);
+    } else {
+        // SAFETY: unmaps a whole reservation this module or XMem made.
+        unsafe { libc::munmap(base as *mut libc::c_void, size) };
     }
 }
 

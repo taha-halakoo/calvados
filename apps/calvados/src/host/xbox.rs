@@ -160,7 +160,10 @@ extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flags: u
     let (lowest, highest) = address_range(flags);
     let align = if kind & PAGES_64K == PAGES_2M { 2 * MIB } else { PAGE };
     let commit = kind & MEM_COMMIT != 0 && !placeholder;
-    let Some(at) = place(size, lowest, highest, align, if commit { prot } else { VM_PROT_NONE }) else {
+    let want = if commit { prot } else { VM_PROT_NONE };
+    // 32-bit memory comes from the arena reserved for it at startup (`super::low`).
+    let low = if highest <= u32::MAX as usize { super::low::allocate(size, align, want) } else { None };
+    let Some(at) = low.or_else(|| place(size, lowest, highest, align, want)) else {
         crate::thread::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return 0;
     };
