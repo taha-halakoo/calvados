@@ -1,0 +1,17 @@
+[package]
+name = "vodka-mac"
+description = "Native macOS host for Xbox Series titles: maps the title and runs it under Rosetta 2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vodka-mac"
+path = "src/main.rs"
+
+[dependencies]
+larp-pe.workspace = true
+anyhow.workspace = true
+libc = "0.2.191"
