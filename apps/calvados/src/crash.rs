@@ -136,6 +136,28 @@ unsafe fn readable_word(at: usize) -> Option<usize> {
     (r == 0).then_some(word)
 }
 
+/// The code addresses among the `words` stack words from `rsp` (at most `frames`): the
+/// callers, and older return addresses left on the stack.
+pub fn print_stack(rsp: usize, words: usize, frames: usize) {
+    let mut found = Vec::new();
+    for i in 0..words {
+        // SAFETY: a thread's stack, read word by word (an unmapped page ends it).
+        let Some(w) = (unsafe { readable_word(rsp + i * 8) }) else { break };
+        if crate::modules::module_at(w).is_some() || host_place(w).is_some() {
+            found.push(place(w));
+            if found.len() == frames {
+                break;
+            }
+        }
+    }
+    if !found.is_empty() {
+        eprintln!("           code addresses on the stack:");
+        for f in found {
+            eprintln!("             {f}");
+        }
+    }
+}
+
 /// An access violation no exception handler took: reported as a crash.
 pub fn fatal_access(at: usize, fault: usize, rsp: usize) -> ! {
     if REPORTING.swap(true, Ordering::AcqRel) {
@@ -148,23 +170,7 @@ pub fn fatal_access(at: usize, fault: usize, rsp: usize) -> ! {
     eprintln!();
     eprintln!("calvados: access violation, which no exception handler took");
     eprintln!("           at {}  (fault address {fault:#x}, rsp {rsp:#x})", place(at));
-    let mut frames = Vec::new();
-    for i in 0..128 {
-        // SAFETY: the faulting thread's stack, read word by word.
-        let Some(w) = (unsafe { readable_word(rsp + i * 8) }) else { break };
-        if crate::modules::module_at(w).is_some() || host_place(w).is_some() {
-            frames.push(place(w));
-            if frames.len() == 16 {
-                break;
-            }
-        }
-    }
-    if !frames.is_empty() {
-        eprintln!("           code addresses on the stack:");
-        for f in frames {
-            eprintln!("             {f}");
-        }
-    }
+    print_stack(rsp, 512, 24);
     crate::trace::dump(60);
     crate::progress::panel(&format!("access violation at {} (fault {fault:#x})", place(at)));
     crate::host::ucrt::flush_all();
@@ -172,7 +178,7 @@ pub fn fatal_access(at: usize, fault: usize, rsp: usize) -> ! {
 }
 
 /// A breakpoint in the title that none of its handlers took: reported as a crash.
-pub fn fatal_breakpoint(address: usize) -> ! {
+pub fn fatal_breakpoint(address: usize, rsp: usize) -> ! {
     if REPORTING.swap(true, Ordering::AcqRel) {
         loop {
             // SAFETY: parks this thread until the reporting thread ends the process.
@@ -182,7 +188,8 @@ pub fn fatal_breakpoint(address: usize) -> ! {
     crate::host::ucrt::flush_all();
     eprintln!();
     eprintln!("calvados: SIGTRAP (breakpoint) in the title, which none of its exception handlers took");
-    eprintln!("           at {}", place(address));
+    eprintln!("           at {}  (rsp {rsp:#x})", place(address));
+    print_stack(rsp, 512, 24);
     crate::trace::dump(60);
     crate::progress::panel(&format!("SIGTRAP (breakpoint) at {}", place(address)));
     crate::host::ucrt::flush_all();

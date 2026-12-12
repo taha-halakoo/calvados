@@ -56,6 +56,10 @@ thread_local! {
     /// Exceptions being dispatched on this thread (a fault inside the dispatch is not
     /// dispatched again).
     static DISPATCHING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether this thread is in the title's unhandled-exception filter: an exception
+    /// raised there (Breakpad breakpoints after its report) does not go to it again, as
+    /// on Windows, where it ends the process.
+    static IN_FILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sends a thread that faulted on memory to [`dispatch`] as STATUS_ACCESS_VIOLATION, as
@@ -145,7 +149,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
     DISPATCHING.with(|d| d.set(d.get() + 1));
     let mut handlers = crate::host::misc::vectored_handlers();
     let filter = crate::host::kernel::unhandled_filter();
-    if filter != 0 {
+    if filter != 0 && !IN_FILTER.with(std::cell::Cell::get) {
         handlers.push(filter);
     }
     // The title's handlers expect a title thread (its TEB through gs); ours do not.
@@ -153,9 +157,27 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
         handlers.retain(|&h| crate::modules::module_at(h).is_none());
     }
     for h in handlers {
+        if h == filter {
+            // Past every vectored handler: the title's unhandled-exception filter is its
+            // crash reporter, which may end the process its own way (a report, then a
+            // breakpoint of its own). Said here, while the exception is still known.
+            // SAFETY: the context `build` made.
+            let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
+            // SAFETY: ExceptionInformation[0] of the record `build` made.
+            let kind = unsafe { ((record as usize + 0x20) as *const usize).read() };
+            report_to_filter(code, address, kind, param, rsp);
+        }
         // SAFETY: the title's PVECTORED_EXCEPTION_HANDLER / unhandled filter (Microsoft x64).
         let f: extern "win64" fn(*const usize) -> i32 = unsafe { std::mem::transmute(h) };
-        if f(pointers.as_ptr()) == EXCEPTION_CONTINUE_EXECUTION {
+        let in_filter = h == filter;
+        if in_filter {
+            IN_FILTER.with(|c| c.set(true));
+        }
+        let verdict = f(pointers.as_ptr());
+        if in_filter {
+            IN_FILTER.with(|c| c.set(false));
+        }
+        if verdict == EXCEPTION_CONTINUE_EXECUTION {
             DISPATCHING.with(|d| d.set(d.get() - 1));
             // SAFETY: the context, as the handler left it.
             let rip = unsafe { ((ctx as usize + at::RIP) as *const usize).read() };
@@ -179,11 +201,50 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
         }
     }
     if code == STATUS_BREAKPOINT {
-        crate::crash::fatal_breakpoint(address)
+        // SAFETY: the context `build` made.
+        let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
+        crate::crash::fatal_breakpoint(address, rsp)
     }
     // SAFETY: the context `build` made.
     let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
     crate::crash::fatal_access(address, param, rsp)
+}
+
+/// Says what goes to the title's unhandled-exception filter (once for each code and place).
+fn report_to_filter(code: u32, address: usize, kind: usize, param: usize, rsp: usize) {
+    static SAID: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&(code, address)) || said.len() >= 16 {
+            return;
+        }
+        said.push((code, address));
+    }
+    let what = match code {
+        STATUS_ACCESS_VIOLATION => {
+            let how = match kind {
+                1 => "writing",
+                8 => "executing",
+                _ => "reading",
+            };
+            format!("an access violation ({how} {param:#x})")
+        }
+        STATUS_BREAKPOINT => "a breakpoint".to_owned(),
+        _ => format!("exception {code:#010x}"),
+    };
+    eprintln!();
+    eprintln!(
+        "calvados: {what} at {} went past every vectored handler to the title's unhandled-exception filter (its crash reporter)",
+        crate::modules::describe(address)
+    );
+    let mut name = [0 as libc::c_char; 64];
+    // SAFETY: a buffer of its stated size for this thread's name, NUL-terminated after.
+    let name = unsafe {
+        libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len());
+        std::ffi::CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned()
+    };
+    eprintln!("           thread \"{name}\", rsp {rsp:#x}");
+    crate::crash::print_stack(rsp, 512, 24);
 }
 
 /// Resumes this thread from the Windows `CONTEXT` at `ctx`: every general register, the
