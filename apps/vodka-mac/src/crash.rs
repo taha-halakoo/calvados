@@ -1,14 +1,8 @@
 //! Reports a fault in the title in the title's own terms (`title+offset`).
 //! Milestone 3 replaces this with real structured-exception dispatch.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static SIZE: AtomicUsize = AtomicUsize::new(0);
-
 fn place(at: usize) -> String {
-    let (b, s) = (BASE.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed));
-    if at >= b && at < b + s { format!("title+{:#x}", at - b) } else { format!("{at:#x}") }
+    crate::modules::describe(at)
 }
 
 extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
@@ -26,22 +20,21 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
         libc::SIGTRAP => "SIGTRAP (breakpoint)",
         _ => "signal",
     };
+    crate::host::ucrt::flush_all();
     eprintln!();
     eprintln!("vodka-mac: {name} in the title");
     eprintln!("           at {}  (fault address {:#x}, rsp {:#x})", place(rip), addr, rsp);
     // SAFETY: reading up to 8 return-address candidates from the faulting stack.
     let words = unsafe { std::slice::from_raw_parts(rsp as *const usize, 8) };
-    let frames: Vec<String> = words.iter().map(|&w| place(w)).filter(|p| p.starts_with("title")).collect();
+    let frames: Vec<String> = words.iter().filter(|&&w| crate::modules::module_at(w).is_some()).map(|&w| place(w)).collect();
     if !frames.is_empty() {
-        eprintln!("           title addresses on the stack: {}", frames.join(", "));
+        eprintln!("           code addresses on the stack: {}", frames.join(", "));
     }
     std::process::exit(4);
 }
 
 /// Installs the reporter for the title's faults.
-pub fn install(base: usize, size: usize) {
-    BASE.store(base, Ordering::Relaxed);
-    SIZE.store(size, Ordering::Relaxed);
+pub fn install() {
     for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] {
         // SAFETY: a plain SA_SIGINFO handler installation.
         unsafe {
