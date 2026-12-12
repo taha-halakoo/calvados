@@ -95,7 +95,20 @@ pub type Interface = (Guid, Guid, &'static Object);
 
 /// The areas implemented so far.
 fn interfaces() -> Vec<Interface> {
-    [super::xasync::INTERFACES, super::xuser::INTERFACES, super::xnetworking::INTERFACES, super::xpackage::INTERFACES, super::local_storage::INTERFACES, super::display::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
+    [
+        super::xasync::INTERFACES,
+        super::xuser::INTERFACES,
+        super::xsystem::INTERFACES,
+        super::xgame::INTERFACES,
+        super::xnetworking::INTERFACES,
+        super::xpackage::INTERFACES,
+        super::local_storage::INTERFACES,
+        super::display::INTERFACES,
+        super::speech::INTERFACES,
+    ]
+    .iter()
+    .flat_map(|a| a.iter().copied())
+    .collect()
 }
 
 /// Provider GUIDs (data1) to area names, for the log (from larp-hle).
@@ -104,7 +117,12 @@ const AREA_NAMES: &[(u32, &str)] = &[
     (0x01acd177, "XUser (users, sign-in)"),
     (0x7d824997, "XUser device association"),
     (0xe349bd1a, "XSystem (console info)"),
-    (0x973a344e, "XGame (title id, features, invites, events)"),
+    (0xb884675d, "XSystem analytics"),
+    (0x1b339674, "XSystem shell"),
+    (0x973a344e, "XGame (title id, launch)"),
+    (0x8836fe87, "XGame features"),
+    (0x0651aae2, "XGameInvite"),
+    (0xbbfbdcc7, "XGameEvent"),
     (0xf4faf4d4, "XPersistentLocalStorage"),
     (0x704c3f58, "XGameSave (saves)"),
     (0xaf406016, "XPackage (the installed package)"),

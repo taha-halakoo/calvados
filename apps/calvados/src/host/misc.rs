@@ -17,7 +17,6 @@ pub fn exports() -> Vec<super::Export> {
         GetLogicalProcessorInformation, SetThreadAffinityMask, SetThreadIdealProcessorEx,
         EventRegister, EventUnregister, EventSetInformation, EventWriteTransfer,
         CoCreateInstance, PropVariantClear, StringFromGUID2,
-        RegOpenKeyW, RegOpenKeyExW, RegQueryValueExW, RegCloseKey,
         GetDateFormatEx, GetTimeFormatEx, CallbackMayRunLong, DisassociateCurrentThreadFromCallback,
         CreateThreadpoolTimer, SetThreadpoolTimer, CloseThreadpoolTimer, WaitForThreadpoolTimerCallbacks,
         WaitForThreadpoolWorkCallbacks, SetNamedPipeHandleState, WaitNamedPipeW,
@@ -142,28 +141,8 @@ extern "win64" fn StringFromGUID2(g: *const u8, buf: *mut u16, cch: i32) -> i32 
     u.len() as i32
 }
 
-// The registry: empty (the console has none).
-const ERROR_FILE_NOT_FOUND: i32 = 2;
-
-extern "win64" fn RegOpenKeyW(_k: usize, _sub: *const u16, out: *mut usize) -> i32 {
-    // SAFETY: the caller's out pointer.
-    unsafe { out.write_unaligned(0) };
-    ERROR_FILE_NOT_FOUND
-}
-
-extern "win64" fn RegOpenKeyExW(_k: usize, _sub: *const u16, _o: u32, _s: u32, out: *mut usize) -> i32 {
-    // SAFETY: the caller's out pointer.
-    unsafe { out.write_unaligned(0) };
-    ERROR_FILE_NOT_FOUND
-}
-
-extern "win64" fn RegQueryValueExW(_k: usize, _v: *const u16, _r: usize, _t: usize, _d: usize, _n: usize) -> i32 {
-    ERROR_FILE_NOT_FOUND
-}
-
-extern "win64" fn RegCloseKey(_k: usize) -> i32 {
-    0
-}
+// Registry calls (`RegOpenKeyW`, `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey`) live in
+// `super::xsystem`, which answers the OEM `ConsoleMode` key titles read for the device type.
 
 fn now_parts() -> (u16, u16, u16, u16, u16, u16) {
     // SAFETY: plain local time query.

@@ -18,6 +18,7 @@ pub mod misc;
 pub mod net;
 pub mod printf;
 pub mod runtime;
+pub mod speech;
 pub mod strings;
 pub mod sync;
 pub mod title;
@@ -28,8 +29,10 @@ pub mod acphal;
 pub mod chad;
 pub mod xapu;
 pub mod xg;
+pub mod xgame;
 pub mod xpackage;
 pub mod xnetworking;
+pub mod xsystem;
 pub mod xuser;
 
 /// One host function: its import name and its address.
@@ -70,6 +73,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(files::exports())
             .chain(misc::exports())
             .chain(xbox::exports())
+            .chain(xsystem::exports())
             .chain(runtime::exports())
             .chain(net::exports())
             .chain(gameinput::exports())
