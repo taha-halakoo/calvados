@@ -11,9 +11,11 @@ compile_error!("calvados builds for x86_64-apple-darwin (the title's code is x86
 
 mod crash;
 mod gpu;
+mod hooks;
 mod host;
 mod image;
 mod modules;
+mod patch;
 mod progress;
 mod seh;
 mod stubs;
@@ -92,6 +94,8 @@ fn main() -> Result<()> {
         host::implemented()
     );
     progress::stage(progress::LOADED);
+    // larp's title hooks for a known build, before any title code runs.
+    hooks::install(&path, exe.m.base);
     if std::env::var_os("CALVADOS_LIST_STUBS").is_some() {
         for n in stubs::names() {
             eprintln!("    stub  {n}");

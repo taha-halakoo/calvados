@@ -120,7 +120,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1usize << bits) - 1)
 }
 
-extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
+pub(crate) extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
     if size == 0 {
         return 0;
     }

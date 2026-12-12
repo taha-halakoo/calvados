@@ -1,0 +1,130 @@
+//! Changes to the title's code, for larp's title hooks (`crate::hooks`): bytes replaced
+//! only where they are the bytes expected, and functions replaced by a jump to ours.
+//!
+//! A `jmp rel32` reaches 2 GiB; Calvados' own code lies near address 0 and the title at
+//! 0x140000000, so a replacement jumps to a stub placed beside the title, which jumps on
+//! to our function with an absolute jump.
+
+use std::sync::Mutex;
+
+/// Why a change was not made.
+#[derive(Debug)]
+pub enum Refused {
+    /// The bytes there are not the ones expected (another build, or patched already).
+    OtherCode(usize, Vec<u8>),
+    /// No stub could be placed within a jump's reach of the title.
+    NoRoom,
+    /// A length the change does not fit.
+    Length(usize),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::OtherCode(at, found) => write!(f, "the code at {at:#x} is {found:02x?}, not the bytes expected"),
+            Refused::NoRoom => write!(f, "no memory within a jump's reach of the title"),
+            Refused::Length(n) => write!(f, "a change of {n} bytes does not fit"),
+        }
+    }
+}
+
+/// Makes the title's pages holding `[at, at+len)` writable (and keeps them executable).
+fn writable(at: usize, len: usize) {
+    let page = at & !0xfff;
+    let pages = (at + len - page).next_multiple_of(0x1000);
+    // SAFETY: the title's own mapped code pages; they stay executable.
+    unsafe { libc::mprotect(page as *mut libc::c_void, pages, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) };
+}
+
+fn check(at: usize, expected: &[u8]) -> Result<(), Refused> {
+    // SAFETY: the title's mapped code, as many bytes as expected.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    if found == expected { Ok(()) } else { Err(Refused::OtherCode(at, found.to_vec())) }
+}
+
+/// Writes `new` over `old` at `at`, if the bytes there are `old`.
+///
+/// # Safety
+/// `at` is the title's mapped code, no thread runs it yet, and `new` is code that
+/// belongs there.
+pub unsafe fn patch(at: usize, old: &[u8], new: &[u8]) -> Result<(), Refused> {
+    if old.is_empty() || new.len() != old.len() {
+        return Err(Refused::Length(new.len()));
+    }
+    check(at, old)?;
+    writable(at, old.len());
+    // SAFETY: by the contract; the pages are writable now.
+    unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len()) };
+    Ok(())
+}
+
+/// Replaces the function at `at`, whose first bytes are `entry` (at least 5), by `hook`
+/// (a `win64` function of the same signature): a jump there, the rest of `entry` `int3`.
+///
+/// # Safety
+/// As [`patch`]; `hook` lives as long as the process.
+pub unsafe fn replace(at: usize, entry: &[u8], hook: usize) -> Result<(), Refused> {
+    if entry.len() < 5 {
+        return Err(Refused::Length(entry.len()));
+    }
+    check(at, entry)?;
+    let stub = stub(at, hook)?;
+    let rel = i32::try_from(stub as i64 - (at as i64 + 5)).map_err(|_| Refused::NoRoom)?;
+    let mut code = vec![0xccu8; entry.len()];
+    code[0] = 0xe9;
+    code[1..5].copy_from_slice(&rel.to_le_bytes());
+    writable(at, code.len());
+    // SAFETY: by the contract; the pages are writable now.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+    Ok(())
+}
+
+/// Memory of ours beside the title: `[next, end)` of the current chunk.
+static NEAR: Mutex<(usize, usize)> = Mutex::new((0, 0));
+const CHUNK: usize = 1 << 20;
+
+/// `size` bytes (16-aligned) of executable memory within a jump's reach of `near`.
+pub fn near(near: usize, size: usize) -> Result<usize, Refused> {
+    let size = size.next_multiple_of(16);
+    let mut n = NEAR.lock().unwrap_or_else(|e| e.into_inner());
+    let reach = |p: usize| (p as i64 - near as i64).unsigned_abs() < (1 << 31) - CHUNK as u64;
+    if n.0 == 0 || n.0 + size > n.1 || !reach(n.0) {
+        let len = CHUNK.max(size.next_multiple_of(0x1000));
+        // Above the title's image (which starts at `near` or below): the first free range
+        // from 256 MiB past it.
+        let hint = (near + (256 << 20)) & !0xffff;
+        // SAFETY: anonymous memory placed by the kernel at or above the hint.
+        let p = unsafe {
+            libc::mmap(
+                hint as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED || !reach(p as usize) {
+            if p != libc::MAP_FAILED {
+                // SAFETY: the mapping just made, out of reach.
+                unsafe { libc::munmap(p, len) };
+            }
+            return Err(Refused::NoRoom);
+        }
+        *n = (p as usize, p as usize + len);
+    }
+    let at = n.0;
+    n.0 += size;
+    Ok(at)
+}
+
+/// A stub near `at` that jumps to `hook`: `jmp [rip+0]` and the address.
+fn stub(at: usize, hook: usize) -> Result<usize, Refused> {
+    let s = near(at, 16)?;
+    let mut code = [0xccu8; 16];
+    code[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    code[6..14].copy_from_slice(&(hook as u64).to_le_bytes());
+    // SAFETY: 16 bytes of our own executable memory, just taken.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), s as *mut u8, 16) };
+    Ok(s)
+}

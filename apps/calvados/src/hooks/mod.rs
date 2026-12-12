@@ -1,0 +1,47 @@
+//! larp's title hooks (`apps/larp/src/hooks.rs`), applied by Calvados: changes to a known
+//! build of a title, made before it runs, from `larp-game`'s tables for that build (found
+//! by the BLAKE3 hash of the executable). Under larp a title never runs without them; the
+//! paths they take out (the streaming pager's page pool, for one) are paths the layer
+//! does not serve.
+//!
+//! Ported so far: [`pager::stream_pager`].
+
+mod pager;
+
+/// Applies the hooks for the executable at `path`, mapped at `base`, if it is a build
+/// `larp-game` has tables for. Call before the title runs.
+pub fn install(path: &std::path::Path, base: usize) {
+    let hash = match hash(path) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("calvados: hooks: the executable could not be hashed ({e}): none applied");
+            return;
+        }
+    };
+    let Some(_) = larp_game::hooks::hooks(&hash) else {
+        eprintln!("calvados: hooks: no tables for this build (BLAKE3 {}…): it runs unchanged", &hash[..16]);
+        return;
+    };
+    let mut applied = Vec::new();
+    match pager::stream_pager(&hash, base) {
+        Ok(()) => applied.push("stream pager"),
+        Err(e) => eprintln!("calvados: hooks: stream pager not applied: {e}"),
+    }
+    eprintln!("calvados: hooks for this build (BLAKE3 {}…): {}", &hash[..16], applied.join(", "));
+}
+
+/// The BLAKE3 hash of the file at `path`, as lowercase hex.
+fn hash(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}

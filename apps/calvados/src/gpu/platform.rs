@@ -110,6 +110,8 @@ host_forward! {
     RtlCaptureStackBackTrace(skip, count, frames, hash);
     SetEvent(h);
     SetThreadPriority(thread, priority);
+    VirtualAlloc(address, size, kind, protection);
+    VirtualFree(address, size, kind);
     VirtualProtect(address, size, protection, old);
     VirtualQuery(address, info, size);
     WaitForSingleObject(h, ms);

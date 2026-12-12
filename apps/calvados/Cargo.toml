@@ -20,4 +20,5 @@ blake3.workspace = true
 anyhow.workspace = true
 libc = "0.2.191"
 larp-gpu.workspace = true
+larp-game.workspace = true
 tracing-subscriber.workspace = true
