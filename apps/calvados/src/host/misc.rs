@@ -327,7 +327,30 @@ extern "win64" fn RemoveVectoredExceptionHandler(id: usize) -> u32 {
     u32::from(v.len() != before)
 }
 
-extern "win64" fn RaiseException(code: u32, _flags: u32, n: u32, args: *const usize) -> ! {
+/// MSVC's "set thread name" exception: a debugger names the thread; without one, the
+/// title's `__try`/`__except` around the raise swallows it and goes on after the call.
+const MS_VC_THREAD_NAME: u32 = 0x406D_1388;
+
+extern "win64" fn RaiseException(code: u32, flags: u32, n: u32, args: *const usize) {
+    if code == MS_VC_THREAD_NAME && n >= 3 && !args.is_null() {
+        // THREADNAME_INFO: type (0x1000), the name, the thread id (-1: the caller), flags.
+        // SAFETY: the caller's arguments, `n` words.
+        let (kind, name, thread) = unsafe { (*args, *args.add(1), *args.add(2) as u32) };
+        if kind == 0x1000 && name != 0 && (thread == u32::MAX || thread == crate::thread::current_thread_id()) {
+            // SAFETY: a NUL-terminated name; macOS names only the calling thread.
+            let name = unsafe { super::cstr(name as *const u8) };
+            if let Ok(c) = std::ffi::CString::new(name.chars().take(63).collect::<String>()) {
+                // SAFETY: a NUL-terminated name for the calling thread.
+                unsafe { libc::pthread_setname_np(c.as_ptr()) };
+            }
+        }
+        return;
+    }
+    raise_fatal(code, flags, n, args)
+}
+
+/// Any other exception: frame-based dispatch (SEH unwinding) is milestone 3, so it stops.
+fn raise_fatal(code: u32, _flags: u32, n: u32, args: *const usize) -> ! {
     super::ucrt::flush_all();
     eprintln!();
     if code == 0xE06D_7363 && n >= 3 && !args.is_null() {

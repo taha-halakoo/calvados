@@ -197,6 +197,14 @@ write-combined heap, back-buffer budget). **Next: Calvados applies larp's title 
 startup ones first (`capacities`, `descriptor_tables`, `global_tables`, `fence_wait`,
 `constant_uploads`), on `larp-game`'s tables and a small code-patch helper.
 
+Since then (all in the commit messages): the stream pager hook, XG, the console's
+Zen 2 instructions (`console_insn.rs`), larp-gpu's shader setup, and MSVC's thread-name
+exception. GTA VI now reaches its swap chain (3840x2160, presenting to the window) and
+larp-gpu compiles its pipelines on D3DMetal. **Known issue:** D3DMetal refuses a few
+dozen of those pipelines ("Failed to compile fragment/vertex function", "Shader stage 2
+does not match expected stage 1", likely mesh-shader pipelines) and makes them no-ops:
+translator work for later (the pipeline-linking fix noted under "The renderer").
+
 Diagnostics for this loop: `CALVADOS_TRACE=1` (the title's last host calls in a crash
 report), `CALVADOS_LOG=info|debug` (larp-gpu's log), symbolised crash reports.
 
