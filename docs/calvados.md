@@ -174,6 +174,32 @@ hook, as larp's runtime sets them up), as are the root-signature exports and the
 larp-gpu makes the console device object at once and its host D3D12 device on the
 title's later calls; what those do on D3DMetal is the next step.
 
+### GTA VI under Calvados: where it stands (December 2026)
+
+Each stop of a run, and what fixed it (tests in the commit messages):
+
+1. larp-gpu's translator threads called Apple's Carbon `GetCurrentThread`, not ours
+   (`scripts/calvados-check-imports.sh` now guards the names).
+2. `VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` (placeholder splits) was
+   unknown to the host.
+3. The 185 MiB of descriptor heaps must lie below 4 GiB: `host/low.rs` reserves
+   3 GiB there at startup, before the system's libraries take it apart.
+4. `clwb` (Rosetta lacks it) is patched to no-ops the first time it traps.
+5. Breakpoints go to the title's own handlers (`seh.rs`).
+
+Now: past the 6.1 GiB GPU pool, the title registers it with device method 0x250
+(`RegisterPagePoolX`), which larp-gpu leaves unwritten, and its crash reporter treats
+the failed call as fatal. Under larp the title never runs unpatched: `apps/larp`
+applies about 25 hooks to this exact build (BLAKE3 `b99f876b…0e93`, the one tested here)
+from `larp-game`'s tables, among them `capacities` on this very path
+(`rdev_graphics_init`: the alias pool's 2 GiB and its page table, render pools,
+write-combined heap, back-buffer budget). **Next: Calvados applies larp's title hooks**,
+startup ones first (`capacities`, `descriptor_tables`, `global_tables`, `fence_wait`,
+`constant_uploads`), on `larp-game`'s tables and a small code-patch helper.
+
+Diagnostics for this loop: `CALVADOS_TRACE=1` (the title's last host calls in a crash
+report), `CALVADOS_LOG=info|debug` (larp-gpu's log), symbolised crash reports.
+
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with
 `win64` vtables for larp-gpu on macOS, the window host above moved into
