@@ -29,6 +29,16 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
             return; // an instruction of the console's processor, done or changed
         }
     }
+    if sig == libc::SIGSEGV || sig == libc::SIGBUS {
+        // SAFETY: as above.
+        let mc = unsafe { &mut *(*(ctx as *mut libc::ucontext_t)).uc_mcontext };
+        let (fs, err) = (mc.__fs, mc.__es.__err);
+        // SAFETY: the kernel's siginfo for this fault.
+        let fault = unsafe { (*info).si_addr as usize };
+        if crate::seh::redirect_access_violation(&mut mc.__ss, &fs, err, fault) {
+            return; // the vectored handlers get it (larp-gpu's guard pages among them)
+        }
+    }
     if sig == libc::SIGTRAP {
         // SAFETY: as above; the float state is read only.
         let mc = unsafe { &mut *(*(ctx as *mut libc::ucontext_t)).uc_mcontext };
@@ -124,6 +134,41 @@ unsafe fn readable_word(at: usize) -> Option<usize> {
     // SAFETY: the kernel copies 8 bytes into our local, or fails for an unmapped page.
     let r = unsafe { mach_vm_read_overwrite(mach_task_self(), at as u64, 8, (&raw mut word) as u64, &mut got) };
     (r == 0).then_some(word)
+}
+
+/// An access violation no exception handler took: reported as a crash.
+pub fn fatal_access(at: usize, fault: usize, rsp: usize) -> ! {
+    if REPORTING.swap(true, Ordering::AcqRel) {
+        loop {
+            // SAFETY: parks this thread until the reporting thread ends the process.
+            unsafe { libc::pause() };
+        }
+    }
+    crate::host::ucrt::flush_all();
+    eprintln!();
+    eprintln!("calvados: access violation, which no exception handler took");
+    eprintln!("           at {}  (fault address {fault:#x}, rsp {rsp:#x})", place(at));
+    let mut frames = Vec::new();
+    for i in 0..128 {
+        // SAFETY: the faulting thread's stack, read word by word.
+        let Some(w) = (unsafe { readable_word(rsp + i * 8) }) else { break };
+        if crate::modules::module_at(w).is_some() || host_place(w).is_some() {
+            frames.push(place(w));
+            if frames.len() == 16 {
+                break;
+            }
+        }
+    }
+    if !frames.is_empty() {
+        eprintln!("           code addresses on the stack:");
+        for f in frames {
+            eprintln!("             {f}");
+        }
+    }
+    crate::trace::dump(60);
+    crate::progress::panel(&format!("access violation at {} (fault {fault:#x})", place(at)));
+    crate::host::ucrt::flush_all();
+    std::process::exit(4)
 }
 
 /// A breakpoint in the title that none of its handlers took: reported as a crash.

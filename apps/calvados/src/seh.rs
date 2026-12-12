@@ -1,4 +1,4 @@
-//! Windows exception dispatch for the title (milestone 3, first part: breakpoints).
+//! Windows exception dispatch (milestone 3, first parts: breakpoints and access violations).
 //!
 //! Titles assert with `int3`. On Windows that is an exception (STATUS_BREAKPOINT) the
 //! title's own handlers see, and a title's assert handler may log it and go on; under
@@ -45,6 +45,50 @@ pub fn redirect_breakpoint(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc
     if unsafe { *(at as *const u8) } != 0xcc {
         return false;
     }
+    build(ss, fs, STATUS_BREAKPOINT, at, &[0]); // BREAKPOINT_BREAK
+    true
+}
+
+/// STATUS_ACCESS_VIOLATION.
+const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+thread_local! {
+    /// Exceptions being dispatched on this thread (a fault inside the dispatch is not
+    /// dispatched again).
+    static DISPATCHING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sends a thread that faulted on memory to [`dispatch`] as STATUS_ACCESS_VIOLATION, as
+/// Windows does (larp-gpu's guard pages, its guarded copies and the title's own handlers
+/// take theirs): false when it is not to be dispatched (none would take it, a fault in a
+/// dispatch, a stack overflow), and the caller reports it.
+pub fn redirect_access_violation(
+    ss: &mut libc::__darwin_x86_thread_state64,
+    fs: &libc::__darwin_x86_float_state64,
+    err: u32,
+    fault: usize,
+) -> bool {
+    if DISPATCHING.with(std::cell::Cell::get) > 0 {
+        return false;
+    }
+    if crate::host::misc::vectored_handlers().is_empty() && crate::host::kernel::unhandled_filter() == 0 {
+        return false;
+    }
+    let rsp = ss.__rsp as usize;
+    if fault < rsp && rsp - fault < 1 << 20 {
+        return false; // the stack itself: no room to build a frame below it
+    }
+    let rip = ss.__rip as usize;
+    // ExceptionInformation[0]: 0 a read, 1 a write, 8 an execution (page fault error bit 1:
+    // a write).
+    let kind = if fault == rip { 8 } else if err & 2 != 0 { 1 } else { 0 };
+    build(ss, fs, STATUS_ACCESS_VIOLATION, rip, &[kind, fault as u64]);
+    true
+}
+
+/// Builds the exception's `CONTEXT` (the thread's state, `Rip` = `at`) and
+/// `EXCEPTION_RECORD` on the thread's stack and sends it to [`dispatch`].
+fn build(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc::__darwin_x86_float_state64, code: u32, at: usize, params: &[u64]) {
     // On the thread's stack, below what it uses: the context (16-aligned), the record, and
     // a call frame for `dispatch` (shadow space, a return address of 0).
     let base = (ss.__rsp as usize - 0x200 - CONTEXT_SIZE - RECORD_SIZE - 0x10) & !0xf;
@@ -69,9 +113,12 @@ pub fn redirect_breakpoint(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc
         w64(at::RIP, at as u64);
         // The float state from `__fpu_fcw` on is an FXSAVE image, as FltSave is.
         std::ptr::copy_nonoverlapping((fs as *const _ as *const u8).add(8), (ctx + at::FLTSAVE) as *mut u8, 512);
-        (record as *mut u32).write(STATUS_BREAKPOINT);
+        (record as *mut u32).write(code);
         ((record + 0x10) as *mut u64).write(at as u64);
-        ((record + 0x18) as *mut u32).write(1); // one parameter: BREAKPOINT_BREAK (0)
+        ((record + 0x18) as *mut u32).write(params.len() as u32);
+        for (i, &p) in params.iter().enumerate() {
+            ((record + 0x20 + 8 * i) as *mut u64).write(p);
+        }
         let frame = base - 0x28;
         (frame as *mut u64).write(0);
         ss.__rsp = frame as u64;
@@ -79,7 +126,6 @@ pub fn redirect_breakpoint(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc
     ss.__rip = dispatch as *const () as u64;
     ss.__rcx = record as u64;
     ss.__rdx = ctx as u64;
-    true
 }
 
 /// Breakpoints the title's handlers continued at without moving past: (address, count).
@@ -88,20 +134,32 @@ static REPEATS: Mutex<(usize, u32)> = Mutex::new((0, 0));
 /// Runs the title's handlers for the exception at `record` (thread state at `ctx`).
 extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
     let pointers = [record as usize, ctx as usize];
-    // SAFETY: the record and context `redirect_breakpoint` built on this thread's stack.
-    let address = unsafe { ((record as usize + 0x10) as *const usize).read() };
+    // SAFETY: the record and context `build` made on this thread's stack.
+    let (code, address, param) = unsafe {
+        (
+            (record as *const u32).read(),
+            ((record as usize + 0x10) as *const usize).read(),
+            ((record as usize + 0x28) as *const usize).read(),
+        )
+    };
+    DISPATCHING.with(|d| d.set(d.get() + 1));
     let mut handlers = crate::host::misc::vectored_handlers();
     let filter = crate::host::kernel::unhandled_filter();
     if filter != 0 {
         handlers.push(filter);
     }
+    // The title's handlers expect a title thread (its TEB through gs); ours do not.
+    if crate::thread::teb() == 0 {
+        handlers.retain(|&h| crate::modules::module_at(h).is_none());
+    }
     for h in handlers {
         // SAFETY: the title's PVECTORED_EXCEPTION_HANDLER / unhandled filter (Microsoft x64).
         let f: extern "win64" fn(*const usize) -> i32 = unsafe { std::mem::transmute(h) };
         if f(pointers.as_ptr()) == EXCEPTION_CONTINUE_EXECUTION {
+            DISPATCHING.with(|d| d.set(d.get() - 1));
             // SAFETY: the context, as the handler left it.
             let rip = unsafe { ((ctx as usize + at::RIP) as *const usize).read() };
-            if rip == address {
+            if code == STATUS_BREAKPOINT && rip == address {
                 let mut r = REPEATS.lock().unwrap_or_else(|e| e.into_inner());
                 *r = if r.0 == address { (address, r.1 + 1) } else { (address, 1) };
                 if r.1 >= 3 {
@@ -120,7 +178,12 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
             unsafe { resume(ctx) }
         }
     }
-    crate::crash::fatal_breakpoint(address)
+    if code == STATUS_BREAKPOINT {
+        crate::crash::fatal_breakpoint(address)
+    }
+    // SAFETY: the context `build` made.
+    let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
+    crate::crash::fatal_access(address, param, rsp)
 }
 
 /// Resumes this thread from the Windows `CONTEXT` at `ctx`: every general register, the
