@@ -61,6 +61,13 @@ pub fn run_dll_inits() {
 }
 
 fn main() -> Result<()> {
+    // The convert check's helper (`gpu::convert_check`) and its test: no title.
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--convert-check") => gpu::convert_check::serve(args.get(2).map_or("", String::as_str)),
+        Some("--convert-check-test") => std::process::exit(gpu::convert_check::self_test(&args[2..])),
+        _ => {}
+    }
     // First, before any library maps memory there: the title's 32-bit address space.
     host::low::reserve();
     let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;

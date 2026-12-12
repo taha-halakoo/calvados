@@ -205,8 +205,26 @@ dozen of those pipelines ("Failed to compile fragment/vertex function", "Shader 
 does not match expected stage 1", likely mesh-shader pipelines) and makes them no-ops:
 translator work for later (the pipeline-linking fix noted under "The renderer").
 
+Later stops (details in the commit messages): exceptions dispatched for access
+violations (larp-gpu's guard pages), D3DMetal's DXC preloaded for `D3DCompile`, the
+console's audio (AcpHal, xapu, chad from larp-hle), and D3DMetal's converter to Metal
+aborting on DXIL's two-output multiply, which larp-shader no longer emits on macOS.
+
+**The convert check** (`src/gpu/convert_check.rs`): D3DMetal's converter to Metal
+(`libmetalirconverter`) aborts the whole process on DXIL it does not take, instead of
+failing the one pipeline. Calvados has every shader converted first by a helper process
+(`calvados --convert-check`); one the helper dies on refuses its pipeline
+(`E_INVALIDARG`, which larp-gpu handles like D3DMetal's own refusals) and is kept, with
+the converter's message, in `~/Games/calvados/cache/convert-check/<converter build>/aborts`,
+for a proper fix. Answers are kept there too, so each shader is converted once.
+`CALVADOS_CONVERT_CHECK=0` turns it off; `CALVADOS_CONVERT_CHECK_DIR` moves the folder.
+`calvados --convert-check-test <shader.dxil>...` tries it on files.
+
 Diagnostics for this loop: `CALVADOS_TRACE=1` (the title's last host calls in a crash
-report), `CALVADOS_LOG=info|debug` (larp-gpu's log), symbolised crash reports.
+report), `CALVADOS_LOG=info|debug` (larp-gpu's log), symbolised crash reports,
+`LARP_SHADER_SAVE=<dir>` (each shader as the title gave it and as translated), and
+`scripts/calvados-tests.sh` (the Windows test programs, plus the `metalconvert` and
+`convertguard` checks of D3DMetal's converter).
 
 So the renderer milestones take **larp-gpu's existing D3D12 backend** and run it on
 D3DMetal instead of rewriting it on Metal. What remains for M5: D3D12 bindings with

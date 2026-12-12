@@ -8,7 +8,10 @@
 # One more check, "metalconvert" (run with all of them, or by name): larp-shader
 # translates a program with the high-word multiplies, and D3DMetal's converter to
 # Metal (the D3DMetal Calvados loads) converts its DXIL; it aborts on DXIL's
-# two-output multiply, as it did GTA VI.
+# two-output multiply, as it did GTA VI. And "convertguard": Calvados' convert check
+# (gpu/convert_check.rs) refuses a pipeline made from DXIL the converter aborts on
+# (tests/dxil/umul.dxil, larp-shader's multiply before the fix) instead of ending the
+# process, and lets the fixed one through.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 src="$root/apps/calvados/tests/pe"
@@ -20,7 +23,7 @@ command -v x86_64-w64-mingw32-gcc >/dev/null || { echo "x86_64-w64-mingw32-gcc (
 for def in "$src"/*.def; do
     x86_64-w64-mingw32-dlltool -d "$def" -l "$out/lib$(basename "$def" .def).a"
 done
-tests=${*:-$(cd "$src" && ls *.c | sed 's/\.c$//') metalconvert}
+tests=${*:-$(cd "$src" && ls *.c | sed 's/\.c$//') metalconvert convertguard}
 pass=0; fail=0
 
 # The converter of the D3DMetal Calvados loads (gpu/d3dmetal.rs: CALVADOS_D3DMETAL,
@@ -52,7 +55,25 @@ metalconvert() {
     esac
 }
 
+convertguard() {
+    [ -f "$out/mul_hi.dxil" ] || metalconvert >/dev/null || { echo "  FAIL convertguard: no translated shader"; return 1; }
+    rm -rf -- "${out:?}/convert-check"
+    CALVADOS_CONVERT_CHECK_DIR="$out/convert-check" perl -e 'alarm 120; exec @ARGV' "$bin" --convert-check-test \
+        "$root/apps/calvados/tests/dxil/umul.dxil" "$out/mul_hi.dxil" >"$out/convertguard.txt" 2>&1
+    refused=$(grep -c "umul.dxil: .*(refused)" "$out/convertguard.txt")
+    passed=$(grep "mul_hi.dxil: " "$out/convertguard.txt" | grep -vc "(refused)")
+    if [ "$refused" = 2 ] && [ "$passed" = 2 ] && grep -q "the process survived" "$out/convertguard.txt"; then
+        echo "  ok   convertguard: the aborting shader refused (2 ways), the fixed one made, the process survived"
+    else
+        echo "  FAIL convertguard (output: $out/convertguard.txt)"; return 1
+    fi
+}
+
 for t in $tests; do
+    if [ "$t" = convertguard ]; then
+        if convertguard; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+        continue
+    fi
     if [ "$t" = metalconvert ]; then
         if metalconvert; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
         continue

@@ -64,13 +64,32 @@ macro_rules! d3dmetal_forward {
 }
 
 d3dmetal_forward! {
-    D3D12CreateDevice(adapter, level, iid, out);
     D3D12GetDebugInterface(iid, out);
     D3D12SerializeRootSignature(desc, version, blob, error);
     D3D12SerializeVersionedRootSignature(desc, blob, error);
     CreateDXGIFactory1(iid, out);
     CreateDXGIFactory2(flags, iid, out);
     D3DCompile(data, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+}
+
+/// D3DMetal's `D3D12CreateDevice`, its pipeline methods wrapped by the convert check
+/// ([`super::convert_check`]).
+#[unsafe(no_mangle)]
+pub extern "win64" fn D3D12CreateDevice(adapter: usize, level: usize, iid: usize, out: usize) -> usize {
+    static F: OnceLock<usize> = OnceLock::new();
+    let f = *F.get_or_init(|| d3dmetal::get().ok().and_then(|d| d.sym("D3D12CreateDevice")).unwrap_or(0));
+    if f == 0 {
+        noted("D3D12CreateDevice: D3DMetal is not available");
+        return E_NOINTERFACE;
+    }
+    // SAFETY: D3DMetal's export of this name (Microsoft x64 convention).
+    let create: extern "win64" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(f) };
+    let hr = create(adapter, level, iid, out);
+    if (hr as i32) >= 0 && out != 0 {
+        // SAFETY: the out pointer D3DMetal just filled.
+        super::convert_check::hook(unsafe { *(out as *const usize) });
+    }
+    hr
 }
 
 // ---- kernel: Calvados' Win32 host ----

@@ -1,6 +1,7 @@
 //! The title's windows (AppKit, `appkit.m`) and its GPU: Apple's D3DMetal running in this
 //! process ([`d3dmetal`]).
 
+pub mod convert_check;
 pub mod d3dmetal;
 pub mod platform;
 
