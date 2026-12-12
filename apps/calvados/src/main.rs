@@ -9,6 +9,7 @@
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 compile_error!("calvados builds for x86_64-apple-darwin (the title's code is x86-64; it runs under Rosetta 2)");
 
+mod console_insn;
 mod crash;
 mod gpu;
 mod hooks;
@@ -94,6 +95,7 @@ fn main() -> Result<()> {
         host::implemented()
     );
     progress::stage(progress::LOADED);
+    gpu_caches();
     // larp's title hooks for a known build, before any title code runs.
     hooks::install(&path, exe.m.base);
     if std::env::var_os("CALVADOS_LIST_STUBS").is_some() {
@@ -138,4 +140,25 @@ fn main() -> Result<()> {
         std::process::exit(code as i32)
     })?;
     gpu::run()
+}
+
+/// larp-gpu's shader setup before the title runs: its replacement shaders (a folder of
+/// compiled `.dxil`, `LARP_SHADER_REPLACE`; an empty one by default, so its own
+/// translations are used) and its caches of translated shaders and compiled pipelines,
+/// kept across runs under `~/Games/calvados/cache`.
+fn gpu_caches() {
+    let data = host::drives_root().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    if std::env::var_os("LARP_SHADER_REPLACE").is_none() {
+        let replace = data.join("shader-replace");
+        let _ = std::fs::create_dir_all(&replace);
+        // SAFETY: set before any other thread of ours starts.
+        unsafe { std::env::set_var("LARP_SHADER_REPLACE", &replace) };
+    }
+    if let Err(e) = larp_gpu::shader_replace::open() {
+        eprintln!("calvados: replacement shaders: {e}");
+    }
+    let cache = data.join("cache");
+    let _ = std::fs::create_dir_all(&cache);
+    larp_gpu::pipeline::use_pipeline_cache(cache.join("pipelines"));
+    larp_gpu::shader_cache::use_shader_cache(cache.join("shaders"));
 }

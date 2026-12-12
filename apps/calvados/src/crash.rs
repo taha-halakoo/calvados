@@ -35,86 +35,13 @@ fn host_place(at: usize) -> Option<String> {
 /// Set by the first thread to report a fault: the others wait for the process to end.
 static REPORTING: AtomicBool = AtomicBool::new(false);
 
-/// Length of a cache write-back the Mac does not need at `code`: CLWB (`66 [REX] 0F AE /6`)
-/// or CLFLUSHOPT (`66 [REX] 0F AE /7`) with a memory operand. Rosetta has neither; memory
-/// is coherent between the CPU and the GPU here, so doing nothing is their whole effect.
-fn cache_writeback_len(code: &[u8; 16]) -> Option<usize> {
-    let mut i = 0;
-    if code[i] != 0x66 {
-        return None;
-    }
-    i += 1;
-    if (0x40..=0x4f).contains(&code[i]) {
-        i += 1;
-    }
-    if code[i] != 0x0f || code[i + 1] != 0xae {
-        return None;
-    }
-    i += 2;
-    let modrm = code[i];
-    let (md, reg, rm) = (modrm >> 6, modrm >> 3 & 7, modrm & 7);
-    if md == 3 || !(reg == 6 || reg == 7) {
-        return None;
-    }
-    i += 1;
-    let mut disp = match md {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    if rm == 4 {
-        let sib = code[i];
-        i += 1;
-        if md == 0 && sib & 7 == 5 {
-            disp = 4;
-        }
-    } else if md == 0 && rm == 5 {
-        disp = 4; // rip-relative
-    }
-    Some(i + disp)
-}
-
-/// Turns a cache write-back in the title's code into no-ops of its length and resumes
-/// after it: the first run of it traps here, later runs execute the no-ops.
-fn skip_cache_writeback(ss: &mut libc::__darwin_x86_thread_state64) -> bool {
-    let rip = ss.__rip as usize;
-    if crate::modules::module_at(rip).is_none() {
-        return false;
-    }
-    // SAFETY: 16 bytes of the title's mapped code at the faulting instruction.
-    let code = unsafe { (rip as *const [u8; 16]).read_unaligned() };
-    let Some(len) = cache_writeback_len(&code) else { return false };
-    static PATCHED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut patched = PATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    if !patched.contains(&rip) {
-        let page = rip & !0xfff;
-        let pages = (rip + len - page).next_multiple_of(0x1000);
-        // SAFETY: the title's own code pages, left writable and executable; `len` bytes of
-        // the instruction become no-ops (Rosetta translates the changed code again).
-        unsafe {
-            libc::mprotect(page as *mut libc::c_void, pages, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
-            std::ptr::write_bytes(rip as *mut u8, 0x90, len);
-        }
-        patched.push(rip);
-        if patched.len() <= 8 {
-            eprintln!(
-                "calvados: {} at {} made a no-op (memory is coherent on the Mac)",
-                if code[code.iter().position(|&b| b == 0xae).unwrap_or(0) + 1] >> 3 & 7 == 6 { "CLWB" } else { "CLFLUSHOPT" },
-                crate::modules::describe(rip)
-            );
-        }
-    }
-    ss.__rip += len as u64;
-    true
-}
-
 extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     if sig == libc::SIGILL {
         // SAFETY: the kernel hands a valid ucontext to an SA_SIGINFO handler; its thread
-        // state is ours to change before returning.
-        let ss = unsafe { &mut (*(*(ctx as *mut libc::ucontext_t)).uc_mcontext).__ss };
-        if skip_cache_writeback(ss) {
-            return;
+        // and float state are ours to change before returning.
+        let mc = unsafe { &mut *(*(ctx as *mut libc::ucontext_t)).uc_mcontext };
+        if crate::console_insn::emulate(&mut mc.__ss, &mut mc.__fs) {
+            return; // an instruction of the console's processor, done or changed
         }
     }
     if sig == libc::SIGTRAP {
