@@ -409,7 +409,7 @@ fn tuning() -> &'static Tuning {
 
 /// Asks macOS to run the calling thread as user-interactive work, its nearest to
 /// time-critical priority with MMCSS Pro Audio.
-fn raise_for_audio() {
+pub(crate) fn raise_for_audio() {
     // SAFETY: changes only the calling thread's QoS class.
     let ok = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) == 0 };
     tracing::info!(ok, "XMA decoder thread priority (user-interactive QoS)");
@@ -417,7 +417,7 @@ fn raise_for_audio() {
 
 /// The console's denormal handling (flush to zero, denormals are zero) for this
 /// thread, unless LARP_DENORMALS=keep.
-fn console_float_mode() {
+pub(crate) fn console_float_mode() {
     if std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep")) {
         return;
     }

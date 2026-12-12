@@ -40,7 +40,7 @@ pub fn exports() -> Vec<super::Export> {
         setlocale, localeconv, _lock_locales, _unlock_locales,
         // math
         acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cbrtf, ceilf, cos, cosf, erff, exp, exp2, exp2f,
-        expf, fmod, fmodf, frexp, ldexp, log, log10f, log2, log2f, logf, lroundf, modf, modff, nextafterf,
+        expf, fmax, fmaxf, fmin, fminf, fmod, fmodf, frexp, ldexp, log, log10f, log2, log2f, logf, lroundf, modf, modff, nextafterf,
         nexttowardf, pow, powf, remainderf, sin, sinf, sinhf, tan, tanf, _dtest, _fdtest, _fdsign,
         // random, sorting
         rand, srand, rand_s, qsort, bsearch,
@@ -804,6 +804,23 @@ extern "win64" fn atan2(y: f64, x: f64) -> f64 {
 
 extern "win64" fn atan2f(y: f32, x: f32) -> f32 {
     y.atan2(x)
+}
+
+// fmax and fmin: a NaN operand gives the other one, as Rust's max and min do.
+extern "win64" fn fmax(x: f64, y: f64) -> f64 {
+    x.max(y)
+}
+
+extern "win64" fn fmaxf(x: f32, y: f32) -> f32 {
+    x.max(y)
+}
+
+extern "win64" fn fmin(x: f64, y: f64) -> f64 {
+    x.min(y)
+}
+
+extern "win64" fn fminf(x: f32, y: f32) -> f32 {
+    x.min(y)
 }
 
 extern "win64" fn fmod(x: f64, y: f64) -> f64 {

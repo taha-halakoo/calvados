@@ -304,11 +304,11 @@ extern "win64" fn CreateEventA(_sa: usize, manual: Bool, initial: Bool, _name: u
     create(Obj::Event { manual: manual != 0, signaled: initial != 0 })
 }
 
-extern "win64" fn CreateEventW(sa: usize, manual: Bool, initial: Bool, name: usize) -> Handle {
+pub(crate) extern "win64" fn CreateEventW(sa: usize, manual: Bool, initial: Bool, name: usize) -> Handle {
     CreateEventA(sa, manual, initial, name)
 }
 
-extern "win64" fn SetEvent(h: Handle) -> Bool {
+pub(crate) extern "win64" fn SetEvent(h: Handle) -> Bool {
     with(h, |o| {
         if let Obj::Event { signaled, .. } = o {
             *signaled = true;
@@ -450,7 +450,7 @@ extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const Handle, all: Bool, m
     wait_many(hs, all != 0, ms)
 }
 
-extern "win64" fn CloseHandle(h: Handle) -> Bool {
+pub(crate) extern "win64" fn CloseHandle(h: Handle) -> Bool {
     if super::kernel_pseudo(h) {
         return TRUE;
     }

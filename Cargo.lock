@@ -102,6 +102,7 @@ dependencies = [
  "larp-formats",
  "larp-game",
  "larp-gpu",
+ "larp-opus",
  "larp-pe",
  "libc",
  "tracing",
