@@ -91,7 +91,11 @@ macro_rules! host_forward {
     (@word $a:ident) => { usize };
 }
 
+// `GetCurrentThread` and `GetCurrentProcess` are also names of old Carbon functions
+// (CoreServices, ApplicationServices): defined here, the linker takes ours, not Apple's.
 host_forward! {
+    GetCurrentThread();
+    GetCurrentProcess();
     AddVectoredExceptionHandler(first, handler);
     CloseHandle(h);
     CreateEventW(attributes, manual, initial, name);
