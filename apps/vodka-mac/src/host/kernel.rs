@@ -429,7 +429,7 @@ fn is_system_dll(name: &str) -> bool {
             n,
             "kernel32" | "kernelbase" | "ntdll" | "ucrtbase" | "advapi32" | "user32" | "ole32" | "combase"
                 | "bcrypt" | "ws2_32" | "winhttp" | "xmem" | "kernelx" | "d3d12_xs" | "xg_xs" | "mfplat"
-                | "mfreadwrite" | "gameinput" | "xapu" | "acphal" | "chad" | "xcrdapi"
+                | "mfreadwrite" | "gameinput" | "xapu" | "acphal" | "chad" | "xcrdapi" | "xgameruntime"
         )
 }
 

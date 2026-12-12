@@ -180,6 +180,13 @@ pub fn panel(stopped_by: &str) {
         eprintln!("   {:<40} {}  {:3}%  {}", m.name, bar(comp[i]), (comp[i] * 100.0).round() as u32, detail);
     }
     eprintln!("   network: {}/{} imports (sandboxed off, like MiniXS; not counted)", net.0, net.1);
+    let missing = crate::host::runtime::MISSING.lock().map(|m| m.clone()).unwrap_or_default();
+    if !missing.is_empty() {
+        eprintln!("   game runtime areas asked for, not implemented yet: {}", missing.len());
+        for m in missing.iter().take(12) {
+            eprintln!("     - {m}");
+        }
+    }
     eprintln!("   ── this run ──");
     let r = reached().unwrap_or(0);
     for (i, s) in STAGES.iter().enumerate() {

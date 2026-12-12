@@ -10,6 +10,7 @@ pub mod kernel;
 pub mod memory;
 pub mod misc;
 pub mod printf;
+pub mod runtime;
 pub mod strings;
 pub mod sync;
 pub mod ucrt;
@@ -39,6 +40,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(files::exports())
             .chain(misc::exports())
             .chain(xbox::exports())
+            .chain(runtime::exports())
         {
             t.insert(e.0, e.1);
         }
