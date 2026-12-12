@@ -6152,8 +6152,23 @@ impl<'a> Lower<'a> {
     }
 
     /// The high dword of a 32 Ã— 32-bit product.
+    ///
+    /// On macOS, a 64-bit product shifted down: D3DMetal's converter to Metal
+    /// (metal-shaderconverter) does not take DXIL's two-output multiplies
+    /// (`IMul` 41, `UMul` 42) and aborts the process on one.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
+        if cfg!(target_os = "macos") {
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let widen = if signed { Cast::SExt } else { Cast::ZExt };
+            let a = self.s.m.cast(c, widen, a, i64t);
+            let b = self.s.m.cast(c, widen, b, i64t);
+            let product = self.s.m.bin(c, Bin::Mul, a, b);
+            let k32 = self.s.m.int_const(i64t, 32);
+            let high = self.s.m.bin(c, Bin::LShr, product, k32);
+            return self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
+        }
         let i32t = self.s.t.i32;
         let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t; 2]);
         let opcode = if signed { 41 } else { 42 };
