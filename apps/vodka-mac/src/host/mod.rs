@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub mod files;
+pub mod gameinput;
 pub mod kernel;
 pub mod memory;
 pub mod misc;
@@ -17,6 +18,8 @@ pub mod sync;
 pub mod ucrt;
 pub mod xasync;
 pub mod xbox;
+pub mod xnetworking;
+pub mod xuser;
 
 /// One host function: its import name and its address.
 pub type Export = (&'static str, usize);
@@ -25,6 +28,20 @@ pub type Export = (&'static str, usize);
 #[macro_export]
 macro_rules! exports {
     ($($f:ident),* $(,)?) => { vec![$((stringify!($f), $f as *const () as usize)),*] };
+}
+
+/// Debug logging of ported larp code: dropped.
+#[macro_export]
+macro_rules! quiet {
+    ($($t:tt)*) => {};
+}
+
+/// Warnings of ported larp code: printed as written.
+#[macro_export]
+macro_rules! warn {
+    ($($t:tt)*) => {
+        eprintln!("vodka-mac: runtime: {}", stringify!($($t)*))
+    };
 }
 
 static TABLE: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
@@ -44,6 +61,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(xbox::exports())
             .chain(runtime::exports())
             .chain(net::exports())
+            .chain(gameinput::exports())
         {
             t.insert(e.0, e.1);
         }

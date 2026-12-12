@@ -190,6 +190,9 @@ fn bind(module: &'static Module) {
                 (None, ImportSymbol::Ordinal(o)) if imp.dll.eq_ignore_ascii_case("ws2_32.dll") => {
                     crate::host::net::ordinal_name(*o).and_then(crate::host::lookup)
                 }
+                (None, ImportSymbol::Ordinal(1)) if imp.dll.eq_ignore_ascii_case("gameinput.dll") => {
+                    crate::host::lookup("GameInputCreate")
+                }
                 (None, ImportSymbol::Ordinal(_)) => None,
             };
             let binding = match (&target, &shipped) {

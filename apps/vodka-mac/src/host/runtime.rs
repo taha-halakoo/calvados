@@ -95,7 +95,7 @@ pub type Interface = (Guid, Guid, &'static Object);
 
 /// The areas implemented so far.
 fn interfaces() -> Vec<Interface> {
-    [super::xasync::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
+    [super::xasync::INTERFACES, super::xuser::INTERFACES, super::xnetworking::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
 }
 
 /// Provider GUIDs (data1) to area names, for the log (from larp-hle).
@@ -168,4 +168,44 @@ extern "win64" fn XErrorReport(hr: HResult, message: *const u8) {
     // SAFETY: an optional NUL-terminated message.
     let m = if message.is_null() { String::new() } else { unsafe { super::cstr(message) } };
     eprintln!("[title] XErrorReport {:#010x}: {m}", hr as u32);
+}
+
+/// Writes `value` through `out` if it is non-null.
+pub fn put<T>(out: *mut T, value: T) -> HRESULT {
+    if out.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes room for a `T`.
+    unsafe { out.write(value) };
+    S_OK
+}
+
+/// Copies `text` and a NUL into the title's `size`-byte buffer and reports the bytes used.
+pub fn put_string(text: &str, size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
+    let len = text.len() + 1;
+    if buffer.is_null() || size < len {
+        return super::xasync::E_NOT_SUFFICIENT_BUFFER;
+    }
+    // SAFETY: the buffer holds `size` bytes, checked above.
+    unsafe {
+        buffer.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        buffer.add(text.len()).write(0);
+    }
+    if !used.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { used.write(len) };
+    }
+    S_OK
+}
+
+/// The title's NUL-terminated string, if any.
+pub fn text(s: *const std::ffi::c_char) -> Option<String> {
+    // SAFETY: the title passes a NUL-terminated string or null.
+    (!s.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy().into_owned())
+}
+
+/// A new registration token for callbacks nobody raises offline.
+pub fn token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
