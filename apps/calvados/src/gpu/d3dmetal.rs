@@ -65,6 +65,7 @@ fn load() -> Result<D3dMetal, String> {
     if lib == 0 {
         return Err(format!("dlopen {} failed", path.display()));
     }
+    preload_dxc(&path);
     let d = D3dMetal { lib, path };
     let anchor = d.sym("D3D12CreateDevice").ok_or("D3DMetal exports no D3D12CreateDevice")?;
     for (name, object) in [
@@ -77,6 +78,29 @@ fn load() -> Result<D3dMetal, String> {
         unsafe { (slot as *mut usize).write(object) };
     }
     Ok(d)
+}
+
+/// D3DMetal's `D3DCompile` compiles through DXC, which its `libdxccontainer` loads as
+/// `dlopen("libdxcompiler.dylib")`, a bare name only found when already loaded (Wine's
+/// paths find it there). Loaded here by its path in the framework's resources, beside
+/// `libdxccontainer`; without it `D3DCompile` throws `hlsl::Exception` and the process
+/// aborts.
+fn preload_dxc(d3dmetal: &std::path::Path) {
+    let Some(framework) = d3dmetal.ancestors().find(|p| p.extension().is_some_and(|e| e == "framework")) else {
+        return;
+    };
+    for at in ["Versions/A/Resources/libdxcompiler.dylib", "Resources/libdxcompiler.dylib"] {
+        let path = framework.join(at);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else { return };
+        // SAFETY: loading Apple's DXC library from D3DMetal's own resources.
+        if !unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) }.is_null() {
+            return;
+        }
+    }
+    eprintln!("calvados: D3DMetal's libdxcompiler.dylib not found beside it: D3DCompile will fail");
 }
 
 impl D3dMetal {
