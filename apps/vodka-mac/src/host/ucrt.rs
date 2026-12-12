@@ -64,7 +64,15 @@ type WinInt0 = extern "win64" fn() -> c_int;
 
 // ---- startup and exit ----
 
+fn in_title(p: *const usize) -> bool {
+    crate::modules::module_at(p as usize).is_some_and(|m| !m.is_dll())
+}
+
 extern "win64" fn _initterm(mut p: *const usize, end: *const usize) {
+    let title = in_title(p);
+    if title {
+        crate::progress::stage(crate::progress::CRT);
+    }
     while p < end {
         // SAFETY: a table of function pointers (or nulls) the title's CRT laid out.
         let f = unsafe { p.read() };
@@ -76,9 +84,15 @@ extern "win64" fn _initterm(mut p: *const usize, end: *const usize) {
         // SAFETY: walking the table.
         p = unsafe { p.add(1) };
     }
+    if title {
+        crate::progress::stage(crate::progress::GAME);
+    }
 }
 
 extern "win64" fn _initterm_e(mut p: *const usize, end: *const usize) -> c_int {
+    if in_title(p) {
+        crate::progress::stage(crate::progress::CRT);
+    }
     while p < end {
         // SAFETY: as in _initterm.
         let f = unsafe { p.read() };
@@ -271,6 +285,7 @@ extern "win64" fn exit(code: c_int) -> ! {
     run_atexit();
     flush_all();
     eprintln!("vodka-mac: the title exited (code {code})");
+    crate::progress::panel(&format!("the title exiting (code {code})"));
     std::process::exit(code)
 }
 
@@ -283,6 +298,7 @@ extern "win64" fn _exit(code: c_int) -> ! {
 fn fail(what: &str) -> ! {
     flush_all();
     eprintln!("vodka-mac: the title called {what}");
+    crate::progress::panel(what);
     std::process::exit(5)
 }
 

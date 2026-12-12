@@ -30,6 +30,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     if !frames.is_empty() {
         eprintln!("           code addresses on the stack: {}", frames.join(", "));
     }
+    crate::progress::panel(&format!("{name} at {}", place(rip)));
     std::process::exit(4);
 }
 

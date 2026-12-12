@@ -337,6 +337,7 @@ extern "win64" fn RaiseException(code: u32, _flags: u32, n: u32, args: *const us
         eprintln!("vodka-mac: the title raised exception {code:#010x}");
     }
     eprintln!("           exception dispatch (SEH unwinding) is milestone 3; stopping here.");
+    crate::progress::panel(&format!("exception {code:#010x} (no dispatcher yet)"));
     std::process::exit(6)
 }
 

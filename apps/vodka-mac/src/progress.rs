@@ -1,0 +1,196 @@
+//! The port's progress, measured on the title being run: how far this run
+//! got (stages, printed live as they are reached) and how much of each
+//! milestone is done (from what the title imports and what the host
+//! really implements), with a panel printed when the run stops.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use crate::modules::{BINDINGS, Binding};
+
+/// Startup stages, in the order a title reaches them.
+pub const STAGES: [&str; 8] = [
+    "modules mapped and bound",
+    "shipped DLLs initialised (DllMain)",
+    "C runtime started",
+    "static constructors finished: game code running",
+    "Xbox system layer reached",
+    "GPU device created",
+    "first frame on screen",
+    "in game",
+];
+
+pub const LOADED: usize = 0;
+pub const DLLS: usize = 1;
+pub const CRT: usize = 2;
+pub const GAME: usize = 3;
+pub const XBOX: usize = 4;
+
+static REACHED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static START: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn elapsed() -> f64 {
+    START.lock().ok().and_then(|s| s.map(|t| t.elapsed().as_secs_f64())).unwrap_or(0.0)
+}
+
+/// Starts the clock.
+pub fn start() {
+    if let Ok(mut s) = START.lock() {
+        *s = Some(Instant::now());
+    }
+}
+
+/// Marks `stage` as reached (printed live the first time).
+pub fn stage(stage: usize) {
+    let prev = REACHED.load(Ordering::Acquire);
+    if prev != usize::MAX && prev >= stage {
+        return;
+    }
+    if REACHED.compare_exchange(prev, stage, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    eprintln!("  ▸ [{:7.2}s] stage {}/{}: {}  ({}% of the port)", elapsed(), stage + 1, STAGES.len(), STAGES[stage], overall());
+}
+
+/// The highest stage reached.
+pub fn reached() -> Option<usize> {
+    let r = REACHED.load(Ordering::Acquire);
+    (r != usize::MAX).then_some(r)
+}
+
+// ---- milestones ----
+
+struct Milestone {
+    name: &'static str,
+    /// Share of the whole port, in percent.
+    weight: f64,
+}
+
+const MILESTONES: [Milestone; 7] = [
+    Milestone { name: "M1 loader (PE, TEB, TLS, imports)", weight: 5.0 },
+    Milestone { name: "M2 Windows core (kernel, CRT, files)", weight: 15.0 },
+    Milestone { name: "M3 exceptions (SEH, C++ throw, unwind)", weight: 10.0 },
+    Milestone { name: "M4 Xbox system (xmem, storage)", weight: 15.0 },
+    Milestone { name: "M5 Metal renderer: first frame", weight: 25.0 },
+    Milestone { name: "M6 Metal renderer: the world", weight: 20.0 },
+    Milestone { name: "M7 audio and input", weight: 10.0 },
+];
+
+const NETWORK: usize = usize::MAX;
+
+/// Imports that are bound to host code which only stands in for now.
+const PLACEHOLDERS: &[&str] = &[
+    "RaiseException", "AddVectoredExceptionHandler", "RemoveVectoredExceptionHandler", "SetUnhandledExceptionFilter",
+    "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "signal", "RegisterClassExA", "CreateWindowExA",
+    "DefWindowProcA", "ShowWindow", "PeekMessageA", "DispatchMessageA", "TranslateMessage",
+];
+
+const EXCEPTIONS: &[&str] = &[
+    "RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwind", "RtlUnwindEx", "RtlPcToFileHeader",
+    "RaiseException", "__C_specific_handler", "AddVectoredExceptionHandler", "RemoveVectoredExceptionHandler",
+    "SetUnhandledExceptionFilter", "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "_CxxThrowException",
+    "__CxxFrameHandler3", "__CxxFrameHandler4", "_seh_filter_exe", "_seh_filter_dll",
+];
+
+/// Which milestone an import belongs to.
+fn milestone_of(dll: &str, name: &str) -> usize {
+    let d = dll.to_ascii_lowercase();
+    let d = d.trim_end_matches(".dll");
+    if EXCEPTIONS.contains(&name) {
+        return 2;
+    }
+    match d {
+        "ws2_32" | "winhttp" | "crypt32" => NETWORK,
+        "d3d12_xs" | "xg_xs" | "dxgi" => 4,
+        _ if d.starts_with("ext-ms-win-rtcore-ntuser") => 4,
+        "xapu" | "acphal" | "chad" | "xaudio2_9" | "gameinput" | "mfplat" | "mfreadwrite" => 6,
+        "xmem" | "xcrdapi" | "kernelx" | "xgameruntime" => 3,
+        _ => 1,
+    }
+}
+
+/// (done, total) imports per milestone, and for the network group.
+fn counts() -> ([(usize, usize); 7], (usize, usize)) {
+    let mut c = [(0usize, 0usize); 7];
+    let mut net = (0, 0);
+    for (dll, name, b) in BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let done = match b {
+            Binding::Stub => false,
+            Binding::Shipped => true,
+            Binding::Host => !PLACEHOLDERS.contains(&name.as_str()),
+        };
+        let m = milestone_of(dll, name);
+        let slot = if m == NETWORK { &mut net } else { &mut c[m] };
+        slot.1 += 1;
+        if done {
+            slot.0 += 1;
+        }
+    }
+    (c, net)
+}
+
+fn ratio((done, total): (usize, usize)) -> f64 {
+    if total == 0 { 0.0 } else { done as f64 / total as f64 }
+}
+
+/// Completion of each milestone, 0..1.
+fn completion() -> [f64; 7] {
+    let (c, _) = counts();
+    // Renderer milestones also need the Metal backend, which does not exist yet:
+    // their imports are only a small part of that work.
+    let renderer_ready = 0.0;
+    [
+        1.0,
+        ratio(c[1]),
+        ratio(c[2]),
+        ratio(c[3]),
+        0.2 * ratio(c[4]) + 0.8 * renderer_ready,
+        0.0,
+        0.5 * ratio(c[6]),
+    ]
+}
+
+/// The whole port, in percent.
+pub fn overall() -> u32 {
+    let done: f64 = completion().iter().zip(MILESTONES.iter()).map(|(c, m)| c * m.weight).sum();
+    done.round() as u32
+}
+
+fn bar(f: f64) -> String {
+    let n = (f * 24.0).round() as usize;
+    format!("{}{}", "█".repeat(n), "░".repeat(24 - n.min(24)))
+}
+
+/// The progress panel, printed when the run stops.
+pub fn panel(stopped_by: &str) {
+    let (c, net) = counts();
+    let comp = completion();
+    let rule = "─".repeat(78);
+    eprintln!();
+    eprintln!("── vodka-mac port progress {}", &rule[..rule.len() - 27 * 3]);
+    eprintln!("   {:<40} {}  {:3}%", "OVERALL", bar(f64::from(overall()) / 100.0), overall());
+    for (i, m) in MILESTONES.iter().enumerate() {
+        let detail = match i {
+            0 => "loader works".to_owned(),
+            5 => "starts after M5".to_owned(),
+            4 => format!("{}/{} imports; Metal backend not started", c[i].0, c[i].1),
+            _ => format!("{}/{} imports", c[i].0, c[i].1),
+        };
+        eprintln!("   {:<40} {}  {:3}%  {}", m.name, bar(comp[i]), (comp[i] * 100.0).round() as u32, detail);
+    }
+    eprintln!("   network: {}/{} imports (sandboxed off, like MiniXS; not counted)", net.0, net.1);
+    eprintln!("   ── this run ──");
+    let r = reached().unwrap_or(0);
+    for (i, s) in STAGES.iter().enumerate() {
+        let mark = if i <= r { "✔" } else if i == r + 1 { "✘" } else { "·" };
+        eprintln!("   {mark} {s}");
+    }
+    eprintln!("   stopped at {stopped_by}, after {:.2}s", elapsed());
+    eprintln!("{rule}");
+}
+
+/// Whether `dll` is part of the Xbox system (reaching it marks the XBOX stage).
+pub fn is_xbox_dll(dll: &str) -> bool {
+    matches!(milestone_of(dll, ""), 3 | 4 | 6)
+}

@@ -86,5 +86,9 @@ extern "win64" fn unimplemented(index: u64, from: u64) -> ! {
     eprintln!("vodka-mac: the title called {what}");
     eprintln!("           from {} (return address)", crate::modules::describe(from as usize));
     eprintln!("           which the macOS host does not provide yet: this is the next function to implement.");
+    if crate::progress::is_xbox_dll(what.split('!').next().unwrap_or("")) {
+        crate::progress::stage(crate::progress::XBOX);
+    }
+    crate::progress::panel(&what);
     std::process::exit(3);
 }

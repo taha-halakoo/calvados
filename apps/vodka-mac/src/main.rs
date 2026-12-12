@@ -13,6 +13,7 @@ mod crash;
 mod host;
 mod image;
 mod modules;
+mod progress;
 mod stubs;
 mod thread;
 
@@ -55,6 +56,7 @@ pub fn run_dll_inits() {
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: vodka-mac <title.exe>")?;
     let path = std::path::PathBuf::from(path);
+    progress::start();
     eprintln!("vodka-mac: loading {}", path.display());
 
     let exe = modules::load_exe(&path)?;
@@ -76,6 +78,7 @@ fn main() -> Result<()> {
         total - stubs,
         host::implemented()
     );
+    progress::stage(progress::LOADED);
     if std::env::var_os("VODKA_LIST_STUBS").is_some() {
         for n in stubs::names() {
             eprintln!("    stub  {n}");
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
     }
     if std::env::var_os("VODKA_LOAD_ONLY").is_some() {
         eprintln!("vodka-mac: VODKA_LOAD_ONLY set: stopping before any title code runs");
+        progress::panel("VODKA_LOAD_ONLY (nothing run)");
         return Ok(());
     }
     crash::install();
@@ -97,6 +101,7 @@ fn main() -> Result<()> {
     let runner = std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
         thread::enter();
         run_dll_inits();
+        progress::stage(progress::DLLS);
         for cb in callbacks {
             // SAFETY: a TLS callback of the title, DLL_PROCESS_ATTACH.
             let f: extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(cb) };
@@ -108,5 +113,6 @@ fn main() -> Result<()> {
     })?;
     let code = runner.join().map_err(|_| anyhow::anyhow!("the title thread panicked"))?;
     eprintln!("vodka-mac: the title's entry point returned {code}");
+    progress::panel(&format!("the title's entry point returning {code}"));
     Ok(())
 }

@@ -163,6 +163,20 @@ pub fn export(module: &'static Module, name: &str) -> Option<usize> {
     }
 }
 
+/// How one import was bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// A host function of ours.
+    Host,
+    /// An export of a DLL the title ships.
+    Shipped,
+    /// A reporting stub: not provided yet.
+    Stub,
+}
+
+/// Every import binding made so far: (dll, function, binding).
+pub static BINDINGS: Mutex<Vec<(String, String, Binding)>> = Mutex::new(Vec::new());
+
 /// Points every IAT slot of `module` at its target.
 fn bind(module: &'static Module) {
     let dir = title_dir();
@@ -175,6 +189,12 @@ fn bind(module: &'static Module) {
                 (None, ImportSymbol::Name { name, .. }) => crate::host::lookup(name),
                 (None, ImportSymbol::Ordinal(_)) => None,
             };
+            let binding = match (&target, &shipped) {
+                (None, _) => Binding::Stub,
+                (Some(_), Some(_)) => Binding::Shipped,
+                (Some(_), None) => Binding::Host,
+            };
+            BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).push((imp.dll.clone(), e.symbol.to_string(), binding));
             let at = target.unwrap_or_else(|| crate::stubs::stub(&imp.dll, &e.symbol.to_string()));
             // SAFETY: the IAT slot lies inside the mapped image, still writable.
             unsafe { (module.m.at(e.iat_slot_rva) as *mut u64).write_unaligned(at as u64) };
