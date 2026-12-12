@@ -40,59 +40,98 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
+// One body for both object formats: Windows (COFF, with unwind data for the SEH
+// directives) and macOS (Mach-O, Calvados: C symbols take a leading underscore).
+#[cfg(windows)]
+macro_rules! seh {
+    ($s:literal) => {
+        $s
+    };
+}
+#[cfg(not(windows))]
+macro_rules! seh {
+    ($s:literal) => {
+        ""
+    };
+}
+#[cfg(windows)]
+macro_rules! sym {
+    ($s:literal) => {
+        $s
+    };
+}
+#[cfg(not(windows))]
+macro_rules! sym {
+    ($s:literal) => {
+        concat!("_", $s)
+    };
+}
+#[cfg(windows)]
+macro_rules! text_section {
+    () => {
+        ".section .text,\"xr\""
+    };
+}
+#[cfg(not(windows))]
+macro_rules! text_section {
+    () => {
+        ".text"
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
-    ".section .text,\"xr\"",
+    text_section!(),
     ".p2align 4",
-    ".globl larp_read_in_place",
-    ".def larp_read_in_place; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place",
-    "larp_read_in_place:",
+    concat!(".globl ", sym!("larp_read_in_place")),
+    seh!(".def larp_read_in_place; .scl 2; .type 32; .endef"),
+    seh!(".seh_proc larp_read_in_place"),
+    concat!(sym!("larp_read_in_place"), ":"),
     "push rdi",
-    ".seh_pushreg rdi",
+    seh!(".seh_pushreg rdi"),
     "push rsi",
-    ".seh_pushreg rsi",
-    ".seh_endprologue",
+    seh!(".seh_pushreg rsi"),
+    seh!(".seh_endprologue"),
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
     "shr rcx, 3",
-    ".globl larp_read_in_place_at",
-    "larp_read_in_place_at:",
+    concat!(".globl ", sym!("larp_read_in_place_at")),
+    concat!(sym!("larp_read_in_place_at"), ":"),
     "rep movsq",
     "mov rcx, r8",
     "and rcx, 7",
     "rep movsb",
-    ".globl larp_read_in_place_end",
-    "larp_read_in_place_end:",
+    concat!(".globl ", sym!("larp_read_in_place_end")),
+    concat!(sym!("larp_read_in_place_end"), ":"),
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
     "ret",
-    ".globl larp_read_in_place_fault",
-    "larp_read_in_place_fault:",
+    concat!(".globl ", sym!("larp_read_in_place_fault")),
+    concat!(sym!("larp_read_in_place_fault"), ":"),
     "mov eax, 1",
     "pop rsi",
     "pop rdi",
     "ret",
-    ".seh_endproc",
+    seh!(".seh_endproc"),
     ".p2align 4",
-    ".globl larp_read_in_place_avx2",
-    ".def larp_read_in_place_avx2; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place_avx2",
-    "larp_read_in_place_avx2:",
+    concat!(".globl ", sym!("larp_read_in_place_avx2")),
+    seh!(".def larp_read_in_place_avx2; .scl 2; .type 32; .endef"),
+    seh!(".seh_proc larp_read_in_place_avx2"),
+    concat!(sym!("larp_read_in_place_avx2"), ":"),
     "push rdi",
-    ".seh_pushreg rdi",
+    seh!(".seh_pushreg rdi"),
     "push rsi",
-    ".seh_pushreg rsi",
-    ".seh_endprologue",
+    seh!(".seh_pushreg rsi"),
+    seh!(".seh_endprologue"),
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
     "shr rcx, 7",
     "jz 3f",
-    ".globl larp_read_in_place_avx2_at",
-    "larp_read_in_place_avx2_at:",
+    concat!(".globl ", sym!("larp_read_in_place_avx2_at")),
+    concat!(sym!("larp_read_in_place_avx2_at"), ":"),
     "4:",
     "vmovdqu ymm0, ymmword ptr [rsi]",
     "vmovdqu ymm1, ymmword ptr [rsi + 32]",
@@ -128,24 +167,25 @@ std::arch::global_asm!(
     "mov rcx, r8",
     "and rcx, 7",
     "rep movsb",
-    ".globl larp_read_in_place_avx2_end",
-    "larp_read_in_place_avx2_end:",
+    concat!(".globl ", sym!("larp_read_in_place_avx2_end")),
+    concat!(sym!("larp_read_in_place_avx2_end"), ":"),
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
     "ret",
-    ".globl larp_read_in_place_avx2_fault",
-    "larp_read_in_place_avx2_fault:",
+    concat!(".globl ", sym!("larp_read_in_place_avx2_fault")),
+    concat!(sym!("larp_read_in_place_avx2_fault"), ":"),
     "vzeroupper",
     "mov eax, 1",
     "pop rsi",
     "pop rdi",
     "ret",
-    ".seh_endproc",
+    seh!(".seh_endproc"),
 );
 
+// The routines take their arguments in rcx, rdx and r8: the Microsoft x64 convention.
 #[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
+unsafe extern "win64" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
@@ -186,7 +226,7 @@ fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
-    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe extern "win64" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched and the
         // faulting thread's context.
         unsafe {

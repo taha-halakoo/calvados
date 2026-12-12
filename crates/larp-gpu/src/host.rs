@@ -642,7 +642,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// with one is held by its owner alone: no descriptor slot keeps it
 /// (`HostHeap::kept`) and no list (`HostList::keep`).
 pub(crate) fn references(object: &impl Interface) -> u32 {
-    type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+    type Method = unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32;
     let raw = object.as_raw();
     // SAFETY: a live COM object, whose first three methods are those of
     // `IUnknown` (query, add a reference, release one); the pair leaves the
@@ -754,9 +754,9 @@ struct Gone {
 
 #[repr(C)]
 struct GoneMethods {
-    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
-    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    query: unsafe extern "win64" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32,
 }
 
 /// The key of [`Gone`] in an object's private data.
@@ -791,7 +791,7 @@ impl Gone {
         }
     }
 
-    unsafe extern "system" fn query(
+    unsafe extern "win64" fn query(
         this: *mut std::ffi::c_void,
         iid: *const windows::core::GUID,
         out: *mut *mut std::ffi::c_void,
@@ -811,12 +811,12 @@ impl Gone {
         windows::Win32::Foundation::E_NOINTERFACE
     }
 
-    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "win64" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
         unsafe { &*this.cast::<Gone>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "win64" fn release(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
         let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
@@ -2805,7 +2805,9 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
-        let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+        let wide: Vec<u16> = text().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a plain call on a live object, with a terminated name that outlives it.
+        let _ = unsafe { object.SetName(windows::core::PCWSTR(wide.as_ptr())) };
     }
 }
 
@@ -5931,9 +5933,9 @@ pub(crate) fn settle_for_fence() {
 static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 type AvSetMmThreadCharacteristicsWFn =
-    unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+    unsafe extern "win64" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
 type AvRevertMmThreadCharacteristicsFn =
-    unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    unsafe extern "win64" fn(*mut std::ffi::c_void) -> i32;
 
 struct AvrtFns {
     set: AvSetMmThreadCharacteristicsWFn,
@@ -13763,8 +13765,9 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     ) != 0
 }
 
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
+// On macOS, Calvados' Win32 host provides it.
+#[cfg_attr(windows, link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "win64" {
     /// The kernel's write into a process's memory, `(process, address,
     /// bytes, length, written out)`: an NTSTATUS, negative when a page of
     /// the range is not there or not writable. It changes no protection.
@@ -15069,7 +15072,7 @@ impl Host {
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+    extern "win64" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
@@ -15101,12 +15104,12 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
+    #[cfg_attr(windows, link(name = "user32"))]
+    unsafe extern "win64" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
-    #[link(name = "shcore")]
-    unsafe extern "system" {
+    #[cfg_attr(windows, link(name = "shcore"))]
+    unsafe extern "win64" {
         fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
@@ -15819,7 +15822,7 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
-extern "system" fn window_proc(
+extern "win64" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -16105,7 +16108,7 @@ fn post_refit(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(REFIT), LPARAM(0)) };
 }
 
-extern "system" fn backdrop_proc(
+extern "win64" fn backdrop_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -16197,8 +16200,8 @@ struct PerMonitorDpiAwareness(isize);
 
 impl PerMonitorDpiAwareness {
     fn enter() -> Self {
-        #[link(name = "user32")]
-        unsafe extern "system" {
+        #[cfg_attr(windows, link(name = "user32"))]
+        unsafe extern "win64" {
             fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         }
         const PER_MONITOR_AWARE_V2: isize = -4;
@@ -16210,8 +16213,8 @@ impl PerMonitorDpiAwareness {
 impl Drop for PerMonitorDpiAwareness {
     fn drop(&mut self) {
         if self.0 != 0 {
-            #[link(name = "user32")]
-            unsafe extern "system" {
+            #[cfg_attr(windows, link(name = "user32"))]
+            unsafe extern "win64" {
                 fn SetThreadDpiAwarenessContext(context: isize) -> isize;
             }
             // SAFETY: self.0 is the previous context returned by enter().
@@ -17186,8 +17189,8 @@ mod borderless_tests {
 
     #[test]
     fn per_monitor_dpi_scope_restores_the_thread_context() {
-        #[link(name = "user32")]
-        unsafe extern "system" {
+        #[cfg_attr(windows, link(name = "user32"))]
+        unsafe extern "win64" {
             fn GetThreadDpiAwarenessContext() -> isize;
             fn AreDpiAwarenessContextsEqual(first: isize, second: isize) -> i32;
         }

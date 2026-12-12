@@ -529,9 +529,15 @@ fn folder() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("streamline"))
 }
 
+#[cfg(windows)]
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(not(windows))]
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.to_string_lossy().encode_utf16().chain(Some(0)).collect()
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -731,8 +737,8 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         ui_context: u32,
         signature_settings: *mut c_void,
     }
-    #[link(name = "wintrust")]
-    unsafe extern "system" {
+    #[cfg_attr(windows, link(name = "wintrust"))]
+    unsafe extern "win64" {
         fn WinVerifyTrust(window: *mut c_void, action: *const Guid, data: *mut TrustData) -> i32;
     }
     const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);

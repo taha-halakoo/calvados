@@ -1845,7 +1845,7 @@ struct MemoryStatusEx {
 }
 
 fn memory_status() -> Option<MemoryStatusEx> {
-    unsafe extern "system" {
+    unsafe extern "win64" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     }
     let mut mem = MemoryStatusEx {
@@ -2059,8 +2059,8 @@ fn sync_driver_compiler_priority(bulk: bool) {
             THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
         };
 
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
+        #[cfg_attr(windows, link(name = "ntdll", kind = "raw-dylib"))]
+        unsafe extern "win64" {
             fn NtQueryInformationThread(
                 thread: *mut c_void,
                 class: u32,
@@ -2070,8 +2070,8 @@ fn sync_driver_compiler_priority(bulk: bool) {
             ) -> i32;
         }
 
-        #[link(name = "kernelbase", kind = "raw-dylib")]
-        unsafe extern "system" {
+        #[cfg_attr(windows, link(name = "kernelbase", kind = "raw-dylib"))]
+        unsafe extern "win64" {
             fn GetThreadDescription(thread: *mut c_void, description: *mut *mut u16) -> i32;
         }
 

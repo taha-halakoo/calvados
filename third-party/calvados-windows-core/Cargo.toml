@@ -1,0 +1,25 @@
+[package]
+name = "calvados-windows-core"
+version = "0.62.2"
+edition = "2021"
+description = "windows-core 0.62.2 with Microsoft x64 (win64) COM vtables, so COM calls work on macOS (D3DMetal)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "windows_core"
+
+[dependencies]
+windows-implement = { version = "0.60.2", default-features = false }
+windows-interface = { version = "0.59.3", default-features = false }
+windows-link = { version = "0.2.1", default-features = false }
+windows-result = { version = "0.4.1", default-features = false }
+windows-strings = { version = "0.5.1", default-features = false }
+
+[features]
+default = ["std"]
+std = ["windows-result/std", "windows-strings/std"]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(windows_raw_dylib, windows_slim_errors)"]

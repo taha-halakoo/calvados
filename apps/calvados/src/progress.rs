@@ -136,10 +136,11 @@ fn ratio((done, total): (usize, usize)) -> f64 {
 }
 
 /// The renderer's steps (milestone 5), and whether each is done.
-const RENDERER: [(&str, bool); 5] = [
+const RENDERER: [(&str, bool); 6] = [
     ("D3DMetal in calvados' process", true),
     ("window, display and event host for D3DMetal", true),
-    ("larp-gpu built for macOS on D3DMetal", false),
+    ("larp-gpu compiles for macOS", true),
+    ("larp-gpu linked into calvados (76 platform symbols)", false),
     ("the title's Xbox D3D12 device", false),
     ("the title's first frame", false),
 ];

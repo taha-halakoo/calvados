@@ -6,6 +6,10 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+// macOS (Calvados): `windows_sys` paths from bindings with the Microsoft x64 convention.
+#[cfg(not(windows))]
+extern crate calvados_windows_sys as windows_sys;
+
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;

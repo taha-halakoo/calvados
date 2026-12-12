@@ -13,7 +13,6 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -21,6 +20,13 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+
+# macOS (Calvados): `windows_sys` paths from bindings with the Microsoft x64 convention.
+[target.'cfg(not(windows))'.dependencies]
+calvados-windows-sys = { path = "../../third-party/calvados-windows-sys" }
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).

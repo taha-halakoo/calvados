@@ -147,9 +147,9 @@ unsafe fn com_add_ref(ptr: This) {
         return;
     }
     // SAFETY: every console/host COM object starts with a vtable pointer whose
-    // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
+    // slot 1 is `extern "win64" fn(This) -> u32` (`AddRef`).
     let vtable = unsafe { (*ptr).table() };
-    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
+    let add_ref: extern "win64" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
     add_ref(ptr);
 }
 
@@ -163,7 +163,7 @@ unsafe fn com_release(ptr: This) {
         return;
     }
     let vtable = unsafe { (*ptr).table() };
-    let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
+    let release: extern "win64" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
     release(ptr);
 }
 
@@ -1045,7 +1045,7 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
-        $(extern "system" fn $name(this: This $(, $a: $t)*) {
+        $(extern "win64" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
             f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
@@ -1166,11 +1166,11 @@ fn record(handle: u64) -> [u64; RECORD] {
 // ---------------------------------------------------------------------------
 // The methods that write their calls down.
 
-extern "system" fn list_close(this: This) -> HRESULT {
+extern "win64" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
 }
-extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+extern "win64" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1179,7 +1179,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     front(this).begin(kind, pipeline);
     S_OK
 }
-extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+extern "win64" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     list_reset(this, allocator, pipeline)
 }
 
@@ -1190,7 +1190,7 @@ struct Upload(Vec<u8>, u64, u64);
 /// As [`super::allocate_upload`]: the block is made now (the title writes
 /// it at once); the list of ours keeps it and its state is told its range
 /// in order.
-extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+extern "win64" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -1215,7 +1215,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     place
 }
 
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
         let f = front(this);
         // SAFETY: the title passes `count` barriers.
@@ -1257,7 +1257,7 @@ const MOST_RECORDS: u32 = 1024;
 /// its kind and count, then the records. Not carried (a group of a kind
 /// unknown, too many): null groups, which `crate::barriers` takes as a full
 /// barrier.
-extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let carried = !groups.is_null() && count > 0 && count <= MOST_GROUPS && {
         // SAFETY: the title passes `count` groups.
         let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
@@ -1300,19 +1300,19 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
-extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+extern "win64" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
     front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
-extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
+extern "win64" fn scissors(this: This, count: u32, items: *const RECT) {
     let count = if items.is_null() { 0 } else { count };
     front(this).put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
-extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
-extern "system" fn heaps(this: This, count: u32, items: *const This) {
+extern "win64" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
     let f = front(this);
     if count > 0 {
@@ -1331,10 +1331,10 @@ fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, off
         &[bytes_of(values, count as usize)],
     );
 }
-extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+extern "win64" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
     constants(this, COMPUTE_CONSTANTS, slot, count, values, offset);
 }
-extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+extern "win64" fn graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
     constants(this, GRAPHICS_CONSTANTS, slot, count, values, offset);
 }
 
@@ -1347,10 +1347,10 @@ fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
         &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
     );
 }
-extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+extern "win64" fn compute_table(this: This, slot: u32, handle: u64) {
     bind_table(this, true, slot, handle);
 }
-extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+extern "win64" fn graphics_table(this: This, slot: u32, handle: u64) {
     bind_table(this, false, slot, handle);
 }
 
@@ -1360,24 +1360,24 @@ fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     let size = state::root_size(compute, uav, slot, address);
     front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
 }
-extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+extern "win64" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
 }
-extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+extern "win64" fn graphics_srv(this: This, slot: u32, address: u64) {
     root_view(this, false, false, slot, address);
 }
-extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+extern "win64" fn compute_uav(this: This, slot: u32, address: u64) {
     root_view(this, true, true, slot, address);
 }
-extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+extern "win64" fn graphics_uav(this: This, slot: u32, address: u64) {
     root_view(this, false, true, slot, address);
 }
 
-extern "system" fn index_buffer(this: This, view: *const IndexView) {
+extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     let given = !view.is_null();
     front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
-extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+extern "win64" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
     let given = !views.is_null();
     front(this).put_with(
         VERTEX_BUFFERS,
@@ -1385,7 +1385,7 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
         &[bytes_of(views, if given { count as usize } else { 0 })],
     );
 }
-extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+extern "win64" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -1406,7 +1406,7 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         &[bytes_of(records.as_ptr(), records.len())],
     );
 }
-extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
+extern "win64" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     if handle == 0 || color.is_null() {
         return;
     }
@@ -1418,7 +1418,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
     );
 }
-extern "system" fn clear_dsv(
+extern "win64" fn clear_dsv(
     this: This,
     handle: u64,
     flags: u32,
@@ -1438,7 +1438,7 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
-extern "system" fn copy_texture_region(
+extern "win64" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -1464,7 +1464,7 @@ extern "system" fn copy_texture_region(
     );
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-extern "system" fn copy_texture_region_x(
+extern "win64" fn copy_texture_region_x(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -1878,7 +1878,7 @@ mod upload_tests {
                 unsafe { (*self.dropped).store(true, Ordering::SeqCst) };
             }
         }
-        extern "system" fn dummy_release(this: This) -> u32 {
+        extern "win64" fn dummy_release(this: This) -> u32 {
             object::release_boxed::<Dummy>(this)
         }
         static DUMMY_TABLE: Table<8> = {

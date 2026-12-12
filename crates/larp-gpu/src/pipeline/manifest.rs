@@ -569,6 +569,7 @@ fn exe_hash() -> io::Result<[u8; 32]> {
 /// The loaded module `name`: its path and the bytes of its file, or that it
 /// is not loaded.
 fn module(name: &str) -> Vec<u8> {
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const ROOM: usize = 32_768;
@@ -587,7 +588,10 @@ fn module(name: &str) -> Vec<u8> {
         out.extend_from_slice(b": no path");
         return out;
     };
+    #[cfg(windows)]
     let path = PathBuf::from(OsString::from_wide(path));
+    #[cfg(not(windows))]
+    let path = PathBuf::from(String::from_utf16_lossy(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
     match module_bytes(&path) {

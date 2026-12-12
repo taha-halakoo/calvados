@@ -106,6 +106,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "calvados-windows"
+version = "0.62.2"
+dependencies = [
+ "calvados-windows-core",
+ "windows-link",
+]
+
+[[package]]
+name = "calvados-windows-core"
+version = "0.62.2"
+dependencies = [
+ "windows-implement",
+ "windows-interface",
+ "windows-link",
+ "windows-result",
+ "windows-strings",
+]
+
+[[package]]
+name = "calvados-windows-sys"
+version = "0.61.2"
+dependencies = [
+ "windows-link",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,6 +313,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "calvados-windows",
+ "calvados-windows-sys",
  "cc",
  "larp-formats",
  "larp-pipeline",
@@ -366,6 +394,7 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "calvados-windows-sys",
  "larp-tracy",
  "thiserror",
  "windows",

@@ -302,7 +302,7 @@ impl Locked<'static> {
     fn take() -> Self {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
-        let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let lock: extern "win64" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
         Locked(t)
     }
@@ -311,7 +311,7 @@ impl Locked<'static> {
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // SAFETY: as above.
-        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
+        let unlock: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
     }
 }
@@ -1637,7 +1637,7 @@ mod tests {
         });
         assert!(!arena.0.is_null());
         let (mut used, mut peak, mut starved) = (0u64, 0u64, 0u8);
-        extern "system" fn unlock(_: usize) {}
+        extern "win64" fn unlock(_: usize) {}
         let title = Title {
             lock: 0,
             lock_fn: 0,
@@ -1897,14 +1897,14 @@ mod tests {
     static TEST_PEAK: AtomicU64 = AtomicU64::new(0);
     static TEST_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
 
-    extern "system" fn test_lock(addr: usize) {
+    extern "win64" fn test_lock(addr: usize) {
         let flag = unsafe { &*(addr as *const std::sync::atomic::AtomicBool) };
         while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             std::hint::spin_loop();
         }
     }
 
-    extern "system" fn test_unlock(addr: usize) {
+    extern "win64" fn test_unlock(addr: usize) {
         let flag = unsafe { &*(addr as *const std::sync::atomic::AtomicBool) };
         flag.store(false, Ordering::Release);
     }
@@ -1924,8 +1924,8 @@ mod tests {
             install(
                 Title {
                     lock: std::ptr::addr_of!(TEST_TITLE_LOCK) as usize,
-                    lock_fn: (test_lock as extern "system" fn(usize)) as usize,
-                    unlock_fn: (test_unlock as extern "system" fn(usize)) as usize,
+                    lock_fn: (test_lock as extern "win64" fn(usize)) as usize,
+                    unlock_fn: (test_unlock as extern "win64" fn(usize)) as usize,
                     used: TEST_USED.as_ptr() as usize,
                     budget: TEST_BUDGET.as_ptr() as usize,
                     starved: TEST_STARVED.as_ptr() as usize,

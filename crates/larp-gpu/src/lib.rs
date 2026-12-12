@@ -15,6 +15,13 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// macOS (Calvados): `windows` and `windows_sys` are bindings with the Microsoft x64 convention,
+// so the code below runs unchanged on Apple's D3DMetal and Calvados' Win32 host.
+#[cfg(not(windows))]
+extern crate calvados_windows as windows;
+#[cfg(not(windows))]
+extern crate calvados_windows_sys as windows_sys;
+
 mod submitzones;
 mod submitahead;
 pub mod framewaits;

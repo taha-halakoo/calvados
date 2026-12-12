@@ -191,8 +191,8 @@ fn cpu_percent() -> Option<CpuPercentages> {
         use std::ffi::c_void;
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
+        #[cfg_attr(windows, link(name = "ntdll", kind = "raw-dylib"))]
+        unsafe extern "win64" {
             fn NtQuerySystemInformation(
                 class: u32,
                 info: *mut c_void,
