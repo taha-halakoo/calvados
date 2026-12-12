@@ -17,6 +17,8 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
+/// With MEM_RELEASE: split a placeholder reservation instead of freeing it (Windows 10).
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
 const MEM_FREE: u32 = 0x10000;
 const MEM_PRIVATE: u32 = 0x20000;
 const MEM_IMAGE: u32 = 0x100_0000;
@@ -102,6 +104,15 @@ extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32
 
 extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) -> Bool {
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER != 0 {
+        // Splits `[addr, addr+size)` out of the placeholder holding it: the pages stay
+        // reserved, and each part is a reservation of its own from now on (to replace or
+        // release on its own).
+        return if split(&mut regions, addr, size) { TRUE } else {
+            crate::thread::set_last_error(87);
+            FALSE
+        };
+    }
     if kind & MEM_RELEASE != 0 {
         let Some(r) = regions.remove(&addr) else {
             crate::thread::set_last_error(487);
@@ -121,6 +132,26 @@ extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) -> Bool {
         return if len > 0 && fresh(start, len, libc::PROT_NONE) { TRUE } else { FALSE };
     }
     FALSE
+}
+
+/// Splits the reservation containing `[addr, addr+size)` into up to three: before, the
+/// range, after. False if no reservation contains the whole range.
+fn split(regions: &mut BTreeMap<usize, Region>, addr: usize, size: usize) -> bool {
+    let Some((&base, r)) = regions.range(..=addr).next_back() else { return false };
+    let end = base + r.size;
+    if size == 0 || addr + size > end {
+        return false;
+    }
+    let (protect, committed) = (r.protect, r.committed);
+    regions.remove(&base);
+    if addr > base {
+        regions.insert(base, Region { size: addr - base, protect, committed });
+    }
+    regions.insert(addr, Region { size, protect, committed });
+    if addr + size < end {
+        regions.insert(addr + size, Region { size: end - addr - size, protect, committed });
+    }
+    true
 }
 
 extern "win64" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *mut u32) -> Bool {

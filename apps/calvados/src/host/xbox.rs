@@ -131,7 +131,14 @@ extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flags: u
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if base != 0 {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            return base; // part of a reservation the title split: it stays one
+            // A placeholder the title split off (`VirtualFree` with
+            // MEM_PRESERVE_PLACEHOLDER): already reserved here; committed if asked.
+            if kind & MEM_COMMIT != 0 {
+                // SAFETY: commits pages of the title's reservation.
+                let ok = unsafe { libc::mprotect(base as *mut libc::c_void, size, prot) } == 0;
+                return if ok { base } else { 0 };
+            }
+            return base;
         }
         if kind & MEM_COMMIT != 0 {
             // SAFETY: commits pages of the title's reservation.
