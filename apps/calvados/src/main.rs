@@ -17,6 +17,7 @@ mod modules;
 mod progress;
 mod stubs;
 mod thread;
+mod trace;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -65,6 +66,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_target(false).init();
     eprintln!("calvados: loading {}", path.display());
 
+    trace::init();
     let exe = modules::load_exe(&path)?;
     thread::init_peb(exe.m.base);
     host::kernel::set_command_line(&exe.name);

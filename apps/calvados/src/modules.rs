@@ -201,7 +201,12 @@ fn bind(module: &'static Module) {
                 (Some(_), None) => Binding::Host,
             };
             BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).push((imp.dll.clone(), e.symbol.to_string(), binding));
-            let at = target.unwrap_or_else(|| crate::stubs::stub(&imp.dll, &e.symbol.to_string()));
+            let name = e.symbol.to_string();
+            let at = match (target, binding) {
+                (Some(t), Binding::Host) if crate::trace::traceable(&name) => crate::trace::thunk(&name, t),
+                (Some(t), _) => t,
+                (None, _) => crate::stubs::stub(&imp.dll, &name),
+            };
             // SAFETY: the IAT slot lies inside the mapped image, still writable.
             unsafe { (module.m.at(e.iat_slot_rva) as *mut u64).write_unaligned(at as u64) };
         }

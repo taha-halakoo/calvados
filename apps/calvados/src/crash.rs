@@ -96,6 +96,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
             eprintln!("             {f}");
         }
     }
+    crate::trace::dump(60);
     crate::progress::panel(&format!("{name} at {}", place(rip)));
     crate::host::ucrt::flush_all();
     std::process::exit(4);
