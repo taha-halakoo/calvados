@@ -101,7 +101,7 @@ fn milestone_of(dll: &str, name: &str) -> usize {
         return 2;
     }
     match d {
-        "ws2_32" | "winhttp" | "crypt32" => NETWORK,
+        "ws2_32" | "winhttp" | "crypt32" | "xnetworking" => NETWORK,
         "d3d12_xs" | "xg_xs" | "dxgi" => 4,
         _ if d.starts_with("ext-ms-win-rtcore-ntuser") => 4,
         "xapu" | "acphal" | "chad" | "xaudio2_9" | "gameinput" | "mfplat" | "mfreadwrite" => 6,

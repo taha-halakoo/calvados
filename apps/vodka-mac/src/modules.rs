@@ -187,6 +187,9 @@ fn bind(module: &'static Module) {
                 (Some(dll), ImportSymbol::Name { name, .. }) => export(dll, name),
                 (Some(dll), ImportSymbol::Ordinal(o)) => dll.ordinals.get(o).copied(),
                 (None, ImportSymbol::Name { name, .. }) => crate::host::lookup(name),
+                (None, ImportSymbol::Ordinal(o)) if imp.dll.eq_ignore_ascii_case("ws2_32.dll") => {
+                    crate::host::net::ordinal_name(*o).and_then(crate::host::lookup)
+                }
                 (None, ImportSymbol::Ordinal(_)) => None,
             };
             let binding = match (&target, &shipped) {

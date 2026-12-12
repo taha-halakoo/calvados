@@ -22,17 +22,24 @@ pub fn exports() -> Vec<super::Export> {
 }
 
 pub type HResult = i32;
+pub type HRESULT = i32;
 pub const S_OK: HResult = 0;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 pub const NOT_SUPPORTED: HResult = 0x8007_0032u32 as i32;
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Guid {
     pub data1: u32,
     pub data2: u16,
     pub data3: u16,
     pub data4: [u8; 8],
+}
+
+impl Guid {
+    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+        Guid { data1, data2, data3, data4 }
+    }
 }
 
 impl std::fmt::Display for Guid {
@@ -50,19 +57,45 @@ impl std::fmt::Display for Guid {
 /// Ours are static, so reference counting is a no-op.
 #[repr(C)]
 pub struct Object {
-    pub vtable: *const usize,
+    pub vtable: *const *const (),
+    /// Named in the log when a title calls a method we lack.
     pub area: &'static str,
 }
 
 // SAFETY: a static table of function addresses.
 unsafe impl Sync for Object {}
 
+impl Object {
+    pub const fn new<const N: usize>(area: &'static str, methods: &'static Methods<N>) -> Object {
+        Object { vtable: methods.0.as_ptr(), area }
+    }
+}
+
+/// An object's method table, by slot (`QueryInterface`, `AddRef`, `Release`, then the area's methods).
+pub struct Methods<const N: usize>(pub [*const (); N]);
+
+// SAFETY: function addresses only.
+unsafe impl<const N: usize> Sync for Methods<N> {}
+
+/// `AddRef` and `Release`: our objects are static.
+pub extern "win64" fn add_ref(_: *const Object) -> u32 {
+    1
+}
+
+/// A slot nobody has needed yet: logged with its area.
+pub extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
+    // SAFETY: title code calls methods on objects we handed out.
+    let area = unsafe { (*this).area };
+    eprintln!("vodka-mac: the title called runtime method {:#x} of {area}: not implemented yet", SLOT * 8);
+    super::xasync::E_NOTIMPL
+}
+
 /// A (provider, interface id) pair a title may ask for, and our object.
 pub type Interface = (Guid, Guid, &'static Object);
 
 /// The areas implemented so far.
 fn interfaces() -> Vec<Interface> {
-    Vec::new()
+    [super::xasync::INTERFACES].iter().flat_map(|a| a.iter().copied()).collect()
 }
 
 /// Provider GUIDs (data1) to area names, for the log (from larp-hle).

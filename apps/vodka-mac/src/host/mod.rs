@@ -9,11 +9,13 @@ pub mod files;
 pub mod kernel;
 pub mod memory;
 pub mod misc;
+pub mod net;
 pub mod printf;
 pub mod runtime;
 pub mod strings;
 pub mod sync;
 pub mod ucrt;
+pub mod xasync;
 pub mod xbox;
 
 /// One host function: its import name and its address.
@@ -41,6 +43,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(misc::exports())
             .chain(xbox::exports())
             .chain(runtime::exports())
+            .chain(net::exports())
         {
             t.insert(e.0, e.1);
         }
