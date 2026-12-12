@@ -58,6 +58,11 @@ fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;
     let path = std::path::PathBuf::from(path);
     progress::start();
+    // larp-gpu reports through `tracing`: warnings and errors by default, more with
+    // CALVADOS_LOG (e.g. `info`, `debug`, `larp_gpu=trace`).
+    let filter = tracing_subscriber::EnvFilter::try_from_env("CALVADOS_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_target(false).init();
     eprintln!("calvados: loading {}", path.display());
 
     let exe = modules::load_exe(&path)?;

@@ -103,6 +103,7 @@ dependencies = [
  "larp-gpu",
  "larp-pe",
  "libc",
+ "tracing-subscriber",
  "zlib-rs",
 ]
 
