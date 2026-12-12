@@ -1,13 +1,13 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-12, by Claude Code.
+Last updated: 2026-12-12, by Antigravity (Gemini).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini) | Runtime areas: port XSystem, XGame, and XSpeechSynthesizer from larp-hle | `apps/calvados/src/host/{xsystem,xgame,speech,runtime,misc,mod}.rs`, `apps/calvados/tests/pe/` | 2026-12-12 |
 
 ## Where GTA VI stands
 
