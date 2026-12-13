@@ -3199,7 +3199,8 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
-        let slots = &mut self.table_slots[usize::from(compute)];
+        let bank = self.root_bank(compute);
+        let slots = &mut self.table_slots[bank];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
@@ -5842,6 +5843,8 @@ impl State {
         let groups = u64::from(x);
         let bytes = groups * u64::from(fb.layout.group_dwords()) * 4;
         let Some(gpu) = crate::meshfallback::buffer(list, bytes) else {
+            #[cfg(target_os = "macos")]
+            said_once("mesh fallback: direct dropped: no output buffer".into());
             return false;
         };
         self.mesh_out = Some(gpu);
@@ -5854,6 +5857,8 @@ impl State {
         // title's next dispatch.
         self.host_roots[1] = 0;
         if !bound {
+            #[cfg(target_os = "macos")]
+            said_once("mesh fallback: direct dropped: the compute form did not bind".into());
             self.mesh_out = None;
             return false;
         }
@@ -5862,6 +5867,10 @@ impl State {
         unsafe { list.list.Dispatch(x, 1, 1) };
         crate::meshfallback::barrier(list);
         let ran = self.prepare_for(list, false, true);
+        if !ran {
+            #[cfg(target_os = "macos")]
+            said_once("mesh fallback: direct dropped: the draw half did not prepare".into());
+        }
         if ran {
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
@@ -5942,6 +5951,10 @@ impl State {
         unsafe { list.list.ExecuteIndirect(&dispatch, 1, &records, at, None, 0) };
         crate::meshfallback::barrier(list);
         let ran = self.prepare_for(list, false, true);
+        if !ran {
+            #[cfg(target_os = "macos")]
+            said_once("mesh fallback: indirect dropped: the draw half did not prepare".into());
+        }
         if ran {
             let was = self.host_topology;
             if was != Some(4) {
@@ -5965,8 +5978,23 @@ impl State {
         ran
     }
 
+    /// Which root/table bank holds the title's arguments for this bind: graphics (0) when
+    /// binding graphics or a mesh-fallback compute dispatch (`roots_from_graphics`), else compute (1).
+    #[inline]
+    fn root_bank(&self, compute: bool) -> usize {
+        usize::from(compute && !self.roots_from_graphics)
+    }
+
+    #[inline]
+    fn table_described(&self, compute: bool, slot: u8, table: u64) -> Described {
+        self.table_slots[self.root_bank(compute)]
+            .get(usize::from(slot))
+            .filter(|s| s.table == table)
+            .map_or(Described::None, |s| s.described)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute && !self.roots_from_graphics {
+        if self.root_bank(compute) != 0 {
             &self.compute
         } else {
             &self.graphics
@@ -6309,10 +6337,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            let described = self.table_slots[usize::from(compute)]
-                .get(usize::from(slot))
-                .filter(|s| s.table == table)
-                .map_or(Described::None, |s| s.described);
+            let described = self.table_described(compute, slot, table);
             let at = match described {
                 Described::None => {
                     once!(
@@ -7112,7 +7137,8 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                let bank = self.root_bank(compute);
+                let at = &mut self.table_slots[bank][usize::from(slot)];
                 at.used = true;
                 &mut at.built
             }
@@ -7137,7 +7163,10 @@ impl State {
     #[inline]
     fn built_mut_opt(&mut self, compute: bool, at: At) -> Option<&mut Built> {
         match at {
-            At::Slot(slot) => self.table_slots[usize::from(compute)].get_mut(usize::from(slot)).map(|s| &mut *s.built),
+            At::Slot(slot) => {
+                let bank = self.root_bank(compute);
+                self.table_slots[bank].get_mut(usize::from(slot)).map(|s| &mut *s.built)
+            }
             At::Persistent(i) => {
                 let idx = i as usize;
                 if idx < PERSISTENT_FAST {
@@ -7153,7 +7182,7 @@ impl State {
     #[inline]
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
-            At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => &self.table_slots[self.root_bank(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
                 let idx = i as usize;
                 if idx < PERSISTENT_FAST {
@@ -9405,6 +9434,38 @@ mod lasts_tests {
         }
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn mesh_fallback_compute_bind_reads_graphics_table_slots() {
+        use super::{At, Described, Root, State};
+        let mut s = State::default();
+        let gfx_table = 0x40d4_8780u64;
+        let cmp_table = 0x5000_1000u64;
+        // Graphics slot 1 has a described table and built words; compute slot 1 holds another table.
+        s.set_table_noted(false, 1, gfx_table, Some(42));
+        s.built_mut(false, At::Slot(1)).words = vec![11, 22, 33];
+        s.set_table_noted(true, 1, cmp_table, Some(99));
+        s.built_mut(true, At::Slot(1)).words = vec![77];
+
+        // Normal compute bind sees the compute bank (slot 1 = cmp_table).
+        assert!(matches!(s.roots_ref(true).get(1), Some(Root::Table(t)) if *t == cmp_table));
+        assert_eq!(s.table_described(true, 1, cmp_table), Described::Transient(99));
+        assert_eq!(s.table_described(true, 1, gfx_table), Described::None);
+        assert_eq!(s.built_ref(true, At::Slot(1)).words, vec![77]);
+
+        // Mesh-fallback compute bind (`roots_from_graphics = true`) must read the graphics bank
+        // for both root tables and `table_slots` (described status and built lists), even when
+        // compute slot 1 is empty or holds another table.
+        s.roots_from_graphics = true;
+        assert!(matches!(s.roots_ref(true).get(1), Some(Root::Table(t)) if *t == gfx_table));
+        assert_eq!(s.table_described(true, 1, gfx_table), Described::Transient(42));
+        assert_eq!(s.built_mut_opt(true, At::Slot(1)).map(|b| b.words.as_slice()), Some(&[11, 22, 33][..]));
+        assert_eq!(s.built_ref(true, At::Slot(1)).words, vec![11, 22, 33]);
+        s.built_mut(true, At::Slot(1)).words.push(44);
+        s.roots_from_graphics = false;
+        assert_eq!(s.built_ref(false, At::Slot(1)).words, vec![11, 22, 33, 44]);
+        assert_eq!(s.built_ref(true, At::Slot(1)).words, vec![77]);
     }
 }
 

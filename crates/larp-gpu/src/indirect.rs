@@ -115,7 +115,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 64u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
-            uint g = src_args[at] * src_args[at + 1u] * src_args[at + 2u];
+            uint3 raw = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+            // Match the console 1D mesh clamp below: unfilled slots (all ones / > 65535)
+            // must run empty rather than overflowing and clamping to most_groups.
+            uint g = raw.x > 65535u ? 0u : (raw.x * min(raw.y, 1u) * min(raw.z, 1u));
             if ((has_count & 1u) != 0 && count_buf[count_offset / 4u] == 0u) {
                 g = 0u;
             }
