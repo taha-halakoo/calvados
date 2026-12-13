@@ -305,6 +305,7 @@ pub fn dump_on_signal() {
         std::thread::sleep(std::time::Duration::from_millis(250));
         if ASKED.swap(false, Ordering::Relaxed) {
             dump(usize::MAX);
+            crate::host::dstorage::report();
         }
     });
 }

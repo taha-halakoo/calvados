@@ -61,7 +61,7 @@ fn count(line: &str) {
 
 /// Puts the filter in place; before D3DMetal is loaded. Not for the convert-check helpers.
 pub fn start() {
-    if std::env::var("CALVADOS_D3DMETAL_LOG").is_ok_and(|v| v == "all") {
+    if !std::env::var("CALVADOS_D3DMETAL_LOG").is_ok_and(|v| v == "summary") {
         return;
     }
     let path = crate::host::drives_root()
@@ -85,7 +85,7 @@ pub fn start() {
         original
     };
     eprintln!(
-        "calvados: D3DMetal's no-op pipeline reports go to {} (a summary here every 10 s; CALVADOS_D3DMETAL_LOG=all for all of them)",
+        "calvados: D3DMetal's no-op pipeline reports go to {} (a summary here every 10 s, CALVADOS_D3DMETAL_LOG=summary)",
         path.display()
     );
     // SAFETY: descriptors we own from here on.

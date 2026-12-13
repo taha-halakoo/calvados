@@ -586,6 +586,8 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        if result.is_ok() { SERVED.fetch_add(1, Ordering::Relaxed); } else { FAILED.fetch_add(1, Ordering::Relaxed); }
+        if matches!(job.into, Some(Destination::Buffer(_))) { INTO_BUFFERS.fetch_add(1, Ordering::Relaxed); }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -805,6 +807,7 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            STATUSES.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1023,6 +1026,7 @@ extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| gpu::destination(at, len));
+    ENQUEUED.fetch_add(1, Ordering::Relaxed);
     queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
@@ -1144,6 +1148,27 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         "dstorage: request failed: {why}"
     );
     hr
+}
+
+/// What happened to the title's reads, for a stalled run (`report`, printed with the call
+/// trace on `kill -USR1`).
+static ENQUEUED: AtomicU32 = AtomicU32::new(0);
+static SERVED: AtomicU32 = AtomicU32::new(0);
+static FAILED: AtomicU32 = AtomicU32::new(0);
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+static INTO_BUFFERS: AtomicU32 = AtomicU32::new(0);
+static STATUSES: AtomicU32 = AtomicU32::new(0);
+
+/// DirectStorage's counts so far: reads enqueued, served, failed (and of those refused, a
+/// destination larp-gpu does not take), reads into a mip buffer, status entries written.
+pub fn report() {
+    let (e, s, f, r) = (ENQUEUED.load(Ordering::Relaxed), SERVED.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed), REFUSED.load(Ordering::Relaxed));
+    eprintln!(
+        "   ── DirectStorage: {e} reads enqueued, {s} served, {f} failed ({r} refused destinations), {} not finished; {} into mip buffers; {} status entries written ──",
+        e.saturating_sub(s + f),
+        INTO_BUFFERS.load(Ordering::Relaxed),
+        STATUSES.load(Ordering::Relaxed)
+    );
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
@@ -1489,7 +1514,16 @@ fn into_destination(
             return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        Some(Destination::Refused) | None => {
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                eprintln!(
+                    "calvados: dstorage: read refused: its destination {:#x}+{:#x} is no memory larp-gpu takes (a mip handle, or past a mip buffer); file {:?} offset {:#x}",
+                    request.destination as usize, request.destination_size, text(request.name), request.offset
+                );
+            }
+            return Err(E_INVALIDARG);
+        }
     }
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
