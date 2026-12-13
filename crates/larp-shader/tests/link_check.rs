@@ -189,6 +189,22 @@ fn title_pairs_link() {
                 }
             }
             eprintln!("dumped {n} mesh programs as compute programs");
+            // And each mesh pair's fetch vertex program, as `<mesh>.<pixel>.fetch.dxil`.
+            let mut n = 0;
+            for (a, b) in &pairs {
+                let (Some(ms), Some(ps)) = (translated.get(a), translated.get(b)) else { continue };
+                if !ms.windows(4).any(|w| w == b"PSG1") {
+                    continue;
+                }
+                match larp_shader::emit::mesh_fetch_vs(ms, ps) {
+                    Ok(h) => {
+                        std::fs::write(format!("{out}/{a}.{b}.fetch.dxil"), h.dxil).unwrap();
+                        n += 1;
+                    }
+                    Err(e) => eprintln!("fetch {a} {b}: {e}"),
+                }
+            }
+            eprintln!("dumped {n} fetch vertex programs");
         }
         eprintln!("dumped {} shaders to {out} (pairs in pairs.txt)", translated.len());
     }

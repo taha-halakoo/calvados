@@ -418,6 +418,182 @@ pub fn translate_mesh_as_compute(container: &[u8]) -> Result<HostShader, ShaderE
     Ok(h)
 }
 
+/// The [`MeshOut`] layout of a mesh program's translation `ms` ([`translate`]'s, whose
+/// signatures [`translate_mesh_as_compute`] lowers the same).
+pub fn mesh_out(ms: &[u8]) -> Result<MeshOut, ShaderError> {
+    let c = Container::parse(ms)?;
+    let sig = |fourcc| match c.part(fourcc) {
+        Some(p) => signature(p.data),
+        None => Ok(Vec::new()),
+    };
+    let (outputs, prims) = (sig(FourCC::OSG1)?, sig(FourCC::PSG1)?);
+    let psv = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("a mesh program without PSV0"))?;
+    let info = psv.data.get(4..20).ok_or(ShaderError::Malformed("a short PSV0"))?;
+    let half = |at: usize| u32::from(u16::from_le_bytes([info[at], info[at + 1]]));
+    let mesh = shader::Mesh { max_vertices: half(12), max_primitives: half(14), topology: 2 };
+    if mesh.max_vertices == 0 || mesh.max_vertices > 256 || mesh.max_primitives == 0 {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a mesh program over 256 vertices" });
+    }
+    Ok(MeshOut::new(mesh, &outputs, &prims))
+}
+
+/// The vertex program of the mesh fallback: drawn as a list of `groups * max_primitives * 3`
+/// vertices after [`translate_mesh_as_compute`]'s dispatch, vertex `n` is corner `n % 3` of
+/// primitive `n / 3`, read back from the [`SLOT_MESH_OUT`] buffer: its outputs are the pixel
+/// program's inputs (`ps`, its translation), each from the mesh program's vertex or
+/// primitive output of the same semantic (`ms`, its translation), zeros where there is
+/// none. A primitive past the group's count or never written comes out with all three
+/// positions zero (no area: not drawn).
+pub fn mesh_fetch_vs(ms: &[u8], ps: &[u8]) -> Result<HostShader, ShaderError> {
+    use bitcode::{Attr, Bin, Cast, Term, pred};
+    let layout = mesh_out(ms)?;
+    let c = Container::parse(ms)?;
+    let sig = |c: &Container<'_>, fourcc| match c.part(fourcc) {
+        Some(p) => signature(p.data),
+        None => Ok(Vec::new()),
+    };
+    let (m_out, m_prims) = (sig(&c, FourCC::OSG1)?, sig(&c, FourCC::PSG1)?);
+    let ps_in = sig(&Container::parse(ps)?, FourCC::ISG1)?;
+    // The pixel program's inputs a vertex program writes (the rasterizer makes the others).
+    let mut outputs: Vec<container::SigElement> =
+        ps_in.into_iter().filter(|e| matches!(e.kind, 0 | 3 | 4 | 5 | 6 | 7)).collect();
+    if !outputs.iter().any(|e| e.kind == 3) {
+        let row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        outputs.push(container::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+    }
+    for e in &mut outputs {
+        e.usage = (1 << e.cols) - 1;
+    }
+    let mut s = shader::Shader::new(false);
+    s.inputs = vec![container::SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    }];
+    let b = s.entry;
+    let i32t = s.t.i32;
+    let undef = s.m.undef(i32t);
+    let zero = s.m.i32(0);
+    let args = [zero, zero, s.m.i8(0), undef];
+    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+    let k = |s: &mut shader::Shader, n: u32| s.m.i32(n);
+    let three = k(&mut s, 3);
+    let prim_all = s.m.bin(b, Bin::UDiv, vid, three);
+    let corner = s.m.bin(b, Bin::URem, vid, three);
+    let maxp = k(&mut s, layout.max_primitives);
+    let group = s.m.bin(b, Bin::UDiv, prim_all, maxp);
+    let prim = s.m.bin(b, Bin::URem, prim_all, maxp);
+    let gd = k(&mut s, layout.group_dwords());
+    let base = s.m.bin(b, Bin::Mul, group, gd);
+    let h = s.root_uav_handle(SLOT_MESH_OUT);
+    let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+    let load = |s: &mut shader::Shader, dword: bitcode::V| {
+        let four = s.m.i32(4);
+        let byte = s.m.bin(b, Bin::Mul, dword, four);
+        let (u, mask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, byte, u, mask, align]);
+        s.m.extract(b, r, 0)
+    };
+    let one = k(&mut s, 1);
+    let at = s.m.bin(b, Bin::Add, base, one);
+    let pcount = load(&mut s, at);
+    let at = s.m.bin(b, Bin::Add, base, zero);
+    let vcount = load(&mut s, at);
+    let four = k(&mut s, 4);
+    let at = s.m.bin(b, Bin::Add, base, four);
+    let at = s.m.bin(b, Bin::Add, at, prim);
+    let packed = load(&mut s, at);
+    let eight = k(&mut s, 8);
+    let shift = s.m.bin(b, Bin::Mul, corner, eight);
+    let vertex = s.m.bin(b, Bin::LShr, packed, shift);
+    let ff = k(&mut s, 0xff);
+    let vertex = s.m.bin(b, Bin::And, vertex, ff);
+    let p_in = s.m.cmp(b, pred::IULT, prim, pcount);
+    let v_in = s.m.cmp(b, pred::IULT, vertex, vcount);
+    let valid = s.m.bin(b, Bin::And, p_in, v_in);
+    // The vertex's and the primitive's first dwords.
+    let vd = k(&mut s, layout.vertex_dwords);
+    let v_at = s.m.bin(b, Bin::Mul, vertex, vd);
+    let va = k(&mut s, layout.vertices_at());
+    let v_at = s.m.bin(b, Bin::Add, v_at, va);
+    let v_at = s.m.bin(b, Bin::Add, v_at, base);
+    let pd = k(&mut s, layout.primitive_dwords);
+    let p_at = s.m.bin(b, Bin::Mul, prim, pd);
+    let pa = k(&mut s, layout.primitives_at());
+    let p_at = s.m.bin(b, Bin::Add, p_at, pa);
+    let p_at = s.m.bin(b, Bin::Add, p_at, base);
+    let same = |a: &container::SigElement, e: &container::SigElement| {
+        a.kind == e.kind && a.index == e.index && a.name.eq_ignore_ascii_case(&e.name)
+    };
+    for (id, e) in outputs.iter().enumerate() {
+        let source = match m_out.iter().position(|m| same(m, e)) {
+            Some(i) => Some((&m_out, i, v_at)),
+            None => m_prims.iter().position(|m| same(m, e)).map(|i| (&m_prims, i, p_at)),
+        };
+        for j in 0..e.cols {
+            let value = match source {
+                Some((list, i, first)) if j < list[i].cols => {
+                    let dword = shader::out_row(list, i) * 4 + u32::from(list[i].col + j);
+                    let d = k(&mut s, dword);
+                    let at = s.m.bin(b, Bin::Add, first, d);
+                    load(&mut s, at)
+                }
+                _ => zero,
+            };
+            // Position: zero for a primitive not drawn (all three corners alike).
+            let value = if e.kind == 3 { s.m.select(b, valid, value, zero) } else { value };
+            let (suffix, x) = match e.comp {
+                9 => (".f32", s.m.cast(b, Cast::Bitcast, value, s.t.f32)),
+                8 => {
+                    let f = s.m.cast(b, Cast::Bitcast, value, s.t.f32);
+                    let half = s.m.half();
+                    (".f16", s.m.cast(b, Cast::FpTrunc, f, half))
+                }
+                _ => (".i32", value),
+            };
+            let args = [s.m.i32(id as u32), zero, s.m.i8(e.col + j), x];
+            let void = s.t.void;
+            s.op(b, &format!("storeOutput{suffix}"), Attr::NoUnwind, void, 5, &args);
+        }
+    }
+    s.outputs = outputs;
+    s.m.terminate(b, Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Vs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![SLOT_MESH_OUT],
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        lds_meetings: [0; 2],
+    })
+}
+
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs

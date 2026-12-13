@@ -4,6 +4,7 @@
 // MESH_MAX=128 sets maxTotalThreadsPerMeshThreadgroup; MESH_SIMD=1 sets
 // meshThreadgroupSizeIsMultipleOfThreadExecutionWidth.
 // meshpso <mesh.metallib> <frag.metallib>: makes a mesh render pipeline as D3DMetal would.
+// VERTEX=1: the first is a vertex program (the mesh fallback's fetch program): a plain one.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 static id<MTLFunction> fn(id<MTLDevice> d, const char *p) {
@@ -17,6 +18,17 @@ static id<MTLFunction> fn(id<MTLDevice> d, const char *p) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        if (getenv("VERTEX")) {
+            MTLRenderPipelineDescriptor *r = [MTLRenderPipelineDescriptor new];
+            r.vertexFunction = fn(d, argv[1]);
+            r.fragmentFunction = fn(d, argv[2]);
+            r.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            r.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError *e = nil;
+            id ps = [d newRenderPipelineStateWithDescriptor:r error:&e];
+            printf("%s\n", ps ? "MADE" : e.localizedDescription.UTF8String);
+            return ps ? 0 : 1;
+        }
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
         m.meshFunction = fn(d, argv[1]);
         m.fragmentFunction = fn(d, argv[2]);

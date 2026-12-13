@@ -426,3 +426,13 @@ from `cd89dd6` on).
   90 mesh programs that failed in the 183-pair sample (XPC and 32 KiB) compile as compute.
 - Next: `mesh_fetch_vs` (a vertex program that reads the block back for a plain draw of
   groups x primitives x 3 vertices) and larp-gpu (compute dispatch, UAV barrier, draw).
+- Mesh fallback, step 2 (larp-shader): `emit::mesh_fetch_vs(ms, ps)` makes the vertex
+  program of the fallback's draw (`groups * max_primitives * 3` vertices, no buffers):
+  vertex n is corner n % 3 of primitive n / 3; it reads the counts, the packed indices
+  and the vertex's or primitive's outputs from `u247` and writes exactly the pixel
+  program's inputs (matched by semantic; zeros where the mesh has none). Primitives past
+  the count get zero positions (no area). `emit::mesh_out(ms)` gives the layout.
+  Offline: 9,050 fetch programs made; all 183 sample pairs (fetch + pixel) make a Metal
+  render pipeline (`mesh_pipeline.m` with `VERTEX=1`). Not yet checked on screen.
+- Next: larp-gpu: pipelines that fail as mesh pipelines (or all with 9+ rows) made as
+  compute + fetch/pixel; `dispatch_mesh` records the dispatch, a UAV barrier, the draw.
