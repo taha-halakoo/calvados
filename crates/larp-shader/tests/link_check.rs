@@ -170,6 +170,26 @@ fn title_pairs_link() {
         }
         let list: String = pairs.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
         std::fs::write(format!("{out}/pairs.txt"), list).unwrap();
+        // With `LARP_LINK_CHECK_MESH_COMPUTE=1`, each mesh program also as the compute
+        // program of the mesh fallback, as `<hash>.cs.dxil`.
+        if std::env::var("LARP_LINK_CHECK_MESH_COMPUTE").is_ok_and(|v| v == "1") {
+            let mut n = 0;
+            for (hash, dxil) in &translated {
+                // Mesh programs: those with a primitive signature.
+                if !dxil.windows(4).any(|w| w == b"PSG1") {
+                    continue;
+                }
+                let c = &containers[hash];
+                if let Ok(Ok(h)) =
+                    std::panic::catch_unwind(|| larp_shader::emit::translate_mesh_as_compute(c))
+                    && h.stage == larp_shader::native::HwStage::Cs
+                {
+                    std::fs::write(format!("{out}/{hash}.cs.dxil"), h.dxil).unwrap();
+                    n += 1;
+                }
+            }
+            eprintln!("dumped {n} mesh programs as compute programs");
+        }
         eprintln!("dumped {} shaders to {out} (pairs in pairs.txt)", translated.len());
     }
     let (mut title_why, mut host_why) = (BTreeMap::new(), BTreeMap::new());

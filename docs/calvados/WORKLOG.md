@@ -412,3 +412,17 @@ from `cd89dd6` on).
 - Spikes: `metal_ir_convert.c` writes the metallib with a third argument;
   `mesh_pipeline.m` has `MESH_SIMD=1`. (The scratch tools were lost to an `rm -rf` of the
   scratch folder by me; rebuilt from these spikes.)
+
+## 2026-12-13 (night, later), Claude Code (Opus)
+
+- Mesh fallback, step 1 (larp-shader): `emit::translate_mesh_as_compute` lowers a mesh
+  program as a compute program of the same groups. Its `setMeshOutputCounts`,
+  `emitIndices`, `storeVertexOutput` and `storePrimitiveOutput` become raw stores to the
+  root UAV `u247` (`SLOT_MESH_OUT`), one `MeshOut::group_dwords` block a group (counts,
+  packed indices, vertices, primitives; layout on `MeshOut`). One rewrite point:
+  `Shader::op` (`mesh_out_op`); the lowering is unchanged.
+- Checked offline (`spikes/compute_pipeline.m`, `LARP_LINK_CHECK_MESH_COMPUTE=1` dumps
+  `<hash>.cs.dxil`): all 6,166 mesh programs translate; the 7 known XPC crashers and all
+  90 mesh programs that failed in the 183-pair sample (XPC and 32 KiB) compile as compute.
+- Next: `mesh_fetch_vs` (a vertex program that reads the block back for a plain draw of
+  groups x primitives x 3 vertices) and larp-gpu (compute dispatch, UAV barrier, draw).

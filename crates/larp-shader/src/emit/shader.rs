@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -296,6 +296,78 @@ pub(crate) struct Types {
     pub res_ret: Ty,
 }
 
+/// Root UAV `u<SLOT_MESH_OUT>` (raw): where a mesh program run as a compute program
+/// ([`super::translate_mesh_as_compute`]) writes what it would give the rasterizer, one
+/// [`MeshOut::group_dwords`] block per thread group, the group's at `group * group_dwords`.
+/// Read back by [`super::mesh_fetch_vs`].
+pub const SLOT_MESH_OUT: u8 = 247;
+
+/// The layout of one group's block in the [`SLOT_MESH_OUT`] buffer, in dwords:
+/// - 0, 1: the vertex and primitive counts (`setMeshOutputCounts`), 2-3 unused;
+/// - from 4, one dword a primitive: its vertices, 8 bits each (`emitIndices`);
+/// - from [`MeshOut::vertices_at`], `vertex_dwords` a vertex: 4 a signature row;
+/// - from [`MeshOut::primitives_at`], `primitive_dwords` a primitive.
+///
+/// Rows are the signature's; elements without a register follow them ([`out_row`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshOut {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_dwords: u32,
+    pub primitive_dwords: u32,
+}
+
+impl MeshOut {
+    pub(crate) fn new(mesh: Mesh, outputs: &[SigElement], prims: &[SigElement]) -> Self {
+        MeshOut {
+            max_vertices: mesh.max_vertices,
+            max_primitives: mesh.max_primitives,
+            vertex_dwords: 4 * out_rows(outputs),
+            primitive_dwords: 4 * out_rows(prims),
+        }
+    }
+    pub const fn vertices_at(&self) -> u32 {
+        4 + self.max_primitives
+    }
+    pub const fn primitives_at(&self) -> u32 {
+        self.vertices_at() + self.max_vertices * self.vertex_dwords
+    }
+    pub const fn group_dwords(&self) -> u32 {
+        self.primitives_at() + self.max_primitives * self.primitive_dwords
+    }
+}
+
+/// Rows of a signature in the [`MeshOut`] layout.
+pub(crate) fn out_rows(elements: &[SigElement]) -> u32 {
+    let placed = elements.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+    placed + elements.iter().filter(|e| e.row.is_none()).count() as u32
+}
+
+/// Element `id`'s row in the [`MeshOut`] layout: its register, or past every register
+/// for one without.
+pub(crate) fn out_row(elements: &[SigElement], id: usize) -> u32 {
+    match elements[id].row {
+        Some(r) => r,
+        None => {
+            let placed = elements.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            placed + elements[..id].iter().filter(|e| e.row.is_none()).count() as u32
+        }
+    }
+}
+
+thread_local! {
+    static MESH_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh programs lowered as compute programs that write their outputs to
+/// the [`SLOT_MESH_OUT`] buffer ([`Shader::mesh_out_op`]).
+pub(super) fn with_mesh_compute<R>(f: impl FnOnce() -> R) -> R {
+    let was = MESH_COMPUTE.replace(true);
+    let r = f();
+    MESH_COMPUTE.set(was);
+    r
+}
+
 /// What a mesh shader declares beyond its thread-group size.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mesh {
@@ -381,6 +453,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// A mesh program lowered as a compute program ([`with_mesh_compute`]).
+    mesh_compute: bool,
+    /// Its group's first byte in the [`SLOT_MESH_OUT`] buffer.
+    mesh_out_base: Option<V>,
 }
 
 impl Shader {
@@ -467,6 +543,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            mesh_compute: MESH_COMPUTE.get(),
+            mesh_out_base: None,
         }
     }
 
@@ -517,6 +595,12 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if self.mesh_compute
+            && self.mesh.is_some()
+            && let Some(v) = self.mesh_out_op(block, name, args)
+        {
+            return v;
+        }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -673,6 +757,93 @@ impl Shader {
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
+    /// A mesh program's output call as a store to the [`SLOT_MESH_OUT`] buffer
+    /// ([`MeshOut`]), when lowered as a compute program; `None` for any other call.
+    fn mesh_out_op(&mut self, block: usize, name: &str, args: &[V]) -> Option<V> {
+        let mesh = self.mesh?;
+        let layout = MeshOut::new(mesh, &self.outputs, &self.prims);
+        let i32t = self.t.i32;
+        let k = |s: &mut Self, n: u32| s.m.i32(n);
+        // (first dword, values as i32)
+        let (dword, values) = match name {
+            "setMeshOutputCounts" => (k(self, 0), vec![args[0], args[1]]),
+            "emitIndices" => {
+                let eight = k(self, 8);
+                let sixteen = k(self, 16);
+                let b = self.m.bin(block, Bin::Shl, args[2], eight);
+                let c = self.m.bin(block, Bin::Shl, args[3], sixteen);
+                let ab = self.m.bin(block, Bin::Or, args[1], b);
+                let packed = self.m.bin(block, Bin::Or, ab, c);
+                let four = k(self, 4);
+                (self.m.bin(block, Bin::Add, args[0], four), vec![packed])
+            }
+            _ => {
+                let primitive = if name.starts_with("storeVertexOutput.") {
+                    false
+                } else if name.starts_with("storePrimitiveOutput.") {
+                    true
+                } else {
+                    return None;
+                };
+                let id = self.m.int_value(args[0])? as usize;
+                let col = self.m.int_value(args[2])? as u32;
+                let (elements, at, stride) = if primitive {
+                    (&self.prims, layout.primitives_at(), layout.primitive_dwords)
+                } else {
+                    (&self.outputs, layout.vertices_at(), layout.vertex_dwords)
+                };
+                let row = out_row(elements, id);
+                let mut x = args[3];
+                if name.ends_with(".f16") {
+                    x = self.m.cast(block, Cast::FpExt, x, self.t.f32);
+                }
+                if name.ends_with(".f16") || name.ends_with(".f32") {
+                    x = self.m.cast(block, Cast::Bitcast, x, i32t);
+                } else if name.ends_with(".i1") {
+                    x = self.m.cast(block, Cast::ZExt, x, i32t);
+                }
+                // at + index * stride + (row + row_index) * 4 + col
+                let st = k(self, stride);
+                let first = self.m.bin(block, Bin::Mul, args[4], st);
+                let fixed = k(self, at + row * 4 + col);
+                let first = self.m.bin(block, Bin::Add, first, fixed);
+                let four = k(self, 4);
+                let r = self.m.bin(block, Bin::Mul, args[1], four);
+                (self.m.bin(block, Bin::Add, first, r), vec![x])
+            }
+        };
+        let base = match self.mesh_out_base {
+            Some(b) => b,
+            None => {
+                let e = self.entry;
+                let zero = k(self, 0);
+                let g = self.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+                let bytes = k(self, layout.group_dwords() * 4);
+                let b = self.m.bin(e, Bin::Mul, g, bytes);
+                self.mesh_out_base = Some(b);
+                b
+            }
+        };
+        let handle = self.root_uav_handle(SLOT_MESH_OUT);
+        let four = k(self, 4);
+        let byte = self.m.bin(block, Bin::Mul, dword, four);
+        let byte = self.m.bin(block, Bin::Add, base, byte);
+        let undef = self.m.undef(i32t);
+        let mut stored = [undef; 4];
+        stored[..values.len()].copy_from_slice(&values);
+        let mask = self.m.i8((1u8 << values.len()) - 1);
+        let align = k(self, 4);
+        let void = self.t.void;
+        Some(self.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[handle, byte, undef, stored[0], stored[1], stored[2], stored[3], mask, align],
+        ))
+    }
+
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
@@ -853,6 +1024,11 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.mesh_compute && self.mesh.take().is_some() {
+            // A compute program now: its outputs went to the buffer (`mesh_out_op`).
+            self.outputs.clear();
+            self.prims.clear();
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

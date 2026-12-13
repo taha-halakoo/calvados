@@ -136,6 +136,7 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{MeshOut, SLOT_MESH_OUT};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,
@@ -401,6 +402,20 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
+}
+
+/// [`translate`] of a mesh program's container as a compute program of the same thread
+/// groups that writes its vertices, primitives and counts to the [`SLOT_MESH_OUT`] buffer
+/// ([`MeshOut`]) in place of handing them to the rasterizer; [`mesh_fetch_vs`] draws
+/// them. For hosts whose compiler cannot take a mesh program (Apple's crashes on GTA VI's
+/// larger ones, XPC_ERROR_CONNECTION_INTERRUPTED). Programs of other stages translate as
+/// by [`translate`].
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let mut h = shader::with_mesh_compute(|| translate(container))?;
+    if h.stage == HwStage::Ms {
+        h.stage = HwStage::Cs;
+    }
+    Ok(h)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
