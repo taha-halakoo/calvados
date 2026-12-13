@@ -12,6 +12,7 @@
 //! `heap_events` and `weather` are larp's code moved over mechanically (`extern "win64"`,
 //! [`crate::patch`], larp-gpu for larp-hle).
 
+mod bvh;
 mod heap_events;
 mod memory;
 mod mips;
@@ -55,6 +56,10 @@ pub fn install(path: &std::path::Path, base: usize) {
     match pieces::install(&hash, base) {
         Ok(()) => applied.push("buffer pieces"),
         Err(e) => eprintln!("calvados: hooks: buffer pieces not applied ({e})"),
+    }
+    match bvh::install(&hash, base) {
+        Ok(()) => applied.push("ray-tracing builder on the host"),
+        Err(e) => eprintln!("calvados: hooks: ray-tracing builder not hooked ({e}): the title's structures are not built"),
     }
     match pager::stream_pager(&hash, base) {
         Ok(()) => applied.push("stream pager"),

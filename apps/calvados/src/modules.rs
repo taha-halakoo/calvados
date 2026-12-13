@@ -221,6 +221,41 @@ fn bind(module: &'static Module) {
     }
 }
 
+/// Points the IAT slot of `module`'s import from `dll` (its name without `.dll`, case
+/// ignored) whose name starts with `symbol` at `to`: what the slot held, `None` if there is no
+/// such import. For larp's import hooks (`crate::hooks::bvh`).
+pub fn hook_import(module: &'static Module, dll: &str, symbol: &str, to: usize) -> Option<usize> {
+    for imp in &module.m.info.imports {
+        if !imp.dll.to_ascii_lowercase().trim_end_matches(".dll").eq(&dll.to_ascii_lowercase()) {
+            continue;
+        }
+        for e in &imp.entries {
+            let ImportSymbol::Name { name, .. } = &e.symbol else { continue };
+            if !name.starts_with(symbol) {
+                continue;
+            }
+            let at = module.m.at(e.iat_slot_rva);
+            // SAFETY: the IAT slot inside the mapped image.
+            let was = unsafe { (at as *const u64).read_unaligned() } as usize;
+            // SAFETY: as above; the bytes compared before the write, no title code runs yet.
+            unsafe { crate::patch::patch(at, &(was as u64).to_le_bytes(), &(to as u64).to_le_bytes()) }.ok()?;
+            return Some(was);
+        }
+    }
+    None
+}
+
+/// The bound import of `module` from `dll` whose name starts with `symbol`: its slot's value.
+pub fn bound_import(module: &'static Module, dll: &str, symbol: &str) -> Option<usize> {
+    module.m.info.imports.iter().filter(|i| i.dll.to_ascii_lowercase().trim_end_matches(".dll") == dll.to_ascii_lowercase()).find_map(|imp| {
+        imp.entries.iter().find_map(|e| match &e.symbol {
+            // SAFETY: the IAT slot inside the mapped image.
+            ImportSymbol::Name { name, .. } if name.starts_with(symbol) => Some(unsafe { (module.m.at(e.iat_slot_rva) as *const u64).read_unaligned() } as usize),
+            _ => None,
+        })
+    })
+}
+
 /// `GetProcAddress` for a host DLL name: our function, else a stub.
 pub fn host_proc(dll: &str, name: &str) -> usize {
     crate::host::lookup(name).unwrap_or_else(|| crate::stubs::stub(dll, name))
