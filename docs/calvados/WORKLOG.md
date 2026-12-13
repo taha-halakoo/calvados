@@ -334,3 +334,12 @@ from `cd89dd6` on).
   re-exports of larp-gpu's own (as larp-hle's dstorage).
 - Checked: build, suite 17, imports. Not yet in a run.
 
+## 2026-12-13 (evening, 15:45), Claude Code (Opus)
+
+- Run of 14:37 (with the DirectStorage fix), 66 min, closed by hand: loading screen with the
+  second pipeline batch held (22,336, 1102.9 s), render phases built at 11:56 UTC; then 47 min
+  on the loading screen with nothing changing and nothing logged (see STATUS).
+- XPC: 5,414 "XPC_ERROR_CONNECTION_INTERRUPTED"; the .ips reports show MTLCompilerService
+  segfaulting in LLVM register allocation for mesh programs. Not ours to fix in Apple's
+  compiler; larp-shader's mesh output may be changed to avoid it (open).
+

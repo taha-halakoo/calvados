@@ -107,6 +107,20 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   mip buffer never landed. Now the real `larp_gpu::mips::{destination, landed}` and
   `larp_gpu::{kernel_write_begins, kernel_wrote}`, as larp-hle. Found by lldb (attached
   read-only: return addresses into the title on each thread's stack) and llvm-objdump.
+- **Run of 14:37 (DirectStorage fix): past the mip wait.** After A the title created its
+  second batch (22,336 pipelines); the render-phases hook held it on the loading screen
+  (art shows, "Compiling pipelines" banner) for 18 min while they were made, then the
+  phases were built. The world did not come: for the next 47 min the loading screen drew
+  (10-11 draws a frame, ~24 fps with 70-130 ms hitches) and nothing changed (card memory
+  frozen at Streamed 1146 MB, Textures 756 MB), with nothing logged. Next: attach lldb
+  while it stands there (as for the mip wait) and see what the main thread waits for.
+- **XPC failures (5,414 in that run):** Apple's shader compiler service
+  (`MTLCompilerService`) crashes: SIGSEGV at 0x0 in libLLVM's register allocator
+  (`RegAllocBase::allocatePhysRegs`) under `AGCModule<MeshProgramKey>::compileLLVMObject`:
+  mesh pipelines (vs= empty). Deterministic for those shaders (a replay alone fails too).
+  Reports in `~/Library/Logs/DiagnosticReports/MTLCompilerService-*.ips`. Those pipelines
+  are no-ops; to find what in larp-shader's mesh output trips it (offline, with the saved
+  `rejected/xpc/` pipelines and `metal_ir_convert`).
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
