@@ -151,9 +151,14 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   outputs (`LARP_HOST_F16=1`, larp-shader, off by default) end most size refusals but
   crash more: 74 made against 88 (104 made by one or the other). Not helping either:
   `LARP_MESH_EXACT`, `meshThreadgroupSizeIsMultipleOfThreadExecutionWidth`. About 5,000
-  of the 9,050 mesh pairs have 9 rows or more. **Fix in progress:** run those mesh
-  pipelines without a Metal mesh function (the mesh program as a compute dispatch that
-  writes vertices and indices, then a plain draw).
+  of the 9,050 mesh pairs have 9 rows or more. **Fix (2026-12-13 night, not yet run in
+  the game):** the mesh fallback (`crates/larp-gpu/src/meshfallback.rs`,
+  `LARP_MESH_FALLBACK`, default 9 rows on macOS): those mesh pipelines get no Metal mesh
+  function; the mesh program runs as a compute dispatch writing to a buffer
+  (`larp_shader::emit::translate_mesh_as_compute`), then a plain draw whose vertex
+  program reads it back (`mesh_fetch_vs`). Offline every failing sample program compiles
+  as compute (90/90, the 7 crashers too) and every sample pair as fetch + pixel (183/183).
+  Log lines: "mesh fallback: first mesh pipeline made", "mesh fallback: drawn".
   The log: D3DMetal's no-op lines go to `~/Games/calvados/d3dmetal-noops.log`
   (`apps/calvados/src/noops.rs`), a summary line every 10 s takes their place
   (`CALVADOS_D3DMETAL_LOG=all` for the old stream).

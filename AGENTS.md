@@ -153,6 +153,8 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_BREAKPOINTS=stop` | Give the title's unhandled breakpoints to its crash reporter instead of stepping over them |
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
+| `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); 9 on macOS by default, where Apple's compiler crashes on the larger mesh programs (XPC_ERROR_CONNECTION_INTERRUPTED) |
+| `LARP_HOST_F16=1` | 16-bit interstage values declared 16-bit on the host (off: more XPC crashes, not fewer) |
 | `LARP_*` | larp-gpu's own switches (see its log lines and `crates/larp-gpu`) |
 
 ## Calvados: replacement shaders

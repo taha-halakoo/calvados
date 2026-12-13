@@ -1,0 +1,151 @@
+//! Mesh pipelines run without a host mesh program: the mesh program as a compute dispatch
+//! that writes its vertices, primitives and counts to a buffer
+//! (`larp_shader::emit::translate_mesh_as_compute`), a UAV barrier, then a plain draw of
+//! `groups * max_primitives * 3` vertices whose vertex program reads them back
+//! (`larp_shader::emit::mesh_fetch_vs`) for the title's pixel program.
+//!
+//! For hosts whose compiler cannot take the title's mesh programs: on macOS, Apple's
+//! (D3DMetal) crashes in its register allocator on GTA VI's mesh programs with many output
+//! rows (XPC_ERROR_CONNECTION_INTERRUPTED; the pipeline is then a no-op) or refuses them
+//! over 32 KiB of outputs. Measured offline on 183 mesh pairs of 9 to 21 rows: 88 made as
+//! mesh pipelines; every one made as compute plus fetch and pixel. Under 9 rows all made.
+//!
+//! `LARP_MESH_FALLBACK`: the output rows from which a mesh pipeline takes the fallback
+//! (`all` every one, `0` none); 9 on macOS, none elsewhere.
+//!
+//! The buffer is one for the process, grown as a dispatch needs and kept by each list that
+//! uses it; UAV barriers before the dispatch (the last draw has read it) and after it.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use crate::host::HostList;
+use crate::pipeline::Shader;
+
+/// The largest buffer made: byte offsets in it stay below 2 GiB.
+const MOST: u64 = 2 << 30;
+
+static MADE: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+fn rows_from() -> Option<u32> {
+    static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| match std::env::var("LARP_MESH_FALLBACK").ok().as_deref().map(str::trim) {
+        Some("all") => Some(0),
+        Some("0" | "off") => None,
+        Some(n) => match n.parse() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                tracing::warn!(value = n, "LARP_MESH_FALLBACK: not a row count, all or 0; the default is used");
+                cfg!(target_os = "macos").then_some(9)
+            }
+        },
+        None => cfg!(target_os = "macos").then_some(9),
+    })
+}
+
+/// Whether mesh program `ms` takes the fallback: its vertex outputs' rows.
+pub(crate) fn wanted(ms: &Shader) -> bool {
+    let Some(from) = rows_from() else { return false };
+    if from == 0 {
+        return true;
+    }
+    ms.dxil_bytes(false, false)
+        .and_then(|d| larp_shader::emit::mesh_out(&d).ok())
+        .is_some_and(|l| l.vertex_dwords / 4 >= from)
+}
+
+/// A mesh pipeline made with the fallback.
+pub(crate) fn made(shaders: &[std::sync::Arc<Shader>]) {
+    let n = MADE.fetch_add(1, Relaxed) + 1;
+    if n == 1 {
+        tracing::info!(
+            ?shaders,
+            "mesh fallback: first mesh pipeline made as a compute dispatch and a draw (LARP_MESH_FALLBACK)"
+        );
+    } else {
+        tracing::debug!(?shaders, n, "mesh fallback: made");
+    }
+}
+
+/// A mesh pipeline the fallback was wanted for and could not be made: the mesh pipeline.
+pub(crate) fn not_made(shaders: &[std::sync::Arc<Shader>], why: &str) {
+    tracing::warn!(?shaders, why, "mesh fallback: not made, the mesh pipeline is used");
+}
+
+/// A dispatch recorded with the fallback: said at 1, 10, 100, ...
+pub(crate) fn dispatched() {
+    let n = DISPATCHED.fetch_add(1, Relaxed) + 1;
+    if [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000].contains(&n) {
+        tracing::info!(dispatches = n, pipelines = MADE.load(Relaxed), "mesh fallback: drawn");
+    }
+}
+
+/// The GPU address of the buffer with room for `bytes`, kept by `list`.
+pub(crate) fn buffer(list: &HostList, bytes: u64) -> Option<u64> {
+    static BUFFER: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+    let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_none_or(|&(_, size)| size < bytes) {
+        if bytes > MOST {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(bytes, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
+            return None;
+        }
+        let size = bytes.next_power_of_two().clamp(16 << 20, MOST);
+        let host = crate::host::host()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        let r = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut made,
+            )
+        };
+        let Some(made) = r.ok().and(made) else {
+            tracing::warn!(size, "mesh fallback: no buffer made");
+            return None;
+        };
+        crate::hostmem::committed(crate::hostmem::Pool::Geometry, &heap, &made);
+        crate::host::name(&made, || "mesh fallback outputs".to_owned());
+        tracing::debug!(size, "mesh fallback: buffer made");
+        *held = Some((made, size));
+    }
+    let (b, _) = held.as_ref()?;
+    list.keep(b);
+    // SAFETY: a live buffer.
+    Some(unsafe { b.GetGPUVirtualAddress() })
+}
+
+/// A UAV barrier on every resource.
+pub(crate) fn barrier(list: &HostList) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: an open list.
+    unsafe { list.list.ResourceBarrier(&[b]) };
+}

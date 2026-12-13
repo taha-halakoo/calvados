@@ -436,3 +436,16 @@ from `cd89dd6` on).
   render pipeline (`mesh_pipeline.m` with `VERTEX=1`). Not yet checked on screen.
 - Next: larp-gpu: pipelines that fail as mesh pipelines (or all with 9+ rows) made as
   compute + fetch/pixel; `dispatch_mesh` records the dispatch, a UAV barrier, the draw.
+- Mesh fallback, step 3 (larp-gpu): `meshfallback.rs` (switch, buffer, barrier, log);
+  `pipeline::mesh_fallback_stages` makes the two programs as synthetic `Shader`s (no
+  container: never shed); `HostPipeline::build` makes a wanted mesh pipeline as the draw
+  (fetch + pixel, `mesh: true`) with `mesh_fallback` = the compute pipeline and layout;
+  the root UAV `u247` is a root descriptor bound from `State::mesh_out`;
+  `State::dispatch_mesh_fallback`: buffer, UAV barrier, compute bind with the title's
+  graphics roots (`roots_from_graphics`), `Dispatch(x)`, UAV barrier, `prepare_for`,
+  triangle list, `DrawInstanced(x * max_primitives * 3)`, the title's topology back.
+  Builds; load-only fine. Not yet run in the game (the user runs it). larp-gpu's own
+  tests do not build on macOS (watch.rs, before this change); larp-shader's lib and
+  link_check pass (scalar_scc does not link on macOS, before this change).
+- Cost: mesh programs with 9+ rows are re-translated in compute form at each run (not in
+  the shader cache yet); the fallback draws read their vertices from a buffer.

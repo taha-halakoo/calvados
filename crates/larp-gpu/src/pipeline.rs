@@ -614,6 +614,64 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }))
 }
 
+/// The two programs of the mesh fallback (`crate::meshfallback`) of mesh program `ms` with
+/// pixel program `ps`: `ms` as a compute program writing its outputs to a buffer
+/// (`larp_shader::emit::translate_mesh_as_compute`; it reads the title's resources as `ms`
+/// does) and the vertex program that reads them back for `ps`
+/// (`larp_shader::emit::mesh_fetch_vs`), with the buffer's layout.
+pub(crate) fn mesh_fallback_stages(
+    ms: &Shader,
+    ps: Option<&Shader>,
+) -> Result<(Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut), String> {
+    use larp_shader::{Container, FourCC};
+    let ms_dxil = ms.dxil_bytes(false, false).ok_or("no mesh translation")?;
+    let ps_dxil = match ps {
+        Some(ps) => Some(ps.dxil_bytes(false, false).ok_or("no pixel translation")?),
+        None => None,
+    };
+    let layout = larp_shader::emit::mesh_out(&ms_dxil).map_err(|e| e.to_string())?;
+    let fetch = larp_shader::emit::mesh_fetch_vs(&ms_dxil, ps_dxil.as_deref()).map_err(|e| e.to_string())?;
+    crate::descriptor::host::probe_view_limit();
+    let compute = larp_shader::emit::translate_mesh_as_compute(&ms.container).map_err(|e| e.to_string())?;
+    let c = Container::parse(&ms.container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let ours = |stage: &'static str, hash: String, t: Translated| {
+        let mut t = t;
+        t.store_dxil();
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(t));
+        // (not a program's hash: nothing is found by it; no container: never shed)
+        Arc::new(Shader {
+            stage,
+            hash,
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            translated,
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    };
+    let compute = ours("compute", format!("{}-mesh-compute", ms.hash), native_half(compute, programs));
+    let fetch = Translated {
+        host: fetch,
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    };
+    let ps_hash = ps.map_or("none", |p| p.hash.as_str());
+    let fetch = ours("vertex", format!("{}-{ps_hash}-mesh-fetch", ms.hash), fetch);
+    Ok((compute, fetch, layout))
+}
+
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
 /// and the console resources its code reads, as [`translate`] gives them.

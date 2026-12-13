@@ -767,6 +767,16 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// A mesh pipeline run without a host mesh program (`crate::meshfallback`): this is
+    /// the draw (the fetch vertex program and the pixel program), this the dispatch before it.
+    pub(crate) mesh_fallback: Option<Arc<MeshFallback>>,
+}
+
+/// The compute half of a mesh pipeline's fallback (`crate::meshfallback`).
+pub(crate) struct MeshFallback {
+    /// The mesh program as a compute program; its roots are the title's graphics roots.
+    pub(crate) compute: HostPipeline,
+    pub(crate) layout: larp_shader::emit::MeshOut,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -836,6 +846,25 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
+        // The mesh fallback: a compute dispatch, then a plain draw (`crate::meshfallback`).
+        if let Some(ms) = mesh
+            && crate::meshfallback::wanted(ms)
+        {
+            let ps = find("pixel");
+            match super::mesh_fallback_stages(ms, ps.map(|p| &**p)) {
+                Ok((cs, vs, layout)) => {
+                    let compute = Self::build(&[cs], None, false, false)?;
+                    let mut draw_shaders = vec![vs];
+                    draw_shaders.extend(ps.cloned());
+                    let mut draw = Self::build(&draw_shaders, g, quad, fallback)?;
+                    draw.mesh = true;
+                    draw.mesh_fallback = Some(Arc::new(MeshFallback { compute, layout }));
+                    crate::meshfallback::made(shaders);
+                    return Some(draw);
+                }
+                Err(e) => crate::meshfallback::not_made(shaders, &e),
+            }
+        }
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
@@ -954,6 +983,7 @@ impl HostPipeline {
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::SLOT_MESH_OUT
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -1183,6 +1213,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                mesh_fallback: None,
             });
         }
         let Some(g) = g else {
@@ -1264,6 +1295,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                mesh_fallback: None,
             });
         }
 
@@ -1426,6 +1458,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            mesh_fallback: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

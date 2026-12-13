@@ -393,6 +393,11 @@ pub(crate) struct State {
     topology_set: bool,
     /// The topology last sent to the host, if the title set one.
     host_topology: Option<u32>,
+    /// The mesh fallback's output buffer for the dispatch and draw being recorded
+    /// (`crate::meshfallback`), bound at `u<SLOT_MESH_OUT>`.
+    mesh_out: Option<u64>,
+    /// A compute bind that takes the title's graphics roots: the mesh fallback's dispatch.
+    roots_from_graphics: bool,
     /// Graphics fixed-function state (topology, targets, viewports, scissors,
     /// blend factor, stencil ref, depth bounds) is deferred until the next
     /// graphics draw (`State::flush_replay`), avoiding COM calls and RTV/DSV
@@ -2803,6 +2808,8 @@ impl State {
             topology,
             topology_set,
             host_topology,
+            mesh_out,
+            roots_from_graphics,
             pending_replay,
             dirty_targets,
             target_handles,
@@ -2877,6 +2884,8 @@ impl State {
         *topology = 0;
         *topology_set = false;
         *host_topology = None;
+        *mesh_out = None;
+        *roots_from_graphics = false;
         *pending_replay = true;
         *dirty_targets = false;
         target_handles.reuse();
@@ -3166,7 +3175,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
-        if compute {
+        if compute && !self.roots_from_graphics {
             &mut self.compute
         } else {
             &mut self.graphics
@@ -4086,7 +4095,7 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if compute && !self.roots_from_graphics { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| (s.offset(a) & 15) as u32)
                         });
@@ -4230,6 +4239,13 @@ impl State {
                     // Ours: comparison mode's counters (`crate::rt`).
                     let Some(gpu) = crate::rt::counters() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_MESH_OUT {
+                    // Ours: the mesh fallback's outputs (`crate::meshfallback`).
+                    let Some(gpu) = self.mesh_out else { return false };
+                    // SAFETY: an open list; the list keeps the buffer.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
                 }
@@ -5760,6 +5776,16 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if !crate::pipeline::is_skipped(self.pipeline as This)
+            && let Some(fb) = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.mesh_fallback.clone())
+        {
+            let ran = self.dispatch_mesh_fallback(list, &fb, x);
+            self.queried(list, ran);
+            if !ran {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -5794,8 +5820,69 @@ impl State {
         }
     }
 
+    /// [`State::dispatch_mesh`] of a pipeline with the mesh fallback
+    /// (`crate::meshfallback`): the mesh program as a compute dispatch of `x` groups with
+    /// the title's graphics roots, writing to the fallback's buffer; a UAV barrier; the
+    /// draw of `x * max_primitives * 3` vertices (fetch and pixel programs, as bound by
+    /// [`State::prepare_for`]); the title's topology back. False if nothing was drawn.
+    fn dispatch_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        fb: &crate::pipeline::host::MeshFallback,
+        x: u32,
+    ) -> bool {
+        let groups = u64::from(x);
+        let bytes = groups * u64::from(fb.layout.group_dwords()) * 4;
+        let Some(gpu) = crate::meshfallback::buffer(list, bytes) else {
+            return false;
+        };
+        self.mesh_out = Some(gpu);
+        // The last fallback draw has read the buffer.
+        crate::meshfallback::barrier(list);
+        self.roots_from_graphics = true;
+        let bound = self.bind(list, &fb.compute, true);
+        self.roots_from_graphics = false;
+        // The compute roots now hold the title's graphics values: bound anew by the
+        // title's next dispatch.
+        self.host_roots[1] = 0;
+        if !bound {
+            self.mesh_out = None;
+            return false;
+        }
+        list.note_gpu_work();
+        // SAFETY: an open list with the compute state set.
+        unsafe { list.list.Dispatch(x, 1, 1) };
+        crate::meshfallback::barrier(list);
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            let was = self.host_topology;
+            if was != Some(4) {
+                // SAFETY: an open list.
+                unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+            }
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
+            let vertices = groups * u64::from(fb.layout.max_primitives) * 3;
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.DrawInstanced(vertices.min(u64::from(u32::MAX)) as u32, 1, 0, 0) };
+            if was != Some(4) {
+                if let Some(t) = was {
+                    // SAFETY: an open list.
+                    unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(t as i32)) };
+                }
+                self.host_topology = was;
+            }
+            inc_drawn();
+            crate::meshfallback::dispatched();
+        }
+        self.mesh_out = None;
+        ran
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        if compute && !self.roots_from_graphics {
             &self.compute
         } else {
             &self.graphics

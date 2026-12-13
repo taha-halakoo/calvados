@@ -196,7 +196,7 @@ fn title_pairs_link() {
                 if !ms.windows(4).any(|w| w == b"PSG1") {
                     continue;
                 }
-                match larp_shader::emit::mesh_fetch_vs(ms, ps) {
+                match larp_shader::emit::mesh_fetch_vs(ms, Some(ps)) {
                     Ok(h) => {
                         std::fs::write(format!("{out}/{a}.{b}.fetch.dxil"), h.dxil).unwrap();
                         n += 1;

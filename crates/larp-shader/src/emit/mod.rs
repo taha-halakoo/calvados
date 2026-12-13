@@ -442,9 +442,9 @@ pub fn mesh_out(ms: &[u8]) -> Result<MeshOut, ShaderError> {
 /// primitive `n / 3`, read back from the [`SLOT_MESH_OUT`] buffer: its outputs are the pixel
 /// program's inputs (`ps`, its translation), each from the mesh program's vertex or
 /// primitive output of the same semantic (`ms`, its translation), zeros where there is
-/// none. A primitive past the group's count or never written comes out with all three
+/// none; with no pixel program (depth only), the position alone. A primitive past the group's count or never written comes out with all three
 /// positions zero (no area: not drawn).
-pub fn mesh_fetch_vs(ms: &[u8], ps: &[u8]) -> Result<HostShader, ShaderError> {
+pub fn mesh_fetch_vs(ms: &[u8], ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
     use bitcode::{Attr, Bin, Cast, Term, pred};
     let layout = mesh_out(ms)?;
     let c = Container::parse(ms)?;
@@ -453,7 +453,10 @@ pub fn mesh_fetch_vs(ms: &[u8], ps: &[u8]) -> Result<HostShader, ShaderError> {
         None => Ok(Vec::new()),
     };
     let (m_out, m_prims) = (sig(&c, FourCC::OSG1)?, sig(&c, FourCC::PSG1)?);
-    let ps_in = sig(&Container::parse(ps)?, FourCC::ISG1)?;
+    let ps_in = match ps {
+        Some(ps) => sig(&Container::parse(ps)?, FourCC::ISG1)?,
+        None => Vec::new(),
+    };
     // The pixel program's inputs a vertex program writes (the rasterizer makes the others).
     let mut outputs: Vec<container::SigElement> =
         ps_in.into_iter().filter(|e| matches!(e.kind, 0 | 3 | 4 | 5 | 6 | 7)).collect();
