@@ -142,7 +142,13 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   Ruled out: the f16 ops (`legacyF32ToF16`: exact narrowing crashes as often),
   `maxTotalThreadsPerMeshThreadgroup = 128` (no change), larp-shader's passes off
   (`LARP_SHADER_OPT=0`: 2 of 7 made). Next: lower mesh shaders' pressure (fewer live
-  values to the output writes, or splitting).
+  values to the output writes, or splitting). More (16:40): with a pixel shader that reads
+  nothing, 5 of 7 crashers are made (2 then over the mesh size); with one that reads every
+  mesh output, 4 of 7: the pair matters (Metal's pruning of unread mesh outputs is one
+  trigger, not the only one). All three installed D3DMetal engines ship the same converter.
+  The log: D3DMetal's no-op lines go to `~/Games/calvados/d3dmetal-noops.log`
+  (`apps/calvados/src/noops.rs`), a summary line every 10 s takes their place
+  (`CALVADOS_D3DMETAL_LOG=all` for the old stream).
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding

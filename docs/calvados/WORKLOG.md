@@ -355,3 +355,13 @@ from `cd89dd6` on).
   log: usable=94 with_structure_views=64 with_interface=5 refused=0. The containers carry a
   real HASH part. AGENTS.md says to run it after pulling.
 
+## 2026-12-13 (evening, 16:40), Claude Code (Opus)
+
+- Run of 16:27: replacements in (usable=94, all 94 used, 0 "does not translate").
+- XPC experiments (offline, `spikes/mesh_pipeline.m`): the same converter in all three
+  engines; a null pixel shader lets 5/7 crashers through, an all-outputs one 4/7.
+- The user is fed up with thousands of XPC lines: `noops.rs` makes stdout a pipe (before
+  D3DMetal loads; not in the convert-check helpers) and moves D3DMetal's no-op report lines to
+  `~/Games/calvados/d3dmetal-noops.log`, with a summary line every 10 s.
+- Checked: build, suite 17, load-only output intact.
+

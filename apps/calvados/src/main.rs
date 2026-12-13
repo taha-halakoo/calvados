@@ -16,6 +16,7 @@ mod hooks;
 mod host;
 mod image;
 mod modules;
+mod noops;
 mod patch;
 mod progress;
 mod seh;
@@ -76,6 +77,8 @@ fn main() -> Result<()> {
     }
     // SAFETY: the process's stdout stream, before anything writes to it.
     unsafe { libc::setvbuf(__stdoutp, std::ptr::null_mut(), libc::_IOLBF, 0) };
+    // D3DMetal's thousands of no-op pipeline lines to a file of their own, a summary here.
+    noops::start();
     // First, before any library maps memory there: the title's 32-bit address space.
     host::low::reserve();
     let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;
