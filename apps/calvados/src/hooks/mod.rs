@@ -4,16 +4,24 @@
 //! paths they take out (the streaming pager's page pool, for one) are paths the layer
 //! does not serve.
 //!
-//! Ported so far: [`pager::stream_pager`], [`tables::global_tables`] and
-//! [`tables::descriptor_tables`].
+//! Ported (2026-12-13): every hook larp's release build installs before the title runs
+//! (`apps/larp/src/run.rs`), in its order, except `recording_threads` (more recording
+//! threads than the title's five: larp's code relocation is not ported), `settings` and the
+//! gameplay options (larp-hle's settings layer), the upscaler and Reflex hooks, and the
+//! diagnostics-only `mip_counts` and `speech`. `memory`, `pieces`, `streamed`, `rest`,
+//! `heap_events` and `weather` are larp's code moved over mechanically (`extern "win64"`,
+//! [`crate::patch`], larp-gpu for larp-hle).
 
+mod heap_events;
 mod memory;
 mod mips;
 mod pager;
 mod pieces;
+mod rest;
 mod streamed;
 mod tables;
 mod watchdog;
+mod weather;
 
 /// Applies the hooks for the executable at `path`, mapped at `base`, if it is a build
 /// `larp-game` has tables for. Call before the title runs.
@@ -30,7 +38,12 @@ pub fn install(path: &std::path::Path, base: usize) {
         return;
     };
     let mut applied = Vec::new();
-    // In larp's order (`apps/larp/src/run.rs`): the pools before the pager.
+    // In larp's order (`apps/larp/src/run.rs`). Not ported: `recording_threads` (more
+    // recording threads than the title's five; needs larp's code relocation), the
+    // gameplay options and `settings` (larp-hle's settings layer), the upscaler hooks.
+    rest::constant_uploads(&hash, base);
+    rest::fence_wait(&hash, base);
+    applied.push("constant uploads, fence wait");
     match memory::capacities(&hash, base) {
         Ok(what) => applied.push(Box::leak(what.into_boxed_str()) as &str),
         Err(e) => eprintln!("calvados: hooks: capacities not applied ({e}): the console's heap and alias pool sizes"),
@@ -64,6 +77,12 @@ pub fn install(path: &std::path::Path, base: usize) {
     }
     streamed::wcheap_final(&hash, base);
     applied.push("write-combined heap final");
+    rest::view_pool_free(&hash, base);
+    rest::stream_band_choice(&hash, base);
+    weather::install(&hash, base);
+    rest::video_planes(&hash, base);
+    heap_events::heap_events(&hash, base);
+    applied.push("view pool frees, stream bands, weather, video planes, heap events");
     match watchdog::render_phases_create(&hash, base) {
         Ok(()) => applied.push("render phases held for their pipelines"),
         Err(e) => eprintln!("calvados: hooks: render phases not held ({e}): the world may start with pipelines unmade"),

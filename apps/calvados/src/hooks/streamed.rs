@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_MAP: AtomicUsize = AtomicUsize::new(0);
 static VERTEX_FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+pub(super) static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// The pager's windows as the title's globals hold them now.
-fn pager_windows() -> larp_gpu::streamed::Windows {
+pub(super) fn pager_windows() -> larp_gpu::streamed::Windows {
     // SAFETY: the title's globals, eight bytes each, in its mapped image
     // (their addresses were stored before any detour could run).
     let read = |i: usize| unsafe { (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile() };

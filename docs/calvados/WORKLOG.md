@@ -488,3 +488,17 @@ from `cd89dd6` on).
   mip_counts, speech, video_planes, heap_events (and options). larp never runs the title
   without them, so the stall may be any path they take out. Not yet ported: they lean on
   larp-hle (Windows memory: wcdemand, alias pool sections), which Calvados does not use.
+
+## 2026-12-13 (night, 19:10), Claude Code (Opus)
+
+- Ported larp's remaining pre-run title hooks to Calvados (the user: "port them"), for the
+  loading stall: `capacities` (write-combined heap 3840 MiB, alias pool 2048 MiB with its
+  page table moved; Calvados maps both lazily, so larp's commit-on-demand detours are not
+  needed), `range_allocator`, `pieces`, `streamed_final`, `wcheap_final`, `constant_uploads`,
+  `fence_wait`, `view_pool_free`, `stream_band_choice`, `video_planes`, `heap_events`,
+  `weather` (opt-in, as larp). Order as larp's `run.rs`. All detours place on build
+  b99f876b (load-only, debug log: no warning). `patch::detour_into`; `DiscardVirtualMemory`
+  in `gpu/platform.rs` (madvise MADV_FREE).
+- Not ported: `recording_threads` (larp's code relocation), `settings` and the gameplay
+  options (larp-hle settings), upscaler/Reflex, diagnostics-only `mip_counts`/`speech`.
+- Not yet run in the game.
