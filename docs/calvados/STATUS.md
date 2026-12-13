@@ -84,8 +84,8 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   pipeline made twice). Pipelines it refused are kept in
   `~/Games/calvados/cache/convert-check/<build>/aborts` with the message: each is a
   shader to fix in larp-shader.
-- Later game runtime areas not ported yet (none asked for by GTA VI so far): `XGameSave`,
-  `XStore`, `XGameUI`.
+- Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
+  (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
   (`RtlVirtualUnwind`, `RtlLookupFunctionEntry`, `RtlCaptureContext`, `RtlUnwindEx`),
   Media Foundation (7, video), WinHTTP and Crypt32 (network, kept off on purpose),
