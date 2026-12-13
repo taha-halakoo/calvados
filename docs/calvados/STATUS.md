@@ -1,32 +1,45 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (01:45), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14 (02:07), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Wire `larp_gpu::regions::reserved` + `title_memory_view` & unwatched diff-copy; fix Spatial Audio noise/pacing; overhaul gaming overlay HUD | `apps/calvados/src/host/xbox.rs`, `crates/larp-gpu/src/shadow.rs`, `apps/calvados/src/host/wasapi.rs`, `spatial.rs`, `apps/calvados/src/gpu/overlay.rs`, `overlay.m` | 2026-12-14 01:58 |
+| | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-14, run of 01:30 with 04cf4cd -> fixed, to confirm in next run):**
-- Audio and overlay confirmed working well by the user; world was still hazy and empty
-  (0.3 fps, ~6 GB/frame copied, 158–334 draws and 714–4,410 indirect executions dropped/frame).
-- **Mesh-draw blocker found in `~/Games/calvados/last-run.log` and fixed:**
-  `WARN mesh fallback: indirect dropped: the compute form did not bind (said once)`.
-  When `dispatch_mesh_fallback` / `indirect_mesh_fallback` bound the mesh shader's compute form
-  with `roots_from_graphics = true`, `State::stage_lists`, `built_mut`, `built_mut_opt`, and
-  `built_ref` (`crates/larp-gpu/src/draw.rs`) still indexed `self.table_slots[usize::from(compute)]`
-  (bank `1`, compute) instead of bank `0` (graphics), causing every graphics descriptor table
-  to return `Described::None` and dropping 100% of direct and indirect mesh draws. Fixed via
-  `State::root_bank(compute)` (`compute && !self.roots_from_graphics`), added unfilled-slot
-  (`raw.x > 65535u`) protection in `indirect.rs` `MESH_FALLBACK_ARGS`, and added `said_once`
-  logging on all remaining mesh-fallback drop exits.
-- Next: user runs GTA VI into the world to confirm `mesh fallback: drawn` / `in game` and solid
-  world geometry, then tackle Problem 2 (~6 GB/frame copied, `CALVADOS_GUARD=most` / excluding
-  the single `vcvtps2ph` target range).
+**Now (2026-12-14 02:07, ready for user's next GTA VI run):**
+Four major fixes are now built and ready to test together (the user's 01:49 log was still the
+pre-fix 94bb904 run):
+1. **Mesh-shader world geometry (`e2b068b`, `crates/larp-gpu/src/draw.rs`, `indirect.rs`):**
+   Fixed `table_slots` bank mismatch under `roots_from_graphics = true` (which dropped 100% of
+   direct and indirect mesh draws) plus unfilled `>65535` indirect mesh slot guard.
+2. **6–7 GB/frame copy storm, 2.5 s GPU/copy-back stall, and RT BVH scratch (`apps/calvados/src/host/xbox.rs`, `crates/larp-gpu/src/shadow.rs`):**
+   - `XMemVirtualAlloc` now calls `larp_gpu::regions::reserved(...)` on every allocation/commit
+     (matching `larp-hle`), activating `OWNED` for the 2,048 MiB Alias Pool (0 CPU copies,
+     0 GPU copy-backs, unblocks ray-tracing BVH scratch), `WC_HEAPS` (`wcheap`), `COHERENT`,
+     `COMMITTED` (in-place `safecopy` instead of `mach_vm_read_overwrite` syscalls), and
+     `GRAPHICS_HEAP` (`heapfeed`).
+   - `XMemMapPhysicalPages`/`Scatter` now notifies `larp_gpu::title_memory_remapping` /
+     `title_memory_remapped` / `title_memory_view` with coalesced `(entry, offset)` runs.
+   - `Shadow::copy_diff_unwatched` on macOS compares unwatched buffers (e.g. CPU-written WC
+     heap, kept unguarded to avoid Rosetta's `vcvtps2ph` write-fault freeze) in 4 KiB chunks
+     against `self.data`, copying and calling `card_changed` ONLY for modified pages.
+3. **Audio noise/crackle (`apps/calvados/src/host/wasapi.rs`, `spatial.rs`):**
+   Replaced the drifting `signalled_at = cur_read` + 500 Hz `low` burst loop with a
+   phase-locked `QuantumPacer` Bresenham accumulator (`15×512 == 16×480`, 0 drift), 10-quantum
+   (100 ms) ring buffer with 40 ms steady lead, exponential de-click decay on underrun, and
+   non-finite sample sanitization.
+4. **Gaming performance overlay overhaul (`apps/calvados/src/gpu/overlay.rs`, `overlay.m`):**
+   Fixed sub-1 FPS / `0.0 ms` bug, added continuous FPS & true 1% low FPS, and replaced the
+   380×436 card with a 3-mode gaming HUD (default: 28 pt Horizontal HUD Bar, Minimal FPS Pill,
+   compact 228×224 Detailed HUD; `⌥F12`/`⌃⌥M` cycles modes, `⇧F12`/`⌃⌥P` moves corner,
+   `F12`/`⌃⌥O` toggles).
+- Next: user runs GTA VI into the world to verify solid world geometry (`mesh fallback: drawn` /
+  `✔ in game`), copy MB/GPU ms drop, clean audio, and the new gaming overlay.
 
 **Earlier:**
 

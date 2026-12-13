@@ -885,3 +885,50 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
 - Expected in next GTA VI run: `mesh fallback: drawn` logged (1, 10, 100, ...), `in game`
   stage marked (`✔ in game`), and solid world geometry appearing instead of the hazy empty scene
   (and if anything else drops on the draw half, a new `(said once)` line will name it).
+
+## 2026-12-14 (02:07), Antigravity (Gemini 4 Neon): XMem regions + diff-copy, audio pacer, gaming overlay
+- **6–7 GB/frame copy storm, 2.5 s GPU/copy-back stall, and RT scratch refusal**:
+  - Root cause: `apps/calvados/src/host/xbox.rs` never called `larp_gpu::regions::reserved(...)`
+    from `XMemVirtualAlloc`, nor `title_memory_remapping`/`title_memory_remapped`/`title_memory_view`
+    from `XMemMapPhysicalPages`/`Scatter`. As a result, `larp-gpu` never knew about the 2,048 MiB
+    Alias Pool (`OWNED` GPU-only -> caused both multi-GB copies/copy-backs and
+    `host ray tracing: a build's scratch is not in memory the card owns`), the 3,840 MiB WC heap
+    (`WC_HEAPS` + `COMMITTED` -> disabled `wcheap` and in-place `safecopy`, forcing kernel
+    `mach_vm_read_overwrite` syscalls), or the graphics heap (`heapfeed`).
+  - Done:
+    - `apps/calvados/src/host/xbox.rs`: wired `larp_gpu::regions::reserved(at, size, kind, flags, protect, base != 0)`
+      on every successful `XMemVirtualAlloc` return, and `title_memory_remapping` /
+      `title_memory_remapped` / coalesced `title_memory_view` runs in `map_pages`.
+    - `crates/larp-gpu/src/shadow.rs`: added `Shadow::copy_diff_unwatched` on macOS for remaining
+      `NOT_WATCHED` buffers (such as CPU-written WC heap ranges kept unguarded to avoid Rosetta's
+      `vcvtps2ph` write-fault freeze): compares committed/shown ranges in 4 KiB chunks against
+      `self.data` after first copy and only copies + calls `card_changed` on dirty pages.
+- **Persistent Spatial Audio noise/crackle (even during silence)**:
+  - Root cause: `apps/calvados/src/host/wasapi.rs`'s `require_full_period` pacer threw away the
+    `512 - 480 = 32`-frame remainder on every CoreAudio pull (`signalled_at = cur_read`, drifting
+    6.7% slow) and woke the title every 2 ms (500 Hz) whenever `free >= capacity / 2`, starving
+    RAGE's internal mix queue and interleaving zero-filled quanta with hard step edges.
+  - Done (`wasapi.rs`, `spatial.rs`): added `QuantumPacer` Bresenham phase accumulator
+    (`signalled_at += period_frames`, exact 15×512 == 16×480 lock, gentle ≤140 Hz catch-up to a
+    40 ms lead), bumped Spatial Audio ring to 10 quanta (100 ms), added ~1.5 ms exponential
+    de-click decay on `pull_stereo` underruns + underrun diagnostic counter, and NaN/Inf
+    sanitization in `spatial.rs` & `wasapi.rs`.
+- **Performance overlay overhaul (`apps/calvados/src/gpu/overlay.rs`, `overlay.m`, `spikes/overlay_test.m`)**:
+  - Fixed `overlay.rs` dropping to `0 FPS / 0.0 ms` whenever frame time exceeded 1 s (10 s window,
+    continuous FPS, live stall detection, true 1% low FPS from last 120 frame times).
+  - Replaced the bulky 380×436 dashboard card with a razor-slim 3-mode gaming HUD (default:
+    28 pt auto-fitted Horizontal Bar `D3DMetal | FPS/1%/ms/graph | GPU | CPU | RAM`, plus Minimal
+    FPS Pill and compact 228×224 Detailed HUD; `⌥F12`/`⌃⌥M` cycles modes). Updated preview PNGs
+    in `docs/calvados/overlay-{bar,compact,full}.png`.
+- Checked:
+  - `cargo build --release --target x86_64-apple-darwin -p calvados`: ok.
+  - `cargo test --release --target x86_64-apple-darwin -p calvados -- host::wasapi::tests host::spatial::tests gpu::overlay::tests`: 5/5 passed.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: passed.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `scripts/calvados-check-imports.sh`: ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, all hooks installed.
+  - `spikes/overlay_test.m`: rendered and visually verified all 3 HUD modes with live GPU/SMC sensors.
+- Expected in next GTA VI run: solid world geometry (`mesh fallback: drawn`, `✔ in game`),
+  per-frame copies dropping sharply from 6–7 GB (and GPU/copy-back times dropping with them),
+  ray-tracing BVH scratch accepted in card-owned Alias Pool, clean crackle-free audio (0 or
+  minimal `CoreAudio ring underruns`), and sleek 28 pt top gaming HUD bar.
