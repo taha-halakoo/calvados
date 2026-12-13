@@ -91,7 +91,13 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   Media Foundation (7, video), WinHTTP and Crypt32 (network, kept off on purpose),
   `XAudio2Create`.
 - No sound reaches the speakers (the console's audio pipeline runs; no CoreAudio output
-  yet). No input yet.
+  yet).
+- Input (2026-12-13, `host/gameinput.rs`, `gpu/appkit.m`): larp's GameInput core is
+  ported (one pad, one keyboard); the pad is every GameController.framework controller
+  joined, plus larp's default keyboard stand-ins until a controller is used (Return A,
+  Delete B, X, Y, Esc Menu, Tab View, arrows d-pad, W/A/S/D left stick, I/J/K/L right
+  stick, Q/E shoulders, Z/C triggers, F/H stick clicks). Keys and mouse come from the title's
+  window only. Not yet: larp's `mnk` (bindings.ini, mouse look, mouse in menus), rumble.
 - D3DMetal logs `Unsupported: ID3D12Device3::EnqueueMakeResident` (harmless).
 - A crash on one of D3DMetal's own threads while the main thread is exiting (seen only in
   the convert check's self-test) leaves the process spinning instead of ending.
@@ -106,7 +112,9 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
    `render_phases`, `wcheap_final`, heap events and more. Applied so far: the stream pager,
    `global_tables`, `descriptor_tables` (`apps/calvados/src/hooks`).
 4. Rtl unwinding (milestone M3): C++ exceptions and `__try` in the title.
-5. Sound out (CoreAudio) and input (GameInput on macOS's GameController).
+5. Sound out (CoreAudio). Input: port larp's `mnk` (keyboard/mouse bindings and mouse
+   look, `crates/larp-hle/src/modules/gameinput/mnk.rs`, `menumouse.rs`, `mouselook.rs`)
+   onto the mouse state `appkit.m` already collects; rumble on GameController.
 
 ## Work that can run in parallel
 

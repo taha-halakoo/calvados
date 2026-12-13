@@ -30,7 +30,7 @@ fn main() {
     assert!(status.success(), "archiving appkit.o failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=calvados_appkit");
-    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "Foundation"] {
+    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "Foundation", "GameController"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
 }

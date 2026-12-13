@@ -5,6 +5,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <GameController/GameController.h>
+#include <stdatomic.h>
 
 static void (*close_callback)(void);
 
@@ -17,6 +19,142 @@ static void (*close_callback)(void);
 @end
 
 static CalvadosWindowDelegate *delegate;
+
+// Input (`host/gameinput.rs`): the keys held in the title's window, by macOS key code, and
+// the mouse. Written on the main thread by an event monitor, read by the input poll thread.
+static _Atomic uint8_t held_keys[128];
+static _Atomic int window_key; // the title's window is the key window
+static _Atomic uint32_t mouse_buttons;
+static _Atomic int64_t mouse_dx, mouse_dy;
+static NSWindow *title_window;
+
+static void clear_input(void) {
+    for (int i = 0; i < 128; i++) held_keys[i] = 0;
+    mouse_buttons = 0;
+}
+
+// A modifier key's own bit in an event's device-dependent flags (left and right apart).
+static NSUInteger modifier_bit(unsigned short code) {
+    switch (code) {
+    case 0x38: return 0x2;      // left shift
+    case 0x3C: return 0x4;      // right shift
+    case 0x3B: return 0x1;      // left control
+    case 0x3E: return 0x2000;   // right control
+    case 0x3A: return 0x20;     // left option
+    case 0x3D: return 0x40;     // right option
+    case 0x37: return 0x8;      // left command
+    case 0x36: return 0x10;     // right command
+    case 0x39: return 0x10000;  // caps lock (its state)
+    default: return 0;
+    }
+}
+
+static void input_monitor(void) {
+    NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged |
+                       NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown |
+                       NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
+                       NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
+                       NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
+        if (e.window != title_window || !title_window) return e;
+        switch (e.type) {
+        case NSEventTypeKeyDown:
+        case NSEventTypeKeyUp:
+            // Command shortcuts stay the application's; the rest are the title's (and do
+            // not beep: no view takes them).
+            if (e.modifierFlags & NSEventModifierFlagCommand) return e;
+            if (e.keyCode < 128) held_keys[e.keyCode] = e.type == NSEventTypeKeyDown;
+            return nil;
+        case NSEventTypeFlagsChanged:
+            if (e.keyCode < 128 && modifier_bit(e.keyCode))
+                held_keys[e.keyCode] = (e.modifierFlags & modifier_bit(e.keyCode)) != 0;
+            return e;
+        case NSEventTypeLeftMouseDown: mouse_buttons |= 1; return e;
+        case NSEventTypeLeftMouseUp: mouse_buttons &= ~1u; return e;
+        case NSEventTypeRightMouseDown: mouse_buttons |= 2; return e;
+        case NSEventTypeRightMouseUp: mouse_buttons &= ~2u; return e;
+        case NSEventTypeOtherMouseDown: mouse_buttons |= 4u << (e.buttonNumber > 2 ? 1 : 0); return e;
+        case NSEventTypeOtherMouseUp: mouse_buttons &= ~(4u << (e.buttonNumber > 2 ? 1 : 0)); return e;
+        default:
+            mouse_dx += (int64_t)e.deltaX;
+            mouse_dy += (int64_t)e.deltaY;
+            return e;
+        }
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidBecomeKeyNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        if (n.object == title_window) window_key = 1;
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        if (n.object == title_window) { window_key = 0; clear_input(); }
+    }];
+    // Asks GameController to start finding pads.
+    (void)[GCController controllers];
+}
+
+// Any thread: the keys held in the title's window (`held[code]` for macOS key code `code`)
+// and its mouse buttons (bit 0 left, 1 right, 2 middle, 3 others) and movement since the
+// last call (points, y down). 0 (and nothing held) while the window is not the key window.
+int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx, int64_t *dy) {
+    int key = window_key;
+    for (int i = 0; i < 128; i++) held[i] = key ? held_keys[i] : 0;
+    *buttons = key ? mouse_buttons : 0;
+    *dx = atomic_exchange(&mouse_dx, 0);
+    *dy = atomic_exchange(&mouse_dy, 0);
+    if (!key) *dx = *dy = 0;
+    return key;
+}
+
+// GameInput's gamepad reading: buttons (GameInput's bits), triggers 0 to 1, sticks -1 to 1
+// (up positive).
+typedef struct {
+    uint32_t buttons;
+    float left_trigger, right_trigger, left_x, left_y, right_x, right_y;
+} CalvadosPad;
+
+// Any thread: the `slot`th connected pad with a gamepad profile; 0 if there is none.
+int calvados_input_pad(int slot, CalvadosPad *out) {
+    __block int found = 0;
+    @autoreleasepool {
+        NSArray<GCController *> *all = [GCController controllers];
+        int n = 0;
+        for (GCController *c in all) {
+            GCExtendedGamepad *g = c.extendedGamepad;
+            if (!g) continue;
+            if (n++ != slot) continue;
+            uint32_t b = 0;
+            if (g.buttonMenu.pressed) b |= 0x1;
+            if (g.buttonOptions.pressed) b |= 0x2;
+            if (g.buttonA.pressed) b |= 0x4;
+            if (g.buttonB.pressed) b |= 0x8;
+            if (g.buttonX.pressed) b |= 0x10;
+            if (g.buttonY.pressed) b |= 0x20;
+            if (g.dpad.up.pressed) b |= 0x40;
+            if (g.dpad.down.pressed) b |= 0x80;
+            if (g.dpad.left.pressed) b |= 0x100;
+            if (g.dpad.right.pressed) b |= 0x200;
+            if (g.leftShoulder.pressed) b |= 0x400;
+            if (g.rightShoulder.pressed) b |= 0x800;
+            if (g.leftThumbstickButton.pressed) b |= 0x1000;
+            if (g.rightThumbstickButton.pressed) b |= 0x2000;
+            out->buttons = b;
+            out->left_trigger = g.leftTrigger.value;
+            out->right_trigger = g.rightTrigger.value;
+            out->left_x = g.leftThumbstick.xAxis.value;
+            out->left_y = g.leftThumbstick.yAxis.value;
+            out->right_x = g.rightThumbstick.xAxis.value;
+            out->right_y = g.rightThumbstick.yAxis.value;
+            found = 1;
+            break;
+        }
+    }
+    return found;
+}
 
 typedef struct {
     NSWindow *window;
@@ -35,6 +173,7 @@ void calvados_app_init(void (*on_close)(void)) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     delegate = [CalvadosWindowDelegate new];
+    input_monitor();
 }
 
 // Main thread: runs AppKit for the rest of the process.
@@ -76,6 +215,7 @@ void *calvados_window_create(const char *title, int width, int height) {
         layer.drawableSize = CGSizeMake(width > 0 ? width : w * scale, height > 0 ? height : h * scale);
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         view.layer = layer;
+        title_window = win;
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         cw->window = win;

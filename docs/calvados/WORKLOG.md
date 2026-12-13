@@ -253,3 +253,18 @@ from `cd89dd6` on).
 - Next: input. The user notes vodka/larp has its own keyboard and mouse to controller
   translation; Calvados does not wire it yet, so the start screen waits for a button.
 
+## 2026-12-13 (noon), Claude Code (Opus)
+
+- The title's start screen waits for a button; Calvados had no input (GameInput stub with
+  no devices). The user notes vodka/larp has its own keyboard/mouse translation.
+- Done: `apps/calvados/src/host/gameinput.rs` is now a port of larp-hle's GameInput core
+  (input object, devices, readings with history, device callbacks; `extern "win64"`; the
+  poll thread is a title thread via `thread::enter`), fed by `appkit.m`: an NSEvent local
+  monitor keeps the keys held in the title's window (key events no longer beep; Command
+  shortcuts pass), mouse buttons and movement; GameController.framework pads
+  (`extendedGamepad`). Keys map to Windows virtual keys and scan codes (US layout).
+  larp's default stand-in table drives the pad until a controller is used.
+  `build.rs` links GameController.
+- Checked: build; 3 new tests (`host::gameinput::tests`); suite 17 passed; imports ok.
+  Not checked in a run yet.
+
