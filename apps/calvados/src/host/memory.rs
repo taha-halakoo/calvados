@@ -331,9 +331,37 @@ pub fn release(base: usize) {
 /// each such buffer whole every frame (8.5 to 30 GB a frame in the first in-game runs);
 /// with it the buffers are guarded as physical-page views are, and only blocks written
 /// since are copied. Stacks and heaps are not XMem memory, so they stay unguarded.
+///
+/// Which XMem memory (`CALVADOS_GUARD`): `arena` (the default) only the streaming arena and
+/// the pieces' range ([`guard_range`]: streamed geometry and textures, filled by file reads
+/// and decompression; the 8.5-30 GB a frame came from there); `all` every XMem reservation;
+/// `off` none. `all` froze GTA VI in the world: the title's CPU code rewrites some XMem
+/// memory every frame with AVX half-float stores (`vcvtps2ph [rsi]` at title+0x638afb), and
+/// Rosetta cannot recover from a write fault in that instruction ("rosetta error:
+/// unexpectedly need to EmulateForward on a synchronous exception").
 pub fn is_xmem(start: usize, end: usize) -> bool {
-    let x = XMEM.read().unwrap_or_else(|e| e.into_inner());
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("CALVADOS_GUARD").ok().as_deref() {
+        Some("all") => 2,
+        Some("off") => 0,
+        _ => 1,
+    });
+    let set = match mode {
+        0 => return false,
+        1 => &GUARDED,
+        _ => &XMEM,
+    };
+    let x = set.read().unwrap_or_else(|e| e.into_inner());
     x.range(..=start).next_back().is_some_and(|(&b, &n)| end <= b + n)
+}
+
+/// The XMem ranges guarded by default ([`is_xmem`]): the streaming arena and the pieces.
+static GUARDED: std::sync::RwLock<BTreeMap<usize, usize>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Marks `[base, base + size)` (title XMem memory the CPU fills once, the streaming arena)
+/// as guarded by larp-gpu instead of copied whole every frame ([`is_xmem`]).
+pub fn guard_range(base: usize, size: usize) {
+    GUARDED.write().unwrap_or_else(|e| e.into_inner()).insert(base, size);
 }
 
 /// Runs a kernel write into `buf` (a read into title memory): its pages made writable first

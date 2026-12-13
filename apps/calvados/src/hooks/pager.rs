@@ -55,11 +55,14 @@ extern "win64" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         return 0;
     }
     larp_gpu::pager::open(arena, size);
+    // Streamed memory: guarded by larp-gpu, not copied whole each frame (`memory::is_xmem`).
+    crate::host::memory::guard_range(arena, size);
     let pieces = crate::host::xbox::XMemVirtualAlloc(0, size, MEM_RESERVE, WINDOW_FLAGS, PAGE_READWRITE);
     if pieces == 0 {
         larp_gpu::pieces::not_reserved(size);
     } else {
         larp_gpu::pieces::open(pieces, size);
+        crate::host::memory::guard_range(pieces, size);
     }
     // SAFETY: the title's globals, as above; no title thread reads them before the init
     // returns.

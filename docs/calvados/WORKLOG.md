@@ -766,3 +766,15 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   on Apple GPUs (NVIDIA only); the Apple path is MetalFX (temporal upscaler, frame
   interpolation), which needs the title's motion vectors and depth out of D3DMetal.
 - Antigravity's item 3 (choppy spatial audio pacing) not touched.
+
+## 2026-12-14 (00:40), Claude Code (Opus)
+
+- Run with beb3aa5/4066199/cb54927: the world loaded and drew (1,252 draws a frame, 67 MB
+  copied a frame against 8-30 GB), then froze: "rosetta error: unexpectedly need to
+  EmulateForward on a synchronous exception x86_rip=0x140638afb" (`vcvtps2ph [rsi],ymm0,3`).
+  Guarding every XMem reservation put write faults on memory the title's CPU rewrites each
+  frame with AVX half-float stores; Rosetta cannot recover from a fault in that instruction.
+- Fix: `CALVADOS_GUARD` (`memory::is_xmem`): default `arena` guards only the streaming arena
+  and the pieces' range (`memory::guard_range` from the pager hook); `all` (froze), `off`.
+- The first world frame also showed 765 draws dropped without a host pipeline and 322
+  indirect executions; the picture had haze and no solid bodies. Next run tells more.
