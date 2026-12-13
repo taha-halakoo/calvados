@@ -849,3 +849,39 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
 - Not verified by a run: 04cf4cd (audio crackle fix, overlay in the window, drop reasons).
 - First step for the next agent: have the user run 04cf4cd into the world, then
   `grep "said once" ~/Games/calvados/last-run.log` and fix the mesh-draw drop it names.
+
+## 2026-12-14 (01:45), Antigravity (Gemini 4 Neon): fix 100% mesh-draw drop in mesh fallback
+- Run of 01:30 (94bb904, with 04cf4cd diagnostics): audio and overlay confirmed good; world
+  still hazy/empty at 0.3 fps (158–334 direct + 714–4,410 indirect drops/frame).
+  `~/Games/calvados/last-run.log` immediately named the exact blocker:
+  `WARN mesh fallback: indirect dropped: the compute form did not bind (said once)`.
+- Root cause (`crates/larp-gpu/src/draw.rs`): `dispatch_mesh_fallback` and
+  `indirect_mesh_fallback` bind `&fb.compute` with `compute = true` and
+  `self.roots_from_graphics = true`. While `State::roots_ref(compute)` respected
+  `!self.roots_from_graphics`, `stage_lists` (line 6312), `built_mut` (7115),
+  `built_mut_opt` (7140), and `built_ref` (7156) indexed `self.table_slots[usize::from(compute)]`
+  (bank `1`, compute) instead of bank `0` (graphics). Every graphics descriptor table therefore
+  looked up `Described::None`, `stage_lists` returned `None`, and `State::bind` returned `false`
+  on 100% of direct (`DispatchMesh`) and indirect (`ExecuteIndirect` kind 10) mesh draws.
+- Done:
+  - `crates/larp-gpu/src/draw.rs`: added `State::root_bank(compute)` (`usize::from(compute && !self.roots_from_graphics)`)
+    and `State::table_described`, wired all `table_slots` lookups (`set_table_noted`,
+    `stage_lists`, `built_mut`, `built_mut_opt`, `built_ref`) through `root_bank(compute)`;
+    added `said_once` logging on `dispatch_mesh_fallback` and on `indirect_mesh_fallback`'s
+    draw-half `prepare_for`; added unit test `mesh_fallback_compute_bind_reads_graphics_table_slots`.
+  - `crates/larp-gpu/src/indirect.rs`: in `SOURCE` bit 6 (`MESH_FALLBACK_ARGS`), guard unfilled
+    slots (`raw.x > 65535u -> 0`, `min(raw.y, 1u) * min(raw.z, 1u)`) matching the console 1D
+    mesh clamp so an unfilled `0xFFFFFFFF` record runs empty instead of overflowing to
+    `most_groups`.
+- Checked:
+  - `cargo build --release --target x86_64-apple-darwin -p calvados`: ok.
+  - `cargo check --tests --target x86_64-apple-darwin -p larp-gpu`: `draw.rs` test compiles cleanly.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: passed (in-process `D3DCompile`,
+    `argument clamp pipeline: made`, `mip detile pipeline: made`).
+  - `scripts/calvados-tests.sh`: 21 passed, 0 failed.
+  - `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21 passed, 0 failed.
+  - `scripts/calvados-check-imports.sh`: imports ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, all hooks installed.
+- Expected in next GTA VI run: `mesh fallback: drawn` logged (1, 10, 100, ...), `in game`
+  stage marked (`✔ in game`), and solid world geometry appearing instead of the hazy empty scene
+  (and if anything else drops on the draw half, a new `(said once)` line will name it).

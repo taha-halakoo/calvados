@@ -1,20 +1,32 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14, by Claude Code (Opus): handed off to Antigravity, see [`HANDOFF.md`](HANDOFF.md).
+Last updated: 2026-12-14 (01:45), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix mesh fallback `table_slots` bank mismatch (`roots_from_graphics`) and `MESH_FALLBACK_ARGS` unfilled-slot guard | `crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/indirect.rs` | 2026-12-14 01:36 |
+| | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-14, run of 01:07):** in the world with sound, input and overlay, but the
-world is hazy and empty at 0.2-0.5 fps: **no mesh-shader draw ever runs** (problem 1 in
-[`HANDOFF.md`](HANDOFF.md)), ~6 GB copied a frame (problem 2), 1.5-4.4 s on the GPU.
-Next: one run of 04cf4cd into the world, then fix what its `(said once)` lines name.
+**Now (2026-12-14, run of 01:30 with 04cf4cd -> fixed, to confirm in next run):**
+- Audio and overlay confirmed working well by the user; world was still hazy and empty
+  (0.3 fps, ~6 GB/frame copied, 158–334 draws and 714–4,410 indirect executions dropped/frame).
+- **Mesh-draw blocker found in `~/Games/calvados/last-run.log` and fixed:**
+  `WARN mesh fallback: indirect dropped: the compute form did not bind (said once)`.
+  When `dispatch_mesh_fallback` / `indirect_mesh_fallback` bound the mesh shader's compute form
+  with `roots_from_graphics = true`, `State::stage_lists`, `built_mut`, `built_mut_opt`, and
+  `built_ref` (`crates/larp-gpu/src/draw.rs`) still indexed `self.table_slots[usize::from(compute)]`
+  (bank `1`, compute) instead of bank `0` (graphics), causing every graphics descriptor table
+  to return `Described::None` and dropping 100% of direct and indirect mesh draws. Fixed via
+  `State::root_bank(compute)` (`compute && !self.roots_from_graphics`), added unfilled-slot
+  (`raw.x > 65535u`) protection in `indirect.rs` `MESH_FALLBACK_ARGS`, and added `said_once`
+  logging on all remaining mesh-fallback drop exits.
+- Next: user runs GTA VI into the world to confirm `mesh fallback: drawn` / `in game` and solid
+  world geometry, then tackle Problem 2 (~6 GB/frame copied, `CALVADOS_GUARD=most` / excluding
+  the single `vcvtps2ph` target range).
 
 **Earlier:**
 
