@@ -16,23 +16,23 @@ use std::time::{Duration, Instant};
 
 use super::{Handle, wstr};
 
-type HRESULT = i32;
-type Guid = [u8; 16];
+pub(crate) type HRESULT = i32;
+pub(crate) type Guid = [u8; 16];
 
-const S_OK: HRESULT = 0;
+pub(crate) const S_OK: HRESULT = 0;
 const S_FALSE: HRESULT = 1;
-const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+pub(crate) const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+pub(crate) const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
-const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+pub(crate) const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const E_NOTFOUND: HRESULT = 0x8007_0490_u32 as i32;
 
 const AUDCLNT_E_NOT_INITIALIZED: HRESULT = 0x8889_0001_u32 as i32;
 const AUDCLNT_E_ALREADY_INITIALIZED: HRESULT = 0x8889_0002_u32 as i32;
 const AUDCLNT_E_NOT_STOPPED: HRESULT = 0x8889_0005_u32 as i32;
 const AUDCLNT_E_BUFFER_TOO_LARGE: HRESULT = 0x8889_0006_u32 as i32;
-const AUDCLNT_E_UNSUPPORTED_FORMAT: HRESULT = 0x8889_0008_u32 as i32;
+pub(crate) const AUDCLNT_E_UNSUPPORTED_FORMAT: HRESULT = 0x8889_0008_u32 as i32;
 const AUDCLNT_E_INVALID_SIZE: HRESULT = 0x8889_0009_u32 as i32;
 const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: HRESULT = 0x8889_000E_u32 as i32;
 
@@ -42,25 +42,27 @@ const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 2;
 const AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ: u32 = 1;
 
 const WAVE_FORMAT_PCM: u16 = 1;
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+pub(crate) const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 const VT_EMPTY: u16 = 0;
+const VT_UI4: u16 = 19;
 const VT_LPWSTR: u16 = 31;
-const VT_BLOB: u16 = 65;
+pub(crate) const VT_BLOB: u16 = 65;
 
-const DEFAULT_RATE: u32 = 48_000;
+pub(crate) const DEFAULT_RATE: u32 = 48_000;
 const DEFAULT_PERIOD_HNS: i64 = 100_000; // 10 ms in 100 ns units
 const MIN_PERIOD_HNS: i64 = 30_000; // 3 ms
 const DEVICE_ID: &str = "{0.0.0.00000000}.{calvados-default-output}";
 const DEVICE_NAME: &str = "Calvados Audio Output";
 
-const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> Guid {
+pub(crate) const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> Guid {
     let (a, b, c) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
     [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
 }
 
-const IID_IUNKNOWN: Guid = guid(0x0000_0000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+pub(crate) const IID_IUNKNOWN: Guid =
+    guid(0x0000_0000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 const CLSID_MM_DEVICE_ENUMERATOR: Guid =
     guid(0xBCDE_0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]);
 const IID_IMM_DEVICE_ENUMERATOR: Guid =
@@ -97,13 +99,18 @@ const PKEY_AUDIO_ENGINE_DEVICE_FORMAT_FMTID: Guid =
     guid(0xF19F_064D, 0x082C, 0x4E27, [0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C]);
 const PKEY_AUDIO_ENGINE_DEVICE_FORMAT_PID: u32 = 0;
 
+const PKEY_AUDIO_ENDPOINT_FORM_FACTOR_FMTID: Guid =
+    guid(0x1DA5_D803, 0xD492, 0x4EDD, [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E]);
+const PKEY_AUDIO_ENDPOINT_FORM_FACTOR_PID: u32 = 0;
+const ENDPOINT_FORM_FACTOR_SPEAKERS: u32 = 1;
+
 /// COM method table of `N` `extern "win64"` function pointers.
 #[repr(transparent)]
-struct Table<const N: usize>([*const (); N]);
+pub(crate) struct Table<const N: usize>(pub(crate) [*const (); N]);
 // SAFETY: every slot holds a function address.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
-fn read_guid(p: *const u8) -> Option<Guid> {
+pub(crate) fn read_guid(p: *const u8) -> Option<Guid> {
     if p.is_null() {
         return None;
     }
@@ -113,7 +120,7 @@ fn read_guid(p: *const u8) -> Option<Guid> {
     Some(g)
 }
 
-fn fmt_guid(g: &Guid) -> String {
+pub(crate) fn fmt_guid(g: &Guid) -> String {
     format!(
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
@@ -146,7 +153,7 @@ fn co_task_mem_wstr(s: &str) -> *mut u16 {
     p
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -438,7 +445,7 @@ unsafe extern "C" fn coreaudio_render(
     0
 }
 
-/// Live AudioToolbox `DefaultOutput` stream (shared by WASAPI and XAudio2).
+/// Live AudioToolbox `DefaultOutput` stream (shared by WASAPI, Spatial Audio, and XAudio2).
 pub(crate) struct AudioOutput {
     unit: *mut c_void, // null when running on the headless fallback
     ring: Arc<AudioRing>,
@@ -447,6 +454,7 @@ pub(crate) struct AudioOutput {
     pacer: Option<std::thread::JoinHandle<()>>,
     event: Arc<AtomicUsize>,
     period_frames: u32,
+    require_full_period: bool,
 }
 
 // SAFETY: `unit` is only touched under the owning `Mutex` (Start/Stop/Drop).
@@ -454,6 +462,28 @@ unsafe impl Send for AudioOutput {}
 
 impl AudioOutput {
     pub(crate) fn new(ring: Arc<AudioRing>, sample_rate: u32, period_frames: u32, event: Arc<AtomicUsize>) -> Self {
+        Self::new_with_mode(ring, sample_rate, period_frames, event, false)
+    }
+
+    /// Creates a CoreAudio output stream whose event pacer only signals when at least
+    /// `quantum_frames` of space are free in the ring (used by Spatial Audio, where
+    /// every `BeginUpdatingAudioObjects` cycle produces a full quantum).
+    pub(crate) fn new_quantum(
+        ring: Arc<AudioRing>,
+        sample_rate: u32,
+        quantum_frames: u32,
+        event: Arc<AtomicUsize>,
+    ) -> Self {
+        Self::new_with_mode(ring, sample_rate, quantum_frames, event, true)
+    }
+
+    fn new_with_mode(
+        ring: Arc<AudioRing>,
+        sample_rate: u32,
+        period_frames: u32,
+        event: Arc<AtomicUsize>,
+        require_full_period: bool,
+    ) -> Self {
         let unit = Self::open_unit(&ring, sample_rate);
         if !unit.is_null() {
             ring.coreaudio_live.store(true, Ordering::Release);
@@ -466,6 +496,7 @@ impl AudioOutput {
             pacer: None,
             event,
             period_frames: period_frames.max(64),
+            require_full_period,
         }
     }
 
@@ -560,7 +591,12 @@ impl AudioOutput {
         }
         // Signal immediately if the client registered an event handle and there is room.
         let ev = self.event.load(Ordering::Acquire);
-        if ev != 0 && self.ring.free_frames() > 0 {
+        let ready = if self.require_full_period {
+            self.ring.free_frames() >= self.period_frames
+        } else {
+            self.ring.free_frames() > 0
+        };
+        if ev != 0 && ready {
             super::sync::signal_event(ev);
         }
         let running = Arc::clone(&self.running);
@@ -568,7 +604,12 @@ impl AudioOutput {
         let event = Arc::clone(&self.event);
         let rate = self.sample_rate;
         let period_frames = self.period_frames;
-        let period_ms = ((u64::from(period_frames) * 1000) / u64::from(rate)).clamp(4, 20);
+        let require_full_period = self.require_full_period;
+        let sleep_ms = if require_full_period {
+            2
+        } else {
+            ((u64::from(period_frames) * 1000) / u64::from(rate)).clamp(4, 20) / 2
+        };
         self.pacer = std::thread::Builder::new()
             .name("calvados-audio-pacer".into())
             .spawn(move || {
@@ -577,7 +618,7 @@ impl AudioOutput {
                 let mut last_cb = ring.callbacks.load(Ordering::Acquire);
                 let mut last_cb_at = Instant::now();
                 while running.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(period_ms / 2));
+                    std::thread::sleep(Duration::from_millis(sleep_ms.max(1)));
                     if !running.load(Ordering::Acquire) {
                         break;
                     }
@@ -599,7 +640,12 @@ impl AudioOutput {
                     let ev = event.load(Ordering::Acquire);
                     if ev != 0 {
                         let cur_read = ring.read_pos();
-                        if cur_read != last_read || ring.free_frames() >= period_frames {
+                        let should_signal = if require_full_period {
+                            ring.free_frames() >= period_frames
+                        } else {
+                            cur_read != last_read || ring.free_frames() >= period_frames
+                        };
+                        if should_signal {
                             last_read = cur_read;
                             super::sync::signal_event(ev);
                         }
@@ -643,7 +689,7 @@ impl Drop for AudioOutput {
 // Sample conversion & multichannel downmix to stereo f32
 // ============================================================================
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SampleFormat {
     Float32,
     Pcm16,
@@ -652,14 +698,14 @@ pub(crate) enum SampleFormat {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ClientFormat {
-    sample_rate: u32,
-    channels: u16,
-    block_align: u16,
-    sample_format: SampleFormat,
+pub(crate) struct ClientFormat {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) block_align: u16,
+    pub(crate) sample_format: SampleFormat,
 }
 
-fn parse_wave_format(p: *const u8) -> Option<ClientFormat> {
+pub(crate) fn parse_wave_format(p: *const u8) -> Option<ClientFormat> {
     if p.is_null() {
         return None;
     }
@@ -1150,6 +1196,12 @@ extern "win64" fn dev_activate(
         unsafe { out.write_unaligned(client as usize) };
         return S_OK;
     }
+    if g == super::spatial::IID_ISPATIAL_AUDIO_CLIENT {
+        let client = super::spatial::create_spatial_audio_client();
+        // SAFETY: checked non-null.
+        unsafe { out.write_unaligned(client) };
+        return S_OK;
+    }
     eprintln!("calvados: wasapi: IMMDevice::Activate unsupported IID {}", fmt_guid(&g));
     // SAFETY: checked non-null.
     unsafe { out.write_unaligned(0) };
@@ -1247,7 +1299,7 @@ extern "win64" fn ps_get_count(_this: *mut PropertyStore, out: *mut u32) -> HRES
         return E_POINTER;
     }
     // SAFETY: checked non-null.
-    unsafe { out.write_unaligned(2) };
+    unsafe { out.write_unaligned(3) };
     S_OK
 }
 
@@ -1258,6 +1310,7 @@ extern "win64" fn ps_get_at(_this: *mut PropertyStore, index: u32, out: *mut u8)
     let (fmtid, pid) = match index {
         0 => (PKEY_DEVICE_FRIENDLY_NAME_FMTID, PKEY_DEVICE_FRIENDLY_NAME_PID),
         1 => (PKEY_AUDIO_ENGINE_DEVICE_FORMAT_FMTID, PKEY_AUDIO_ENGINE_DEVICE_FORMAT_PID),
+        2 => (PKEY_AUDIO_ENDPOINT_FORM_FACTOR_FMTID, PKEY_AUDIO_ENDPOINT_FORM_FACTOR_PID),
         _ => return E_INVALIDARG,
     };
     // SAFETY: `PROPERTYKEY` is 20 bytes: 16-byte GUID + 4-byte pid.
@@ -1302,6 +1355,14 @@ extern "win64" fn ps_get_value(_this: *mut PropertyStore, key: *const u8, pv: *m
             (pv as *mut u16).write_unaligned(VT_BLOB);
             (pv.add(8) as *mut u32).write_unaligned(fmt.len() as u32);
             (pv.add(16) as *mut usize).write_unaligned(blob as usize);
+        }
+        return S_OK;
+    }
+    if fmtid == PKEY_AUDIO_ENDPOINT_FORM_FACTOR_FMTID && pid == PKEY_AUDIO_ENDPOINT_FORM_FACTOR_PID {
+        // SAFETY: `PROPVARIANT`: vt at +0, ulVal at +8.
+        unsafe {
+            (pv as *mut u16).write_unaligned(VT_UI4);
+            (pv.add(8) as *mut u32).write_unaligned(ENDPOINT_FORM_FACTOR_SPEAKERS);
         }
         return S_OK;
     }

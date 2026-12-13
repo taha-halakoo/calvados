@@ -213,17 +213,19 @@ fault reporting before the title's unhandled-exception filter (Breakpad), and th
 `XSystem` (including analytics and the OEM `ConsoleMode` registry key), `XGame`, and
 `XSpeechSynthesizer` game runtime areas.
 
-**Audio output and M7 imports (`src/host/wasapi.rs`, `xaudio2.rs`, `mf.rs`):** FMOD
-outputs through WASAPI (`CoCreateInstance(CLSID_MMDeviceEnumerator)` -> `IMMDevice` ->
+**Audio output and M7 imports (`src/host/wasapi.rs`, `spatial.rs`, `xaudio2.rs`, `mf.rs`):**
+Titles output through WASAPI (`CoCreateInstance(CLSID_MMDeviceEnumerator)` -> `IMMDevice` ->
 `IAudioClient`/`IAudioClient2`/`IAudioClient3` -> `IAudioRenderClient`, `IAudioClock`,
-`ISimpleAudioVolume`), backed by an AudioToolbox `DefaultOutput` `AudioUnit` pulling
-interleaved float32 stereo frames from a lock-free ring buffer (downmixing >2 channels,
-signaling the client's event handle each period, and falling back to a silent pacer if no
-CoreAudio output pulls). `XAudio2Create` (`XAudio2_9.dll` ordinal #1) shares the same
-CoreAudio output engine with software mixing and voice callbacks. Media Foundation
-(`MFPlat.DLL`, `MFReadWrite.dll`) provides real `IMFAttributes`/`IMFMediaType` property
-bags, a local-file-only `IMFSourceResolver`, and `IMFSourceReader`. Checked by PE tests
-`wasapi`, `xaudio2`, and `mf`.
+`ISimpleAudioVolume`) or Windows Spatial Audio (`IMMDevice::Activate(IID_ISpatialAudioClient)`
+-> `IAudioFormatEnumerator` -> `ISpatialAudioObjectRenderStream` -> `ISpatialAudioObject`,
+which GTA VI's RAGE audio driver uses), backed by an AudioToolbox `DefaultOutput` `AudioUnit`
+pulling interleaved float32 stereo frames from a lock-free ring buffer (downmixing >2 channels
+and spatial beds/dynamic objects to stereo, signaling the client's event handle each quantum,
+and falling back to a silent pacer if no CoreAudio output pulls). `XAudio2Create`
+(`XAudio2_9.dll` ordinal #1) shares the same CoreAudio output engine with software mixing and
+voice callbacks. Media Foundation (`MFPlat.DLL`, `MFReadWrite.dll`) provides real
+`IMFAttributes`/`IMFMediaType` property bags, a local-file-only `IMFSourceResolver`, and
+`IMFSourceReader`. Checked by PE tests `wasapi`, `spatial`, `xaudio2`, and `mf`.
 
 **The convert check** (`src/gpu/convert_check.rs`): D3DMetal's converter to Metal
 (`libmetalirconverter`) aborts the whole process on DXIL it does not take, instead of

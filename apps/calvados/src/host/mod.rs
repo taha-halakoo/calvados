@@ -19,6 +19,7 @@ pub mod misc;
 pub mod net;
 pub mod printf;
 pub mod runtime;
+pub mod spatial;
 pub mod speech;
 pub mod strings;
 pub mod sync;
