@@ -1535,23 +1535,14 @@ pub fn exports() -> Vec<super::Export> {
     crate::exports![DStorageGetFactory]
 }
 
-/// Where the GPU side of larp (`larp_gpu::mips`, write tracking) meets DirectStorage. Until the
-/// Metal renderer exists every destination is title memory (GPU address = CPU address) and
-/// nothing needs telling; the names stay so the renderer can take them over.
+/// Where the GPU side of larp meets DirectStorage, as in larp-hle: a read into a mip handle's
+/// transient buffer (`larp_gpu::mips::destination`) is reported when it has run
+/// (`larp_gpu::mips::landed`), and title memory a read writes is announced to the write
+/// tracking (`larp_gpu::kernel_write_begins`, `kernel_wrote`). (A stand-in that named every
+/// destination title memory and told nothing was here before larp-gpu ran in Calvados; with
+/// the mip streaming hook a read into a buffer then never landed, and the title's wait for
+/// its mip reads at the world's loading screen never ended.)
 mod gpu {
-    pub enum Destination {
-        Title,
-        Buffer(usize),
-        Refused,
-    }
-
-    pub fn destination(_at: usize, _len: usize) -> Destination {
-        Destination::Title
-    }
-
-    pub fn landed(_into: Destination, _ok: bool) {}
-
-    pub fn kernel_write_begins(_at: usize, _len: usize) {}
-
-    pub fn kernel_wrote(_at: usize, _len: usize) {}
+    pub use larp_gpu::mips::{Destination, destination, landed};
+    pub use larp_gpu::{kernel_wrote, kernel_write_begins};
 }

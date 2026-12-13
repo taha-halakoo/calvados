@@ -320,3 +320,17 @@ from `cd89dd6` on).
 - Checked: build; load-only lists all six; suite 17 passed; imports ok.
 - Open: why the title's frame loop stopped for 20+ s while loading the world.
 
+## 2026-12-13 (afternoon, 14:40), Claude Code (Opus)
+
+- Run of 14:28 (`CALVADOS_WATCHDOG=fed`): the setup was skipped (settings saved), the
+  world's loading screen showed (title art), then frames stopped for good (watchdog fed).
+- `sample` showed every thread waiting; title frames do not unwind under Rosetta. lldb
+  (attach, read stacks, detach; `stk.py` in the scratchpad: return addresses into the image
+  after a call) gave title-main's chain: 0x141ACD84F -> 0x1420CF800, a
+  `while (0x144FD22D0(1)) Sleep(1)` loop over the mip jobs, which calls
+  `tex_mip_drop_ready_q` (ours since the mips hook): `!reads_pending(handle)`.
+- Cause: `host/dstorage/mod.rs` kept a stand-in `mod gpu` (written before larp-gpu ran):
+  `destination` always Title, `landed` and the write-tracking calls no-ops. Replaced by
+  re-exports of larp-gpu's own (as larp-hle's dstorage).
+- Checked: build, suite 17, imports. Not yet in a run.
+

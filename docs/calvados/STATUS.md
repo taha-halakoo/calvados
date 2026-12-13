@@ -98,7 +98,15 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   given to larp-gpu (fed while pipelines are made; draws then wait for their pipelines),
   and `frame_render_phases_create` is held until its pipelines are made
   (`hooks/watchdog.rs`). `CALVADOS_WATCHDOG=fed` feeds it all the time, to see whether the
-  20 s stall is a slow load or a hang. Open: the stall itself.
+  20 s stall is a slow load or a hang. **The stall (found 14:35):** with the watchdog fed,
+  the run of 14:28 stood at the world's loading screen (the title's art shows) for good. Its
+  main thread polled `0x1420CF800`: `while (0x144FD22D0(1)) Sleep(1)`, the wait for every
+  pending mip job, which asks `tex_mip_drop_ready_q` (replaced: `reads_pending` of the
+  handle). The DirectStorage port still had a stand-in `gpu` module from before larp-gpu
+  ran in Calvados: every destination "title memory", `landed` a no-op, so a read into a
+  mip buffer never landed. Now the real `larp_gpu::mips::{destination, landed}` and
+  `larp_gpu::{kernel_write_begins, kernel_wrote}`, as larp-hle. Found by lldb (attached
+  read-only: return addresses into the title on each thread's stack) and llvm-objdump.
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
