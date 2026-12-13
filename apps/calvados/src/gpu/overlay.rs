@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// The last frame times in milliseconds (the overlay's graph), oldest first.
+static HISTORY: Mutex<std::collections::VecDeque<f32>> = Mutex::new(std::collections::VecDeque::new());
+const HISTORY_LEN: usize = 240;
 /// Present times of the last second.
 static RECENT: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
@@ -14,6 +17,13 @@ pub fn presented() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
     let now = Instant::now();
     let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = r.last() {
+        let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        if h.len() == HISTORY_LEN {
+            h.pop_front();
+        }
+        h.push_back(now.duration_since(*last).as_secs_f32() * 1000.0);
+    }
     r.push(now);
     let keep = r.iter().position(|t| now.duration_since(*t).as_secs_f64() <= 1.0).unwrap_or(r.len());
     r.drain(..keep);
@@ -48,4 +58,17 @@ pub extern "C" fn calvados_overlay_frames(out: *mut Frames) {
     unsafe {
         out.write(Frames { fps, frame_ms, worst_ms, frames: FRAMES.load(Ordering::Relaxed), generated: 0, width, height });
     }
+}
+
+/// The last frame times in milliseconds, oldest first, into `out` (at most `most`): how many.
+#[unsafe(no_mangle)]
+pub extern "C" fn calvados_overlay_history(out: *mut f32, most: u32) -> u32 {
+    let h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let n = h.len().min(most as usize);
+    let skip = h.len() - n;
+    for (i, v) in h.iter().skip(skip).enumerate() {
+        // SAFETY: the overlay's array of `most` floats.
+        unsafe { out.add(i).write(*v) };
+    }
+    n as u32
 }

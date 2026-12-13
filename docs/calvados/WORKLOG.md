@@ -801,3 +801,10 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
     (IOAccelerator), unified memory and the title's footprint, fans (SMC), storage MB/s.
     Checked with `spikes/overlay_test.m` on this Mac (12 cores, 45 °C, fan 1000 rpm).
     Generated frames stay 0: no frame generation yet.
+  - **Overlay, graphical** (user ask): a frosted HUD drawn with Core Graphics: big FPS
+    coloured by rate, frame time and worst, a frame-time graph (240 frames, 60/30 fps lines,
+    from `overlay.rs`'s history), CPU/GPU/unified-memory gauges each with a history line,
+    per-core bars, fans, hottest sensor, disk with a history line. Shortcuts (appkit.m's key
+    monitor): F12 or ctrl-option-O show/hide (fade), shift-F12 or ctrl-option-P next corner,
+    option-F12 or ctrl-option-M compact/full; corner and size kept in user defaults.
+    Previews: `docs/calvados/overlay-full.png`, `overlay-compact.png` (`spikes/overlay_test.m`).

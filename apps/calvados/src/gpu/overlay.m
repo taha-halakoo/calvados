@@ -1,9 +1,14 @@
-// The performance overlay over the title's window (F12 shows or hides it; CALVADOS_OVERLAY=0
-// starts it hidden): frames (from Calvados, counted at each present: `overlay.rs`), CPU load
+// The performance overlay over the title's window, a HUD drawn with Core Graphics: frames and a
+// frame-time graph (from Calvados, counted at each present: `overlay.rs`), CPU load
 // (whole and by core), memory (the Mac's unified memory, the title's footprint), the GPU's
 // load and memory (IOAccelerator statistics), temperatures (the SoC's sensors, IOHID), fans
 // (the SMC) and storage throughput (IOBlockStorageDriver statistics). Refreshed twice a second
 // on the main thread. Built with -fno-objc-arc, like appkit.m.
+//
+// Shortcuts (appkit.m's key monitor): F12 or ctrl-option-O shows or hides it (a fade);
+// shift-F12 or ctrl-option-P moves it to the next corner; option-F12 or ctrl-option-M switches
+// compact (frames and graph) and full. Corner and size are remembered (user defaults);
+// CALVADOS_OVERLAY=0 starts it hidden.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -21,6 +26,7 @@ typedef struct {
     unsigned int width, height;    // the size the title renders for
 } CalvadosFrames;
 extern void calvados_overlay_frames(CalvadosFrames *out);
+extern unsigned int calvados_overlay_history(float *out, unsigned int most);
 
 // ---- CPU ----
 
@@ -231,99 +237,300 @@ static void storage(double *read_mbs, double *write_mbs) {
     prev_disk_at = now;
 }
 
-// ---- the panel ----
+// ---- the HUD ----
+
+#define SERIES 60
+typedef struct { double v[SERIES]; int n; } Series;
+
+static void push(Series *s, double v) {
+    if (s->n == SERIES) { memmove(s->v, s->v + 1, (SERIES - 1) * sizeof(double)); s->n = SERIES - 1; }
+    s->v[s->n++] = v;
+}
+
+static struct {
+    CalvadosFrames f;
+    float hist[240];
+    int hist_n;
+    double cores[64];
+    int n_cores;
+    double cpu, used, total, title, g_load, g_render, g_tiler, g_mem, t_cpu, t_gpu, t_hot, rd, wr;
+    double rpm[4];
+    int n_fans;
+    Series cpu_s, gpu_s, mem_s, disk_s;
+} S;
 
 static NSPanel *panel;
-static NSTextField *text;
+static NSView *hud;
+static int corner;   // 0 top left, 1 top right, 2 bottom left, 3 bottom right
+static BOOL compact;
+static unsigned ticks;
 
-static NSString *bar(double percent) {
-    int n = percent < 0 ? 0 : (int)(percent / 10.0 + 0.5);
-    if (n > 10) n = 10;
-    NSMutableString *s = [NSMutableString string];
-    for (int i = 0; i < 10; i++) [s appendString:i < n ? @"▮" : @"▯"];
-    return s;
+static const CGFloat W = 380, PAD = 14, COMPACT_H = 140, FULL_H = 436;
+
+static NSColor *rgb(double r, double g, double b, double a) { return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a]; }
+static NSColor *good(void) { return rgb(0.35, 0.90, 0.55, 1); }
+static NSColor *warn(void) { return rgb(1.00, 0.76, 0.28, 1); }
+static NSColor *bad(void) { return rgb(1.00, 0.38, 0.35, 1); }
+static NSColor *dim(void) { return rgb(1, 1, 1, 0.55); }
+static NSColor *fps_color(double fps) { return fps >= 55 ? good() : fps >= 28 ? warn() : bad(); }
+static NSColor *load_color(double p) { return p < 60 ? good() : p < 85 ? warn() : bad(); }
+static NSColor *temp_color(double t) { return t < 0 ? dim() : t < 70 ? good() : t < 90 ? warn() : bad(); }
+
+static void text(NSString *s, CGFloat x, CGFloat y, CGFloat size, NSFontWeight weight, NSColor *color, BOOL right) {
+    NSDictionary *a = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:size weight:weight],
+                        NSForegroundColorAttributeName: color};
+    if (right) x -= [s sizeWithAttributes:a].width;
+    [s drawAtPoint:NSMakePoint(x, y) withAttributes:a];
 }
 
-static NSString *temp(double t) { return t < 0 ? @"--" : [NSString stringWithFormat:@"%.0f°C", t]; }
+static void rounded(NSRect r, CGFloat radius, NSColor *c) {
+    [c setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius] fill];
+}
 
-static void refresh(void) {
-    if (!panel || !panel.visible) return;
-    CalvadosFrames f = {0};
-    calvados_overlay_frames(&f);
-    double cores[64], cpu_total = 0;
-    int n_cores = cpu_loads(cores, 64, &cpu_total);
-    double used, total, title;
-    memory(&used, &total, &title);
-    double g_load, g_render, g_tiler, g_mem;
-    gpu(&g_load, &g_render, &g_tiler, &g_mem);
-    double t_cpu, t_gpu, t_hot;
-    temperatures(&t_cpu, &t_gpu, &t_hot);
-    double rpm[4];
-    int n_fans = fans(rpm, 4);
-    double rd, wr;
-    storage(&rd, &wr);
+static void gauge(NSRect r, double fraction, NSColor *c) {
+    rounded(r, r.size.height / 2, rgb(1, 1, 1, 0.10));
+    if (fraction <= 0) return;
+    if (fraction > 1) fraction = 1;
+    NSRect f = r;
+    f.size.width = MAX(r.size.height, r.size.width * fraction);
+    rounded(f, r.size.height / 2, c);
+}
 
-    NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"FPS %5.1f   frame %5.1f ms   worst %5.1f ms\n", f.fps, f.frame_ms, f.worst_ms];
-    [s appendFormat:@"frames %llu real  %llu generated  %llu total   %ux%u\n", f.frames - f.generated, f.generated, f.frames, f.width, f.height];
-    [s appendFormat:@"CPU %3.0f%% %@  %@\n", cpu_total, bar(cpu_total), temp(t_cpu)];
-    NSMutableString *core_line = [NSMutableString stringWithString:@"cores"];
-    for (int i = 0; i < n_cores; i++) [core_line appendFormat:@" %2.0f", cores[i]];
-    [s appendFormat:@"%@\n", core_line];
-    if (g_load >= 0)
-        [s appendFormat:@"GPU %3.0f%% %@  %@  render %.0f%% tiler %.0f%%\n", g_load, bar(g_load), temp(t_gpu), g_render, g_tiler];
-    else
-        [s appendFormat:@"GPU  --  %@\n", temp(t_gpu)];
-    [s appendFormat:@"unified memory %.1f / %.0f GB  (GPU %.1f GB, title %.1f GB)\n", used, total, g_mem < 0 ? 0 : g_mem, title];
-    NSMutableString *fan_line = [NSMutableString stringWithString:@"fans"];
-    if (n_fans == 0) [fan_line appendString:@" --"];
-    for (int i = 0; i < n_fans; i++) [fan_line appendFormat:@" %.0f rpm", rpm[i]];
-    [s appendFormat:@"%@   hottest %@\n", fan_line, temp(t_hot)];
-    [s appendFormat:@"storage read %.1f MB/s  write %.1f MB/s", rd, wr];
-    text.stringValue = s;
-    [text sizeToFit];
-    NSRect r = text.frame;
-    [panel setContentSize:NSMakeSize(r.size.width + 16, r.size.height + 12)];
-    text.frameOrigin = NSMakePoint(8, 6);
-    NSWindow *parent = panel.parentWindow;
-    if (parent) {
-        NSRect c = [parent contentRectForFrameRect:parent.frame];
-        [panel setFrameTopLeftPoint:NSMakePoint(NSMinX(c) + 12, NSMaxY(c) - 12)];
+// A line of `n` values in `r`, 0..top, filled beneath.
+static void spark(NSRect r, const double *v, int n, double top, NSColor *c) {
+    if (n < 2 || top <= 0) return;
+    NSBezierPath *line = [NSBezierPath bezierPath];
+    for (int i = 0; i < n; i++) {
+        double x = NSMinX(r) + r.size.width * i / (n - 1);
+        double y = NSMaxY(r) - r.size.height * MIN(v[i] / top, 1.0);
+        if (i == 0) [line moveToPoint:NSMakePoint(x, y)]; else [line lineToPoint:NSMakePoint(x, y)];
     }
+    NSBezierPath *fill = [[line copy] autorelease];
+    [fill lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r))];
+    [fill lineToPoint:NSMakePoint(NSMinX(r), NSMaxY(r))];
+    [fill closePath];
+    [[c colorWithAlphaComponent:0.18] setFill];
+    [fill fill];
+    [c setStroke];
+    line.lineWidth = 1.5;
+    line.lineJoinStyle = NSLineJoinStyleRound;
+    [line stroke];
 }
 
-// Main thread, once the title's window exists: the panel as its child.
+static NSString *temp_text(double t) { return t < 0 ? @"--" : [NSString stringWithFormat:@"%.0f°C", t]; }
+
+// A section: its title, the figure on the right (and a temperature), a gauge, a history line.
+static CGFloat section(CGFloat y, NSString *title, NSString *figure, NSColor *color, double fraction, double temp_c,
+                       Series *history) {
+    text(title, PAD, y, 10, NSFontWeightSemibold, dim(), NO);
+    CGFloat right = W - PAD;
+    if (temp_c > -2) {
+        text(temp_text(temp_c), right, y - 1, 12, NSFontWeightSemibold, temp_color(temp_c), YES);
+        right -= 54;
+    }
+    text(figure, right, y - 2, 14, NSFontWeightBold, color, YES);
+    y += 20;
+    gauge(NSMakeRect(PAD, y, 200, 7), fraction, color);
+    if (history) {
+        double v[SERIES];
+        for (int i = 0; i < history->n; i++) v[i] = history->v[i];
+        spark(NSMakeRect(PAD + 214, y - 10, W - 2 * PAD - 214, 22), v, history->n, 100, color);
+    }
+    return y + 18;
+}
+
+static void draw_hud(NSRect bounds) {
+    (void)bounds;
+    CalvadosFrames *f = &S.f;
+    NSColor *fc = fps_color(f->fps);
+    // Frames.
+    text([NSString stringWithFormat:@"%.0f", f->fps], PAD, 6, 38, NSFontWeightHeavy, fc, NO);
+    text(@"FPS", PAD + 4 + (f->fps >= 100 ? 70 : f->fps >= 10 ? 48 : 26), 30, 11, NSFontWeightBold, fc, NO);
+    text([NSString stringWithFormat:@"%.1f ms", f->frame_ms], W - PAD, 12, 15, NSFontWeightBold, rgb(1, 1, 1, 0.92), YES);
+    text([NSString stringWithFormat:@"worst %.1f ms", f->worst_ms], W - PAD, 32, 11, NSFontWeightMedium, dim(), YES);
+    text([NSString stringWithFormat:@"%u×%u   %llu real · %llu generated · %llu total", f->width, f->height,
+          f->frames - f->generated, f->generated, f->frames], PAD, 52, 10, NSFontWeightMedium, dim(), NO);
+    // Frame-time graph, 60 and 30 fps marked.
+    NSRect g = NSMakeRect(PAD, 70, W - 2 * PAD, 58);
+    rounded(g, 8, rgb(0, 0, 0, 0.28));
+    double top = 50;
+    for (int i = 0; i < S.hist_n; i++) top = MAX(top, MIN(S.hist[i] * 1.15, 150.0));
+    for (int k = 0; k < 2; k++) {
+        double ms = k ? 33.3 : 16.7;
+        CGFloat y = NSMaxY(g) - g.size.height * ms / top;
+        NSBezierPath *l = [NSBezierPath bezierPath];
+        [l moveToPoint:NSMakePoint(NSMinX(g) + 4, y)];
+        [l lineToPoint:NSMakePoint(NSMaxX(g) - 24, y)];
+        CGFloat dash[] = {3, 3};
+        [l setLineDash:dash count:2 phase:0];
+        [rgb(1, 1, 1, 0.22) setStroke];
+        [l stroke];
+        text(k ? @"30" : @"60", NSMaxX(g) - 4, y - 7, 9, NSFontWeightMedium, rgb(1, 1, 1, 0.45), YES);
+    }
+    double v[240];
+    for (int i = 0; i < S.hist_n; i++) v[i] = S.hist[i];
+    NSRect plot = NSInsetRect(g, 2, 4);
+    plot.size.width -= 22; // the 60/30 labels' gutter
+    spark(plot, v, S.hist_n, top, fc);
+    if (compact) return;
+
+    CGFloat y = 142;
+    y = section(y, @"CPU", [NSString stringWithFormat:@"%.0f%%", S.cpu], load_color(S.cpu), S.cpu / 100, S.t_cpu, &S.cpu_s);
+    // Per-core bars.
+    if (S.n_cores > 0) {
+        CGFloat gap = 3, bw = (W - 2 * PAD - gap * (S.n_cores - 1)) / S.n_cores, h = 26;
+        for (int i = 0; i < S.n_cores; i++) {
+            NSRect b = NSMakeRect(PAD + i * (bw + gap), y, bw, h);
+            rounded(b, 2, rgb(1, 1, 1, 0.08));
+            double p = S.cores[i] / 100;
+            NSRect fill = NSMakeRect(b.origin.x, NSMaxY(b) - h * p, bw, h * p);
+            if (p > 0.01) rounded(fill, 2, load_color(S.cores[i]));
+        }
+        y += h + 12;
+    }
+    NSString *gpu_figure = S.g_load < 0 ? @"--" : [NSString stringWithFormat:@"%.0f%%", S.g_load];
+    y = section(y, @"GPU", gpu_figure, load_color(S.g_load), S.g_load / 100, S.t_gpu, &S.gpu_s);
+    text([NSString stringWithFormat:@"renderer %.0f%%  ·  tiler %.0f%%  ·  %.1f GB in use", MAX(S.g_render, 0),
+          MAX(S.g_tiler, 0), MAX(S.g_mem, 0)], PAD, y - 6, 10, NSFontWeightMedium, dim(), NO);
+    y += 14;
+    double mem = S.total > 0 ? 100 * S.used / S.total : 0;
+    y = section(y, @"UNIFIED MEMORY", [NSString stringWithFormat:@"%.1f / %.0f GB", S.used, S.total], load_color(mem),
+                mem / 100, -9, &S.mem_s);
+    text([NSString stringWithFormat:@"title %.1f GB  ·  GPU %.1f GB", S.title, MAX(S.g_mem, 0)], PAD, y - 6, 10,
+         NSFontWeightMedium, dim(), NO);
+    y += 18;
+    // System: fans, the hottest sensor, storage.
+    text(@"SYSTEM", PAD, y, 10, NSFontWeightSemibold, dim(), NO);
+    y += 16;
+    NSMutableString *fan = [NSMutableString string];
+    if (S.n_fans == 0) [fan appendString:@"no fan"];
+    for (int i = 0; i < S.n_fans; i++) [fan appendFormat:@"%@%.0f rpm", i ? @"  " : @"", S.rpm[i]];
+    text([NSString stringWithFormat:@"fan %@", fan], PAD, y, 12, NSFontWeightMedium, rgb(1, 1, 1, 0.9), NO);
+    text([NSString stringWithFormat:@"hottest %@", temp_text(S.t_hot)], W - PAD, y, 12, NSFontWeightMedium,
+         temp_color(S.t_hot), YES);
+    y += 18;
+    text([NSString stringWithFormat:@"disk ↓ %.1f MB/s   ↑ %.1f MB/s", S.rd, S.wr], PAD, y, 12, NSFontWeightMedium,
+         rgb(1, 1, 1, 0.9), NO);
+    double dv[SERIES];
+    double dtop = 10;
+    for (int i = 0; i < S.disk_s.n; i++) { dv[i] = S.disk_s.v[i]; dtop = MAX(dtop, dv[i] * 1.2); }
+    spark(NSMakeRect(PAD + 230, y - 2, W - 2 * PAD - 230, 16), dv, S.disk_s.n, dtop, rgb(0.45, 0.75, 1, 1));
+    y += 24;
+    text(@"F12 or ⌃⌥O hide  ·  ⇧F12 / ⌃⌥P move  ·  ⌥F12 / ⌃⌥M compact", PAD, y, 9, NSFontWeightMedium,
+         rgb(1, 1, 1, 0.38), NO);
+}
+
+@interface CalvadosHUD : NSView
+@end
+@implementation CalvadosHUD
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)r { (void)r; draw_hud(self.bounds); }
+@end
+
+static void gather(BOOL system) {
+    calvados_overlay_frames(&S.f);
+    S.hist_n = (int)calvados_overlay_history(S.hist, 240);
+    if (!system) return;
+    S.n_cores = cpu_loads(S.cores, 64, &S.cpu);
+    memory(&S.used, &S.total, &S.title);
+    gpu(&S.g_load, &S.g_render, &S.g_tiler, &S.g_mem);
+    temperatures(&S.t_cpu, &S.t_gpu, &S.t_hot);
+    S.n_fans = fans(S.rpm, 4);
+    storage(&S.rd, &S.wr);
+    push(&S.cpu_s, S.cpu);
+    push(&S.gpu_s, MAX(S.g_load, 0));
+    push(&S.mem_s, S.total > 0 ? 100 * S.used / S.total : 0);
+    push(&S.disk_s, S.rd + S.wr);
+}
+
+static void place(void) {
+    NSWindow *parent = panel.parentWindow;
+    CGFloat h = compact ? COMPACT_H : FULL_H;
+    [panel setContentSize:NSMakeSize(W, h)];
+    hud.frame = NSMakeRect(0, 0, W, h);
+    if (!parent) return;
+    NSRect c = [parent contentRectForFrameRect:parent.frame];
+    CGFloat m = 14;
+    CGFloat x = (corner & 1) ? NSMaxX(c) - W - m : NSMinX(c) + m;
+    CGFloat top = (corner & 2) ? NSMinY(c) + m + h : NSMaxY(c) - m;
+    [panel setFrameTopLeftPoint:NSMakePoint(x, top)];
+}
+
+static void tick(void) {
+    if (!panel || !panel.visible) return;
+    gather(ticks++ % 2 == 0);
+    place();
+    [hud setNeedsDisplay:YES];
+}
+
+// Main thread, once the title's window exists: the HUD as its child window.
 void calvados_overlay_attach(NSWindow *window) {
     if (panel) return;
-    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 180)
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    corner = (int)[d integerForKey:@"CalvadosOverlayCorner"] & 3;
+    compact = [d boolForKey:@"CalvadosOverlayCompact"];
+    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, W, FULL_H)
                                        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                          backing:NSBackingStoreBuffered
                                            defer:NO];
     panel.opaque = NO;
-    panel.backgroundColor = [NSColor colorWithWhite:0 alpha:0.55];
+    panel.backgroundColor = [NSColor clearColor];
     panel.ignoresMouseEvents = YES;
-    panel.hasShadow = NO;
-    text = [[NSTextField alloc] initWithFrame:NSMakeRect(8, 6, 400, 160)];
-    text.editable = NO;
-    text.bordered = NO;
-    text.drawsBackground = NO;
-    text.textColor = [NSColor colorWithRed:0.75 green:1.0 blue:0.75 alpha:1];
-    text.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
-    [panel.contentView addSubview:text];
+    panel.hasShadow = YES;
+    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, FULL_H)];
+    glass.material = NSVisualEffectMaterialHUDWindow;
+    glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    glass.state = NSVisualEffectStateActive;
+    glass.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    glass.wantsLayer = YES;
+    glass.layer.cornerRadius = 14;
+    glass.layer.masksToBounds = YES;
+    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    panel.contentView = glass;
+    hud = [[CalvadosHUD alloc] initWithFrame:glass.bounds];
+    hud.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [glass addSubview:hud];
     [window addChildWindow:panel ordered:NSWindowAbove];
     const char *on = getenv("CALVADOS_OVERLAY");
     if (on && on[0] == '0') [panel orderOut:nil];
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { (void)t; refresh(); }];
-    refresh();
+    gather(YES);
+    place();
+    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) { (void)t; tick(); }];
 }
 
-// Main thread: F12 shows or hides the panel.
+// Main thread: shows or hides the HUD, with a fade.
 void calvados_overlay_toggle(void) {
     if (!panel) return;
-    if (panel.visible) [panel orderOut:nil];
-    else {
+    if (panel.visible) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
+            c.duration = 0.15;
+            panel.animator.alphaValue = 0;
+        } completionHandler:^{ [panel orderOut:nil]; panel.alphaValue = 1; }];
+    } else {
+        panel.alphaValue = 0;
         [panel.parentWindow addChildWindow:panel ordered:NSWindowAbove];
         [panel orderFront:nil];
-        refresh();
+        gather(YES);
+        place();
+        [hud setNeedsDisplay:YES];
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
+            c.duration = 0.15;
+            panel.animator.alphaValue = 1;
+        } completionHandler:nil];
     }
+}
+
+// Main thread: the HUD to the next corner (remembered).
+void calvados_overlay_next_corner(void) {
+    corner = (corner + 1) & 3;
+    [[NSUserDefaults standardUserDefaults] setInteger:corner forKey:@"CalvadosOverlayCorner"];
+    if (panel) place();
+}
+
+// Main thread: compact (frames and graph) or full (remembered).
+void calvados_overlay_toggle_compact(void) {
+    compact = !compact;
+    [[NSUserDefaults standardUserDefaults] setBool:compact forKey:@"CalvadosOverlayCompact"];
+    if (panel) { place(); [hud setNeedsDisplay:YES]; }
 }

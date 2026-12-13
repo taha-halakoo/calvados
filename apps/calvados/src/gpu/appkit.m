@@ -29,6 +29,8 @@ static _Atomic int64_t mouse_dx, mouse_dy;
 static NSWindow *title_window;
 void calvados_overlay_attach(NSWindow *window);
 void calvados_overlay_toggle(void);
+void calvados_overlay_next_corner(void);
+void calvados_overlay_toggle_compact(void);
 
 static void clear_input(void) {
     for (int i = 0; i < 128; i++) held_keys[i] = 0;
@@ -65,10 +67,24 @@ static void input_monitor(void) {
             // Command shortcuts stay the application's; the rest are the title's (and do
             // not beep: no view takes them).
             if (e.modifierFlags & NSEventModifierFlagCommand) return e;
-            // F12: the performance overlay (overlay.m), not the title's.
-            if (e.keyCode == 111) {
-                if (e.type == NSEventTypeKeyDown && !e.isARepeat) calvados_overlay_toggle();
-                return nil;
+            // The performance overlay's shortcuts (overlay.m), not the title's: F12 or ⌃⌥O
+            // shows or hides it, ⇧F12 or ⌃⌥P moves it, ⌥F12 or ⌃⌥M switches compact and full.
+            {
+                NSEventModifierFlags m = e.modifierFlags;
+                BOOL ctrl_opt = (m & NSEventModifierFlagControl) && (m & NSEventModifierFlagOption);
+                int action = 0; // 1 toggle, 2 move, 3 compact
+                if (e.keyCode == 111) action = (m & NSEventModifierFlagShift) ? 2 : (m & NSEventModifierFlagOption) ? 3 : 1;
+                else if (ctrl_opt && e.keyCode == 31) action = 1;  // O
+                else if (ctrl_opt && e.keyCode == 35) action = 2;  // P
+                else if (ctrl_opt && e.keyCode == 46) action = 3;  // M
+                if (action) {
+                    if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
+                        if (action == 1) calvados_overlay_toggle();
+                        else if (action == 2) calvados_overlay_next_corner();
+                        else calvados_overlay_toggle_compact();
+                    }
+                    return nil;
+                }
             }
             if (e.keyCode < 128) held_keys[e.keyCode] = e.type == NSEventTypeKeyDown;
             return nil;
