@@ -91,6 +91,7 @@ fn main() -> Result<()> {
     eprintln!("  32-bit memory: {} MiB reserved below 4 GiB for the title", low >> 20);
 
     trace::init();
+    trace::dump_on_signal();
     let exe = modules::load_exe(&path)?;
     thread::init_peb(exe.m.base);
     host::kernel::set_command_line(&exe.name);

@@ -117,9 +117,21 @@ struct Call {
     index: u32,
     args: [u64; 4],
     ret: Option<u64>,
+    /// The title's return address: where the call was made from.
+    from: u64,
+    /// How many times this thread made this call (same function, first argument and call
+    /// site) in a row of recent calls: a polling loop takes one entry, not the whole log.
+    count: u32,
 }
 
-const KEPT: usize = 400;
+/// Calls kept (`CALVADOS_TRACE_KEEP`, default 4000).
+fn kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CALVADOS_TRACE_KEEP").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(4000))
+}
+
+/// How far back a repeated call is looked for (`Call::count`).
+const FOLD: usize = 256;
 static LOG: Mutex<VecDeque<Call>> = Mutex::new(VecDeque::new());
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -144,12 +156,22 @@ extern "win64" fn enter(index: u64, regs: *const u64, ret: *mut u64) -> u64 {
     RETURNS.with(|r| r.borrow_mut().push((real, seq)));
     // SAFETY: the return slot of this call (on the title's stack).
     unsafe { ret.write(landing as *const () as u64) };
-    let call = Call { seq, thread: thread_number(), index: index as u32, args, ret: None };
+    let thread = thread_number();
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if log.len() == KEPT {
-        log.pop_front();
+    let again = log.iter_mut().rev().take(FOLD).find(|c| {
+        c.thread == thread && c.index == index as u32 && c.args[0] == args[0] && c.from == real && c.ret.is_some()
+    });
+    if let Some(c) = again {
+        c.count += 1;
+        c.seq = seq;
+        c.args = args;
+        c.ret = None;
+    } else {
+        if log.len() >= kept() {
+            log.pop_front();
+        }
+        log.push_back(Call { seq, thread, index: index as u32, args, ret: None, from: real, count: 1 });
     }
-    log.push_back(call);
     drop(log);
     let t = THUNKS.lock().unwrap_or_else(|e| e.into_inner());
     t.targets[index as usize] as u64
@@ -244,13 +266,20 @@ pub fn dump(n: usize) {
         Ok(t) => t.names.clone(),
         Err(_) => return,
     };
+    let title = crate::host::title::main_image().unwrap_or(0);
     eprintln!("   ── the title's last calls into the host (CALVADOS_TRACE) ──");
     for c in log.iter().skip(log.len().saturating_sub(n)) {
         let name = names.get(c.index as usize).map_or("?", String::as_str);
         let ret = c.ret.map_or("(running)".to_owned(), |r| format!("{r:#x}"));
         let mark = if c.thread == me { "▶" } else { " " };
+        let from = if title != 0 && c.from >= title as u64 && c.from < title as u64 + 0x1000_0000 {
+            format!("title+{:#x}", c.from - title as u64)
+        } else {
+            format!("{:#x}", c.from)
+        };
+        let times = if c.count > 1 { format!(" ×{}", c.count) } else { String::new() };
         eprintln!(
-            "   {mark} #{:<6} t{:<6} {name}({:#x}, {:#x}, {:#x}, {:#x}) -> {ret}",
+            "   {mark} #{:<6} t{:<6} {name}({:#x}, {:#x}, {:#x}, {:#x}) -> {ret}  from {from}{times}",
             c.seq,
             c.thread % 100_000,
             c.args[0],
@@ -259,4 +288,23 @@ pub fn dump(n: usize) {
             c.args[3]
         );
     }
+}
+
+/// `kill -USR1 <pid>`: prints the whole call trace (to see what a stalled title waits for).
+pub fn dump_on_signal() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn asked(_: libc::c_int) {
+        ASKED.store(true, Ordering::Relaxed);
+    }
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { libc::signal(libc::SIGUSR1, asked as usize) };
+    let _ = std::thread::Builder::new().name("calvados: trace on SIGUSR1".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if ASKED.swap(false, Ordering::Relaxed) {
+            dump(usize::MAX);
+        }
+    });
 }

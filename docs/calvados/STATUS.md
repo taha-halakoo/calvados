@@ -112,8 +112,16 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   (art shows, "Compiling pipelines" banner) for 18 min while they were made, then the
   phases were built. The world did not come: for the next 47 min the loading screen drew
   (10-11 draws a frame, ~24 fps with 70-130 ms hitches) and nothing changed (card memory
-  frozen at Streamed 1146 MB, Textures 756 MB), with nothing logged. Next: attach lldb
-  while it stands there (as for the mip wait) and see what the main thread waits for.
+  frozen at Streamed 1146 MB, Textures 756 MB), with nothing logged. Run of 15:43 (all
+  83,498 pipelines listed, made before the start screen): the same after A. lldb on the
+  live process: the entry thread is parked; worker threads poll (events with timeout 0,
+  Sleep(1)); one waits in `0x143A15850`: starts an operation (`0x141420E90` on obj+0x28)
+  then `while (!0x1455347E0(obj+0x28)) Sleep(1)`, a check of a streaming request's status
+  by its 28-bit handle (`0x144E7AC10`). So a streaming request never completes; no
+  DirectStorage warning was logged. Next run: the trace (see below) shows what was asked.
+  The trace now keeps where each call came from (`from title+0x...`), folds a thread's
+  repeated calls into one entry (`×n`), keeps 4000 (`CALVADOS_TRACE_KEEP`) and prints
+  all of it on `kill -USR1 <pid>`.
 - **XPC failures (5,414 in that run):** Apple's shader compiler service
   (`MTLCompilerService`) crashes: SIGSEGV at 0x0 in libLLVM's register allocator
   (`RegAllocBase::allocatePhysRegs`) under `AGCModule<MeshProgramKey>::compileLLVMObject`:
