@@ -214,3 +214,9 @@ Separate areas, for separate agents (claim one above):
 
 Two of these touching the same file (most often `host/mod.rs`, a one-line addition
 each) is fine if both pull and rebase before pushing.
+
+## Handoff (2026-12-13 19:50)
+
+See the last WORKLOG entry: XPC fixed; larp's pre-run hooks ported (not yet run in the
+game: does the loading stall end?); M3 and M5 imports done; next: sound through a WASAPI on
+CoreAudio (none today), then the M7 imports.

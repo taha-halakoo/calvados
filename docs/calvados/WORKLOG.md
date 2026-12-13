@@ -520,3 +520,47 @@ from `cd89dd6` on).
   steps and M6 follow them (they were hard-coded not done). `CALVADOS_PROGRESS_LIST=1`.
 - Found: no sound at all. fmod outputs through WASAPI (COM), and `CoCreateInstance` answers
   REGDB_E_CLASSNOTREG. XAudio2Create and Media Foundation are never called by the title.
+
+## 2026-12-13 (night, 19:50), Claude Code (Opus): HANDOFF to the next agent (Antigravity)
+
+State (all pushed on `macos-port`, last commit 53d120b + this note):
+- XPC compiler crashes: fixed (mesh fallback, 0 XPC in a full compile). One pipeline left:
+  a title pixel program with a 64-bit atomic (`dx.op.atomicBinOp.i64`), refused by
+  D3DMetal's converter (convert-check `rejected/compile/b3bc03d1…`).
+- larp's pre-run hooks ported (capacities, range_allocator, pieces, streamed_final,
+  wcheap_final, constant_uploads, fence_wait, view_pool_free, stream_band_choice,
+  video_planes, heap_events, weather). All place on build b99f876b (load-only). NOT YET RUN
+  IN THE GAME: the next run tells whether the loading stall (waits on streaming index
+  0x2f73's loaded bit, title+0x3a15850 loop) is gone. If it still stalls: `kill -USR1`,
+  then look at what loads index 0x2f73 (manager `0x144d9eda0()`, bitmap +0x16850).
+- Imports: M3 71/71 (`host/unwind.rs`, a full x64 SEH dispatcher, not yet seen running:
+  watch for C++ throws), M5 13/13 (window message queue). Panel stages 7/8 now real.
+
+Next, in this order:
+1. Ask the user to run the game; read `~/Games/calvados/last-run.log` (hooks line, stall).
+2. SOUND (none today): fmod (in the title) outputs via WASAPI; `CoCreateInstance`
+   (`host/misc.rs`) answers REGDB_E_CLASSNOTREG. Plan (was being written as
+   `host/wasapi.rs`, nothing committed yet): CLSID_MMDeviceEnumerator
+   {BCDE0395-E52F-467C-8E3D-C4579291692E} -> IMMDeviceEnumerator (GetDefaultAudioEndpoint,
+   EnumAudioEndpoints with a 1-item IMMDeviceCollection, Register/Unregister callbacks S_OK)
+   -> IMMDevice (Activate IAudioClient {1CB9AD4C-DBFA-4c32-B178-C2F568A703B2} and
+   IAudioClient2 {726778CD-F60A-4EDA-82DE-E47610CD78AA}, OpenPropertyStore with
+   PKEY_Device_FriendlyName, GetId, GetState=1) -> IAudioClient (GetMixFormat:
+   WAVEFORMATEXTENSIBLE float32 48 kHz stereo, mask 3; IsFormatSupported; Initialize shared
+   mode; GetDevicePeriod 10 ms; GetBufferSize; GetCurrentPadding = queued frames;
+   SetEventHandle -> signal each period with host `sync::SetEvent`; Start/Stop/Reset;
+   GetService IAudioRenderClient {F294ACFC-3146-4483-A7BF-ADDCA7C260E2} and IAudioClock
+   {CD63314F-3FBA-4a1b-812C-EF96358728E7}) -> IAudioRenderClient (GetBuffer staging,
+   ReleaseBuffer into a ring; SILENT flag 2). Backend: AudioToolbox DefaultOutput AudioUnit
+   ('auou'/'def '/'appl'), float32 interleaved stereo 48 kHz, render callback pulls the ring
+   (downmix >2 channels). Add "AudioToolbox" to the framework list in
+   `apps/calvados/build.rs`. COM objects: `#[repr(C)]` struct, vtable pointer first (see
+   `host/gameinput.rs` `Table<N>`). Then give M7's other half to "sound heard"
+   (`progress.rs` `completion`, now 0.5 * imports).
+3. M7 imports: XAudio2Create (XAudio2_9 #1) and 7 Media Foundation functions are never
+   called by the title; implement on the same CoreAudio backend / real IMFAttributes and
+   IMFMediaType property bags. Do not mark a function done that only fails.
+4. Not ported (larp): recording_threads (needs larp's code relocation), settings and
+   gameplay options, upscaler/Reflex.
+Rules: never run the title yourself (CALVADOS_LOAD_ONLY=1 is fine); commit+push each step;
+document here; never suggest Just Cause 4; give the user the full run command.
