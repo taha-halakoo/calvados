@@ -7,7 +7,7 @@ Last updated: 2026-12-13 (later), by Claude Code.
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | WASAPI sound on CoreAudio + M7 imports (`XAudio2Create`, Media Foundation) | `apps/calvados/build.rs`, `src/host/{wasapi,xaudio2,mf,misc,mod}.rs`, `src/modules.rs`, `src/progress.rs`, `tests/pe/` | 2026-12-13 |
 
 ## Where GTA VI stands
 
