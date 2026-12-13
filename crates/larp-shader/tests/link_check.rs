@@ -133,6 +133,11 @@ fn title_pairs_link() {
             pairs.insert((a, b));
         }
     }
+    // `LARP_LINK_CHECK_ONLY=<hash,hash,...>`: only these shaders (and the pairs of them both).
+    if let Ok(only) = std::env::var("LARP_LINK_CHECK_ONLY") {
+        let only: HashSet<String> = only.split(',').map(str::to_owned).collect();
+        pairs.retain(|(a, b)| only.contains(a) && only.contains(b));
+    }
     let wanted: Vec<String> =
         pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect::<HashSet<_>>().into_iter().collect();
     eprintln!("{} pairs, {} shaders to translate", pairs.len(), wanted.len());

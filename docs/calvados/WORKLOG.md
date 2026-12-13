@@ -377,3 +377,19 @@ from `cd89dd6` on).
   none (5/7, not usable). Next: the pipeline-level fix (larp-gpu gives D3DMetal mesh shaders
   pruned to what the pixel shader reads, or the pixel shader reads all outputs to no effect),
   measured on all 9,050 mesh pairs with `spikes/mesh_pipeline.m`.
+
+## 2026-12-13 (evening, 17:30), Claude Code (Opus)
+
+- XPC cause narrowed (offline, 120 mesh pairs through Metal): it follows the mesh program's
+  output size. larp declares 128 vertices and 128 primitives; Metal's limit is 32 KiB for
+  all of it. 1-8 output rows a vertex: 68 of 68 made; 9-15: 11 of 48 crash; 16-19: mostly
+  crash or over the mesh size. Leaving out every vertex output of a crasher stops the
+  crash (then over the size limit, the outputs still declared).
+- Not the cause: the f16 widening at the output writes (an integer conversion instead:
+  7 of 7 still crash).
+- Widened halves are 30-50% of a crasher's output components: keeping them 16-bit would
+  take a 19-row program to ~14, still over 8. Shrinking helps, it does not reach 100%.
+  100% needs the crashing mesh pipelines run another way (the mesh program as a compute
+  dispatch writing vertices and indices, then a plain draw).
+- The experiment switches (`LARP_MESH_F16_INT`, `LARP_MESH_DROP`) are not committed (a
+  larp-shader source change re-translates every shader); `LARP_LINK_CHECK_ONLY` is (tests).
