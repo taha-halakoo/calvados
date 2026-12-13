@@ -173,3 +173,19 @@ from `cd89dd6` on).
 - Checked: build without new warnings, full suite, import check.
 - Open: the user's next run, saved with `tee`, names the pipelines behind the 22 drops;
   then fix those first (most likely vertex/pixel linking or mesh size).
+
+## 2026-12-13 (night, later), Claude Code (Opus)
+
+- Found: the run of 03:46 (log `~/Games/calvados/last-run.log`) printed no drop reasons,
+  so the 21 draws a frame did have pipelines. They were dropped at their descriptor
+  tables ("reads one nothing described", "its tables' lists could not be made"):
+  larp-gpu knows a table's contents only from larp's `descriptor_tables` and
+  `global_tables` hooks, which Calvados had not ported.
+- Done: `patch::detour` (a copy of the displaced entry beside the title, then a jump
+  back; unit test `patch::tests::detour_calls_the_original`), and
+  `apps/calvados/src/hooks/tables.rs` (both hooks, `extern "win64"`). Applied from
+  `hooks::install`. `note_why` back to diagnostics-only (unused on macOS otherwise).
+- Checked: `CALVADOS_LOAD_ONLY=1` on GTA VI says "hooks for this build ...: stream pager,
+  global tables, descriptor tables"; full suite 17 passed; import check.
+- Open: the user's next run. Then the D3DMetal no-op pipelines (vertex/pixel linking,
+  mesh size, geometry stages).

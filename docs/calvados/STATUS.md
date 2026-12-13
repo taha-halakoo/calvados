@@ -27,11 +27,14 @@ no-ops (the log is full of "Failed to compile a pipeline, marking PSO(n) as no-o
 - Metal's compiler service dropping out under the load ("XPC_ERROR_CONNECTION_INTERRUPTED");
 - five compute shaders that do not translate ("a descriptor read only as data").
 
-**For the next run (2026-12-13):** larp-gpu now prints, on macOS, why draws find no host
-pipeline (`draws dropped without a host pipeline: N a frame, <shaders or "refused">`, in the
-5-second report; before, only with its `diagnostics` feature). Run with the output saved
-to a file (`... 2>&1 | tee ~/Games/calvados/last-run.log`): the terminal keeps only the
-end.
+**The 21-22 dropped draws (found 2026-12-13, run of 03:46):** not the D3DMetal failures.
+Those pipelines exist; the draws were dropped because larp-gpu could not read their
+descriptor tables ("descriptor table: a draw or dispatch reads one nothing described").
+larp-gpu learns what a table holds only from larp's `descriptor_tables` and
+`global_tables` title hooks, and Calvados did not apply them. **Now applied**
+(`apps/calvados/src/hooks/tables.rs`, with a new `patch::detour` that can call the
+original; checked placed on the real image with `CALVADOS_LOAD_ONLY=1`). Not yet run.
+(The frame line's "without a host pipeline" counts every dropped draw, these included.)
 
 ## Known issues
 
@@ -63,9 +66,10 @@ end.
 1. Run GTA VI with the new `XSystem`/`XGame`/`XSpeechSynthesizer` runtime areas and
    Breakpad fault reporting; if it still reaches Breakpad, fix the reported fault.
 2. The pipeline-linking fix in larp-shader (see Known issues).
-3. larp's remaining title hooks for this build (`crates/larp-game`): `capacities`,
-   `descriptor_tables`, `global_tables`, `fence_wait`, `constant_uploads`; only the
-   stream pager is applied (`apps/calvados/src/hooks`).
+3. larp's remaining title hooks for this build (`crates/larp-game`, installed in
+   `apps/larp/src/run.rs`): `capacities`, `fence_wait`, `constant_uploads`,
+   `render_phases`, `wcheap_final`, heap events and more. Applied so far: the stream pager,
+   `global_tables`, `descriptor_tables` (`apps/calvados/src/hooks`).
 4. Rtl unwinding (milestone M3): C++ exceptions and `__try` in the title.
 5. Sound out (CoreAudio) and input (GameInput on macOS's GameController).
 
