@@ -741,7 +741,7 @@ fn rejection(log: &str) -> Option<&'static str> {
 
 /// Pipelines kept in `rejected/` so far this run, and the most kept per kind.
 static KEPT: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
-const KEEP_PER_KIND: usize = 40;
+const KEEP_PER_KIND: usize = 2000;
 
 impl Guard {
     /// Keeps a pipeline D3DMetal made a no-op in `rejected/<kind>/` (up to

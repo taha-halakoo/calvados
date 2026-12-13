@@ -153,7 +153,7 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   `LARP_MESH_EXACT`, `meshThreadgroupSizeIsMultipleOfThreadExecutionWidth`. About 5,000
   of the 9,050 mesh pairs have 9 rows or more. **Fix (2026-12-13 night, not yet run in
   the game):** the mesh fallback (`crates/larp-gpu/src/meshfallback.rs`,
-  `LARP_MESH_FALLBACK`, default 9 rows on macOS): those mesh pipelines get no Metal mesh
+  `LARP_MESH_FALLBACK`, every mesh pipeline on macOS by default since the 16:30 run): those mesh pipelines get no Metal mesh
   function; the mesh program runs as a compute dispatch writing to a buffer
   (`larp_shader::emit::translate_mesh_as_compute`), then a plain draw whose vertex
   program reads it back (`mesh_fetch_vs`). Offline every failing sample program compiles

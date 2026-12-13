@@ -11,7 +11,9 @@
 //! mesh pipelines; every one made as compute plus fetch and pixel. Under 9 rows all made.
 //!
 //! `LARP_MESH_FALLBACK`: the output rows from which a mesh pipeline takes the fallback
-//! (`all` every one, `0` none); 9 on macOS, none elsewhere.
+//! (`all` every one, `0` none); every one on macOS, none elsewhere. (9 rows was the first
+//! default, from the offline sample; in the game Apple's compiler crashed on mesh pipelines
+//! of 4 to 8 rows too: 40 of 40 kept in the 2026-12-13 16:30 run.)
 //!
 //! The buffer is one for the process, grown as a dispatch needs and kept by each list that
 //! uses it; UAV barriers before the dispatch (the last draw has read it) and after it.
@@ -40,10 +42,10 @@ fn rows_from() -> Option<u32> {
             Ok(n) => Some(n),
             Err(_) => {
                 tracing::warn!(value = n, "LARP_MESH_FALLBACK: not a row count, all or 0; the default is used");
-                cfg!(target_os = "macos").then_some(9)
+                cfg!(target_os = "macos").then_some(0)
             }
         },
-        None => cfg!(target_os = "macos").then_some(9),
+        None => cfg!(target_os = "macos").then_some(0),
     })
 }
 

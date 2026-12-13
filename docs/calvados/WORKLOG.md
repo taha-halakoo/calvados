@@ -449,3 +449,13 @@ from `cd89dd6` on).
   link_check pass (scalar_scc does not link on macOS, before this change).
 - Cost: mesh programs with 9+ rows are re-translated in compute form at each run (not in
   the shader cache yet); the fallback draws read their vertices from a buffer.
+
+## 2026-12-13 (night, run 16:30), Claude Code (Opus)
+
+- First game run with the mesh fallback (9 rows): 401 XPC no-ops in the whole compile
+  (the last full run before: 5,414). By kind: 176 mesh pipelines, 164 vertex pipelines,
+  61 compute pipelines. The 40 kept mesh ones had 4-8 output rows: under the threshold.
+- So: `LARP_MESH_FALLBACK` defaults to every mesh pipeline on macOS; the convert check
+  keeps up to 2,000 rejected pipelines of each kind (was 40), to see whether the vertex
+  and compute ones are the title's or the fallback's own programs (fetch: an `SV_VertexID`
+  input and `u247`).
