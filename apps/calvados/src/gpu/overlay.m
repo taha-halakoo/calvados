@@ -1,14 +1,16 @@
-// The performance overlay over the title's window, a HUD drawn with Core Graphics: frames and a
-// frame-time graph (from Calvados, counted at each present: `overlay.rs`), CPU load
-// (whole and by core), memory (the Mac's unified memory, the title's footprint), the GPU's
-// load and memory (IOAccelerator statistics), temperatures (the SoC's sensors, IOHID), fans
-// (the SMC) and storage throughput (IOBlockStorageDriver statistics). Refreshed twice a second
-// on the main thread. Built with -fno-objc-arc, like appkit.m.
+// Gaming performance overlay over the title's window, drawn with Core Graphics (inspired by
+// Apple Metal Performance HUD / MangoHud). Built with -fno-objc-arc, like appkit.m.
 //
-// Shortcuts (appkit.m's key monitor): F12 or ctrl-option-O shows or hides it (a fade);
-// shift-F12 or ctrl-option-P moves it to the next corner; option-F12 or ctrl-option-M switches
-// compact (frames and graph) and full. Corner and size are remembered (user defaults);
-// CALVADOS_OVERLAY=0 starts it hidden.
+// Three unobtrusive HUD modes (cycled with option-F12 or ctrl-option-M):
+//   0 = Horizontal HUD Bar (default: single 28 pt translucent strip along the picture edge)
+//   1 = Minimal FPS Pill   (FPS, frame time, and live micro-graph only)
+//   2 = Detailed HUD       (compact 224 pt vertical column: FPS/1% low/graph, GPU, CPU, RAM, fan, disk)
+//
+// Shortcuts (appkit.m's key monitor):
+//   F12 or ctrl-option-O        show / hide (fade)
+//   shift-F12 or ctrl-option-P  move to next corner (TL -> TR -> BL -> BR)
+//   option-F12 or ctrl-option-M cycle HUD mode (Bar -> Minimal -> Detailed)
+// Mode and corner are remembered in user defaults; CALVADOS_OVERLAY=0 starts hidden.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -19,12 +21,14 @@
 // ---- frames, from Rust ----
 
 typedef struct {
-    double fps;           // presents a second, over the last half second
-    double frame_ms;      // mean time between presents
-    double worst_ms;      // longest time between presents
+    double fps;           // continuous real FPS (accurate from sub-1 FPS to 1000+ FPS)
+    double low1_fps;      // 1% low FPS over recent frames
+    double frame_ms;      // average frame time (ms)
+    double last_ms;       // most recent frame time (ms)
+    double worst_ms;      // worst recent frame time (ms)
     unsigned long long frames;     // presents so far
-    unsigned long long generated;  // of them, frames made by frame generation (none yet)
-    unsigned int width, height;    // the size the title renders for
+    unsigned long long generated;  // generated frames (MetalFX future)
+    unsigned int width, height;    // render resolution
 } CalvadosFrames;
 extern void calvados_overlay_frames(CalvadosFrames *out);
 extern unsigned int calvados_overlay_history(float *out, unsigned int most);
@@ -42,14 +46,14 @@ static int cpu_loads(double *per_core, int most, double *total) {
     double busy_all = 0, all_all = 0;
     int n = (int)count < most ? (int)count : most;
     for (int i = 0; i < n; i++) {
-        unsigned int *now = (unsigned int *)&info[CPU_STATE_MAX * i];
-        unsigned int *was = prev_cpu ? (unsigned int *)&prev_cpu[CPU_STATE_MAX * i] : NULL;
-        double user = now[CPU_STATE_USER] - (was ? was[CPU_STATE_USER] : 0);
-        double sys = now[CPU_STATE_SYSTEM] - (was ? was[CPU_STATE_SYSTEM] : 0);
-        double nice = now[CPU_STATE_NICE] - (was ? was[CPU_STATE_NICE] : 0);
-        double idle = now[CPU_STATE_IDLE] - (was ? was[CPU_STATE_IDLE] : 0);
+        uint32_t *now = (uint32_t *)&info[CPU_STATE_MAX * i];
+        uint32_t *was = prev_cpu ? (uint32_t *)&prev_cpu[CPU_STATE_MAX * i] : NULL;
+        double user = (uint32_t)(now[CPU_STATE_USER] - (was ? was[CPU_STATE_USER] : 0));
+        double sys  = (uint32_t)(now[CPU_STATE_SYSTEM] - (was ? was[CPU_STATE_SYSTEM] : 0));
+        double nice = (uint32_t)(now[CPU_STATE_NICE] - (was ? was[CPU_STATE_NICE] : 0));
+        double idle = (uint32_t)(now[CPU_STATE_IDLE] - (was ? was[CPU_STATE_IDLE] : 0));
         double busy = user + sys + nice, all = busy + idle;
-        per_core[i] = all > 0 ? 100.0 * busy / all : 0;
+        if (per_core) per_core[i] = all > 0 ? 100.0 * busy / all : 0;
         busy_all += busy;
         all_all += all;
     }
@@ -104,7 +108,7 @@ static void gpu(double *load, double *renderer, double *tiler, double *mem_gb) {
     IOObjectRelease(it);
 }
 
-// ---- temperatures (IOHID, the SoC's sensors) ----
+// ---- temperatures (IOHID, SoC sensors) ----
 
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
@@ -140,7 +144,6 @@ static void temperatures(double *cpu, double *gpu_t, double *hottest) {
         if (t <= 0 || t > 150) continue;
         NSString *name = (NSString *)IOHIDServiceClientCopyProperty(s, CFSTR("Product"));
         if (t > *hottest) *hottest = t;
-        // "PMU tdie*": the CPU dies; "PMU tdev*"/"GPU": the GPU's (names differ by chip).
         if ([name hasPrefix:@"PMU tdie"]) { cpu_sum += t; cpu_n++; }
         else if ([name containsString:@"GPU"] || [name hasPrefix:@"PMU tdev"]) { gpu_sum += t; gpu_n++; }
         [name release];
@@ -150,7 +153,7 @@ static void temperatures(double *cpu, double *gpu_t, double *hottest) {
     if (gpu_n) *gpu_t = gpu_sum / gpu_n;
 }
 
-// ---- fans (the SMC) ----
+// ---- fans (SMC) ----
 
 typedef struct {
     uint32_t key;
@@ -177,10 +180,10 @@ static int smc_read(const char *key, SMCKeyData *out) {
     SMCKeyData in = {0}, info = {0};
     size_t size = sizeof info;
     in.key = fourcc(key);
-    in.data8 = 9; // read key info
+    in.data8 = 9;
     if (IOConnectCallStructMethod(smc, 2, &in, sizeof in, &info, &size) != KERN_SUCCESS || info.result) return 0;
     in.info = info.info;
-    in.data8 = 5; // read bytes
+    in.data8 = 5;
     size = sizeof *out;
     if (IOConnectCallStructMethod(smc, 2, &in, sizeof in, out, &size) != KERN_SUCCESS || out->result) return 0;
     out->info = info.info;
@@ -231,201 +234,350 @@ static void storage(double *read_mbs, double *write_mbs) {
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     double dt = prev_disk_at > 0 ? now - prev_disk_at : 0;
-    *read_mbs = dt > 0 ? (read - prev_read) / dt / 1048576.0 : 0;
-    *write_mbs = dt > 0 ? (written - prev_written) / dt / 1048576.0 : 0;
+    *read_mbs = (dt > 0 && read >= prev_read) ? (read - prev_read) / dt / 1048576.0 : 0;
+    *write_mbs = (dt > 0 && written >= prev_written) ? (written - prev_written) / dt / 1048576.0 : 0;
     prev_read = read;
     prev_written = written;
     prev_disk_at = now;
 }
 
-// ---- the HUD ----
-
-#define SERIES 60
-typedef struct { double v[SERIES]; int n; } Series;
-
-static void push(Series *s, double v) {
-    if (s->n == SERIES) { memmove(s->v, s->v + 1, (SERIES - 1) * sizeof(double)); s->n = SERIES - 1; }
-    s->v[s->n++] = v;
-}
+// ---- HUD state ----
 
 static struct {
     CalvadosFrames f;
     float hist[240];
     int hist_n;
-    double cores[64];
-    int n_cores;
     double cpu, used, total, title, g_load, g_render, g_tiler, g_mem, t_cpu, t_gpu, t_hot, rd, wr;
     double rpm[4];
     int n_fans;
-    Series cpu_s, gpu_s, mem_s, disk_s;
 } S;
 
-static NSView *hud;          // the HUD, above the Metal view in the title's window
-static CAMetalLayer *picture; // the title's picture (its drawable size and aspect)
-static int corner;   // 0 top left, 1 top right, 2 bottom left, 3 bottom right
-static BOOL compact;
+static NSView *hud;
+static CAMetalLayer *picture;
+static int corner; // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
+static int mode;   // 0 horizontal bar (default), 1 minimal FPS pill, 2 detailed vertical HUD
 static unsigned ticks;
 
-static const CGFloat W = 380, PAD = 14, COMPACT_H = 140, FULL_H = 436;
+// ---- typography & palette ----
 
-static NSColor *rgb(double r, double g, double b, double a) { return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a]; }
-static NSColor *good(void) { return rgb(0.35, 0.90, 0.55, 1); }
-static NSColor *warn(void) { return rgb(1.00, 0.76, 0.28, 1); }
-static NSColor *bad(void) { return rgb(1.00, 0.38, 0.35, 1); }
-static NSColor *dim(void) { return rgb(1, 1, 1, 0.55); }
-static NSColor *fps_color(double fps) { return fps >= 55 ? good() : fps >= 28 ? warn() : bad(); }
-static NSColor *load_color(double p) { return p < 60 ? good() : p < 85 ? warn() : bad(); }
-static NSColor *temp_color(double t) { return t < 0 ? dim() : t < 70 ? good() : t < 90 ? warn() : bad(); }
+static NSColor *rgb(double r, double g, double b, double a) {
+    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+}
+static NSColor *c_good(void)   { return rgb(0.30, 0.93, 0.56, 1.0); }
+static NSColor *c_warn(void)   { return rgb(1.00, 0.78, 0.26, 1.0); }
+static NSColor *c_bad(void)    { return rgb(1.00, 0.36, 0.36, 1.0); }
+static NSColor *c_cyan(void)   { return rgb(0.42, 0.86, 1.00, 1.0); }
+static NSColor *c_white(void)  { return rgb(0.96, 0.97, 0.99, 0.96); }
+static NSColor *c_label(void)  { return rgb(0.74, 0.78, 0.84, 0.78); }
+static NSColor *c_dim(void)    { return rgb(0.66, 0.70, 0.76, 0.58); }
+static NSColor *fps_color(double fps)  { return fps >= 55 ? c_good() : fps >= 28 ? c_warn() : c_bad(); }
+static NSColor *temp_color(double t)   { return t < 0 ? c_dim() : t < 72 ? c_good() : t < 88 ? c_warn() : c_bad(); }
+static NSColor *mem_color(double pct)  { return pct < 80 ? c_white() : pct < 92 ? c_warn() : c_bad(); }
 
-static void text(NSString *s, CGFloat x, CGFloat y, CGFloat size, NSFontWeight weight, NSColor *color, BOOL right) {
-    NSDictionary *a = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:size weight:weight],
-                        NSForegroundColorAttributeName: color};
-    if (right) x -= [s sizeWithAttributes:a].width;
+static NSShadow *hud_shadow(void) {
+    static NSShadow *sh;
+    if (!sh) {
+        sh = [[NSShadow alloc] init];
+        sh.shadowColor = rgb(0, 0, 0, 0.85);
+        sh.shadowOffset = NSMakeSize(0, -0.5);
+        sh.shadowBlurRadius = 2.0;
+    }
+    return sh;
+}
+
+static NSDictionary *attrs(CGFloat size, NSFontWeight weight, NSColor *color) {
+    return @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:size weight:weight],
+        NSForegroundColorAttributeName: color,
+        NSShadowAttributeName: hud_shadow(),
+    };
+}
+
+static CGFloat draw_str(NSString *s, CGFloat x, CGFloat y, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSDictionary *a = attrs(size, weight, color);
     [s drawAtPoint:NSMakePoint(x, y) withAttributes:a];
+    return [s sizeWithAttributes:a].width;
 }
 
-static void rounded(NSRect r, CGFloat radius, NSColor *c) {
-    [c setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius] fill];
+static void draw_str_right(NSString *s, CGFloat right_x, CGFloat y, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSDictionary *a = attrs(size, weight, color);
+    CGFloat w = [s sizeWithAttributes:a].width;
+    [s drawAtPoint:NSMakePoint(right_x - w, y) withAttributes:a];
 }
 
-static void gauge(NSRect r, double fraction, NSColor *c) {
-    rounded(r, r.size.height / 2, rgb(1, 1, 1, 0.10));
-    if (fraction <= 0) return;
-    if (fraction > 1) fraction = 1;
-    NSRect f = r;
-    f.size.width = MAX(r.size.height, r.size.width * fraction);
-    rounded(f, r.size.height / 2, c);
+static NSString *fmt_fps(double fps) {
+    if (fps < 0.05) return @"0.0";
+    if (fps < 10.0) return [NSString stringWithFormat:@"%.1f", fps];
+    if (fps < 100.0) return [NSString stringWithFormat:@"%.1f", fps];
+    return [NSString stringWithFormat:@"%.0f", fps];
 }
 
-// A line of `n` values in `r`, 0..top, filled beneath.
-static void spark(NSRect r, const double *v, int n, double top, NSColor *c) {
-    if (n < 2 || top <= 0) return;
+static NSString *fmt_ms(double ms) {
+    if (ms < 0.05) return @"--";
+    if (ms >= 100.0) return [NSString stringWithFormat:@"%.0fms", ms];
+    return [NSString stringWithFormat:@"%.1fms", ms];
+}
+
+static void draw_backdrop(NSRect bounds, CGFloat radius, double alpha) {
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:radius yRadius:radius];
+    [rgb(0.03, 0.04, 0.06, alpha) setFill];
+    [bg fill];
+    [rgb(1.0, 1.0, 1.0, 0.14) setStroke];
+    bg.lineWidth = 0.75;
+    [bg stroke];
+}
+
+static void draw_vdiv(CGFloat x, CGFloat y0, CGFloat y1) {
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(x, y0)];
+    [p lineToPoint:NSMakePoint(x, y1)];
+    [rgb(1.0, 1.0, 1.0, 0.15) setStroke];
+    p.lineWidth = 0.75;
+    [p stroke];
+}
+
+static void draw_hdiv(CGFloat x0, CGFloat x1, CGFloat y) {
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(x0, y)];
+    [p lineToPoint:NSMakePoint(x1, y)];
+    [rgb(1.0, 1.0, 1.0, 0.10) setStroke];
+    p.lineWidth = 0.75;
+    [p stroke];
+}
+
+// Crisp frametime trace from `S.hist` (last `take` samples) inside `r`.
+static void draw_frametime_graph(NSRect r, int take, NSColor *color, BOOL refs) {
+    NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:r xRadius:3 yRadius:3];
+    [rgb(0, 0, 0, 0.28) setFill];
+    [box fill];
+    int n = S.hist_n < take ? S.hist_n : take;
+    int off = S.hist_n - n;
+    double top = 36.0;
+    for (int i = 0; i < n; i++) {
+        double v = S.hist[off + i];
+        if (v > top) top = v;
+    }
+    top = MIN(top * 1.15, 200.0);
+    if (top < 36.0) top = 36.0;
+
+    if (refs) {
+        CGFloat dash[] = {2.5, 2.5};
+        for (int k = 0; k < 2; k++) {
+            double ms = k ? 33.3 : 16.7;
+            if (ms > top * 0.92) continue;
+            CGFloat gy = NSMaxY(r) - r.size.height * (ms / top);
+            NSBezierPath *l = [NSBezierPath bezierPath];
+            [l moveToPoint:NSMakePoint(NSMinX(r) + 2, gy)];
+            [l lineToPoint:NSMakePoint(NSMaxX(r) - 22, gy)];
+            [l setLineDash:dash count:2 phase:0];
+            [rgb(1, 1, 1, 0.16) setStroke];
+            l.lineWidth = 0.75;
+            [l stroke];
+            draw_str_right(k ? @"30" : @"60", NSMaxX(r) - 3, gy - 5.5, 8.0, NSFontWeightMedium, c_dim());
+        }
+    }
+    if (n < 2) return;
+    NSRect plot = NSInsetRect(r, 2, 2);
+    if (refs) plot.size.width -= 20;
     NSBezierPath *line = [NSBezierPath bezierPath];
     for (int i = 0; i < n; i++) {
-        double x = NSMinX(r) + r.size.width * i / (n - 1);
-        double y = NSMaxY(r) - r.size.height * MIN(v[i] / top, 1.0);
-        if (i == 0) [line moveToPoint:NSMakePoint(x, y)]; else [line lineToPoint:NSMakePoint(x, y)];
+        double v = MIN((double)S.hist[off + i], top);
+        double x = NSMinX(plot) + plot.size.width * i / (n - 1);
+        double y = NSMaxY(plot) - plot.size.height * (v / top);
+        if (i == 0) [line moveToPoint:NSMakePoint(x, y)];
+        else [line lineToPoint:NSMakePoint(x, y)];
     }
     NSBezierPath *fill = [[line copy] autorelease];
-    [fill lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r))];
-    [fill lineToPoint:NSMakePoint(NSMinX(r), NSMaxY(r))];
+    [fill lineToPoint:NSMakePoint(NSMaxX(plot), NSMaxY(plot))];
+    [fill lineToPoint:NSMakePoint(NSMinX(plot), NSMaxY(plot))];
     [fill closePath];
-    [[c colorWithAlphaComponent:0.18] setFill];
+    [[color colorWithAlphaComponent:0.16] setFill];
     [fill fill];
-    [c setStroke];
-    line.lineWidth = 1.5;
+    [color setStroke];
+    line.lineWidth = 1.25;
     line.lineJoinStyle = NSLineJoinStyleRound;
     [line stroke];
 }
 
-static NSString *temp_text(double t) { return t < 0 ? @"--" : [NSString stringWithFormat:@"%.0f°C", t]; }
+// ---- Mode 0: Sleek Horizontal Gaming Bar (28 pt tall) ----
 
-// A section: its title, the figure on the right (and a temperature), a gauge, a history line.
-static CGFloat section(CGFloat y, NSString *title, NSString *figure, NSColor *color, double fraction, double temp_c,
-                       Series *history) {
-    text(title, PAD, y, 10, NSFontWeightSemibold, dim(), NO);
-    CGFloat right = W - PAD;
-    if (temp_c > -2) {
-        text(temp_text(temp_c), right, y - 1, 12, NSFontWeightSemibold, temp_color(temp_c), YES);
-        right -= 54;
+static CGFloat measure_str(NSString *s, CGFloat size, NSFontWeight weight) {
+    return [s sizeWithAttributes:attrs(size, weight, c_white())].width;
+}
+
+static CGSize hud_size_for_mode(int m, CGFloat max_w) {
+    if (m == 1) return NSMakeSize(198, 26);
+    if (m == 2) return NSMakeSize(228, 224);
+    // Measure exact horizontal bar width so there is zero empty padding on the right.
+    CalvadosFrames *f = &S.f;
+    CGFloat x = 10;
+    x += measure_str(@"D3DMetal", 10.5, NSFontWeightBold) + 6;
+    if (f->width > 0 && f->height > 0) {
+        x += measure_str([NSString stringWithFormat:@"%u×%u", f->width, f->height], 9.5, NSFontWeightMedium) + 8;
+    } else {
+        x += 4;
     }
-    text(figure, right, y - 2, 14, NSFontWeightBold, color, YES);
-    y += 20;
-    gauge(NSMakeRect(PAD, y, 200, 7), fraction, color);
-    if (history) {
-        double v[SERIES];
-        for (int i = 0; i < history->n; i++) v[i] = history->v[i];
-        spark(NSMakeRect(PAD + 214, y - 10, W - 2 * PAD - 214, 22), v, history->n, 100, color);
+    x += 9;
+    x += measure_str(fmt_fps(f->fps), 11.5, NSFontWeightHeavy) + 3;
+    x += measure_str(@"FPS", 9.0, NSFontWeightSemibold) + 8;
+    x += measure_str(@"1%", 9.0, NSFontWeightMedium) + 3;
+    x += measure_str(fmt_fps(f->low1_fps), 10.0, NSFontWeightSemibold) + 8;
+    x += measure_str(fmt_ms(f->frame_ms), 10.5, NSFontWeightSemibold) + 8;
+    x += 56 + 9 + 9;
+    x += measure_str(@"GPU", 9.0, NSFontWeightBold) + 4;
+    NSString *gl = S.g_load < 0 ? @"--" : [NSString stringWithFormat:@"%2.0f%%", S.g_load];
+    x += measure_str(gl, 10.5, NSFontWeightBold) + 5;
+    if (S.t_gpu > 0) x += measure_str([NSString stringWithFormat:@"%.0f°", S.t_gpu], 10.0, NSFontWeightSemibold) + 5;
+    if (S.g_mem > 0) x += measure_str([NSString stringWithFormat:@"%.1fG", S.g_mem], 9.5, NSFontWeightMedium) + 6;
+    x += 9;
+    x += measure_str(@"CPU", 9.0, NSFontWeightBold) + 4;
+    x += measure_str([NSString stringWithFormat:@"%2.0f%%", S.cpu], 10.5, NSFontWeightBold) + 5;
+    if (S.t_cpu > 0) x += measure_str([NSString stringWithFormat:@"%.0f°", S.t_cpu], 10.0, NSFontWeightSemibold) + 6;
+    x += 9;
+    x += measure_str(@"RAM", 9.0, NSFontWeightBold) + 4;
+    x += measure_str([NSString stringWithFormat:@"%.1f/%.0fG", S.title > 0.1 ? S.title : S.used, S.total], 10.0, NSFontWeightSemibold);
+    CGFloat want = ceil(x + 11);
+    if (max_w > 0 && want > max_w - 20) want = MAX(360, max_w - 20);
+    return NSMakeSize(want, 28);
+}
+
+static void draw_bar(NSRect b) {
+    draw_backdrop(b, 7, 0.62);
+    CalvadosFrames *f = &S.f;
+    NSColor *fc = fps_color(f->fps);
+    CGFloat x = 10, ty = 7, sm_y = 8;
+
+    // API + resolution
+    x += draw_str(@"D3DMetal", x, ty, 10.5, NSFontWeightBold, c_cyan()) + 6;
+    if (f->width > 0 && f->height > 0 && b.size.width >= 480) {
+        x += draw_str([NSString stringWithFormat:@"%u×%u", f->width, f->height], x, sm_y, 9.5, NSFontWeightMedium, c_dim()) + 8;
+    } else {
+        x += 4;
     }
-    return y + 18;
+    draw_vdiv(x, 6, b.size.height - 6);
+    x += 9;
+
+    // FPS + 1% low + frametime + micro-graph
+    x += draw_str(fmt_fps(f->fps), x, ty - 0.5, 11.5, NSFontWeightHeavy, fc) + 3;
+    x += draw_str(@"FPS", x, sm_y, 9.0, NSFontWeightSemibold, fc) + 8;
+    if (b.size.width >= 520) {
+        x += draw_str(@"1%", x, sm_y, 9.0, NSFontWeightMedium, c_dim()) + 3;
+        x += draw_str(fmt_fps(f->low1_fps), x, ty, 10.0, NSFontWeightSemibold, c_label()) + 8;
+    }
+    x += draw_str(fmt_ms(f->frame_ms), x, ty, 10.5, NSFontWeightSemibold, c_white()) + 8;
+    draw_frametime_graph(NSMakeRect(x, 5, 56, 18), 60, fc, NO);
+    x += 56 + 9;
+    draw_vdiv(x, 6, b.size.height - 6);
+    x += 9;
+
+    // GPU
+    x += draw_str(@"GPU", x, sm_y, 9.0, NSFontWeightBold, c_label()) + 4;
+    NSString *gl = S.g_load < 0 ? @"--" : [NSString stringWithFormat:@"%2.0f%%", S.g_load];
+    x += draw_str(gl, x, ty, 10.5, NSFontWeightBold, c_cyan()) + 5;
+    if (S.t_gpu > 0) {
+        x += draw_str([NSString stringWithFormat:@"%.0f°", S.t_gpu], x, ty, 10.0, NSFontWeightSemibold, temp_color(S.t_gpu)) + 5;
+    }
+    if (S.g_mem > 0 && b.size.width >= 540) {
+        x += draw_str([NSString stringWithFormat:@"%.1fG", S.g_mem], x, sm_y, 9.5, NSFontWeightMedium, c_label()) + 6;
+    }
+    if (x + 80 > b.size.width) return;
+    draw_vdiv(x, 6, b.size.height - 6);
+    x += 9;
+
+    // CPU
+    x += draw_str(@"CPU", x, sm_y, 9.0, NSFontWeightBold, c_label()) + 4;
+    x += draw_str([NSString stringWithFormat:@"%2.0f%%", S.cpu], x, ty, 10.5, NSFontWeightBold, c_white()) + 5;
+    if (S.t_cpu > 0) {
+        x += draw_str([NSString stringWithFormat:@"%.0f°", S.t_cpu], x, ty, 10.0, NSFontWeightSemibold, temp_color(S.t_cpu)) + 6;
+    }
+    if (x + 76 > b.size.width) return;
+    draw_vdiv(x, 6, b.size.height - 6);
+    x += 9;
+
+    // RAM (title / total)
+    double pct = S.total > 0 ? 100.0 * S.used / S.total : 0;
+    x += draw_str(@"RAM", x, sm_y, 9.0, NSFontWeightBold, c_label()) + 4;
+    draw_str([NSString stringWithFormat:@"%.1f/%.0fG", S.title > 0.1 ? S.title : S.used, S.total],
+             x, ty, 10.0, NSFontWeightSemibold, mem_color(pct));
+}
+
+// ---- Mode 1: Minimal FPS Pill (26 pt tall) ----
+
+static void draw_minimal(NSRect b) {
+    draw_backdrop(b, 7, 0.58);
+    CalvadosFrames *f = &S.f;
+    NSColor *fc = fps_color(f->fps);
+    CGFloat x = 10;
+    x += draw_str(fmt_fps(f->fps), x, 5.5, 12.0, NSFontWeightHeavy, fc) + 3;
+    x += draw_str(@"FPS", x, 7.5, 9.0, NSFontWeightBold, fc) + 8;
+    x += draw_str(fmt_ms(f->frame_ms), x, 6.5, 10.5, NSFontWeightSemibold, c_white()) + 8;
+    CGFloat gw = b.size.width - x - 8;
+    if (gw >= 30) {
+        draw_frametime_graph(NSMakeRect(x, 5, gw, 16), 50, fc, NO);
+    }
+}
+
+// ---- Mode 2: Detailed Vertical Gaming HUD (228 x 224) ----
+
+static void draw_row(CGFloat y, CGFloat w, NSString *label, NSString *val, NSColor *val_color) {
+    draw_str(label, 10, y, 9.5, NSFontWeightBold, c_label());
+    draw_str_right(val, w - 10, y, 10.0, NSFontWeightSemibold, val_color);
+}
+
+static void draw_detailed(NSRect b) {
+    draw_backdrop(b, 9, 0.64);
+    CGFloat w = b.size.width;
+    CalvadosFrames *f = &S.f;
+    NSColor *fc = fps_color(f->fps);
+
+    // Header: API + Resolution
+    draw_str(@"D3DMetal", 10, 7, 10.0, NSFontWeightBold, c_cyan());
+    draw_str_right([NSString stringWithFormat:@"%u×%u", f->width, f->height], w - 10, 7.5, 9.5, NSFontWeightMedium, c_dim());
+    draw_hdiv(10, w - 10, 23);
+
+    // FPS hero + frametime
+    CGFloat fx = 10;
+    fx += draw_str(fmt_fps(f->fps), fx, 27, 22.0, NSFontWeightHeavy, fc) + 4;
+    draw_str(@"FPS", fx, 37, 9.5, NSFontWeightBold, fc);
+    draw_str_right(fmt_ms(f->frame_ms), w - 10, 29, 12.0, NSFontWeightBold, c_white());
+    draw_str_right([NSString stringWithFormat:@"1%% %@ · max %@", fmt_fps(f->low1_fps), fmt_ms(f->worst_ms)],
+                   w - 10, 44, 8.8, NSFontWeightMedium, c_dim());
+
+    // Compact frametime graph
+    draw_frametime_graph(NSMakeRect(10, 58, w - 20, 42), 120, fc, YES);
+    draw_hdiv(10, w - 10, 107);
+
+    // Hardware rows (clean aligned tabular values)
+    CGFloat y = 113;
+    NSString *gpu_s = [NSString stringWithFormat:@"%2.0f%%  %@  %.1fG",
+                       MAX(S.g_load, 0),
+                       S.t_gpu > 0 ? [NSString stringWithFormat:@"%.0f°C", S.t_gpu] : @"--",
+                       MAX(S.g_mem, 0)];
+    draw_row(y, w, @"GPU", gpu_s, c_cyan()); y += 15;
+    draw_row(y, w, @"  R/T", [NSString stringWithFormat:@"%.0f%% / %.0f%%", MAX(S.g_render, 0), MAX(S.g_tiler, 0)], c_dim()); y += 16;
+
+    NSString *cpu_s = [NSString stringWithFormat:@"%2.0f%%  %@",
+                       S.cpu,
+                       S.t_cpu > 0 ? [NSString stringWithFormat:@"%.0f°C", S.t_cpu] : @"--"];
+    draw_row(y, w, @"CPU", cpu_s, temp_color(S.t_cpu)); y += 16;
+
+    double pct = S.total > 0 ? 100.0 * S.used / S.total : 0;
+    NSString *mem_s = [NSString stringWithFormat:@"%.1fG  (%.1f/%.0fG)", S.title, S.used, S.total];
+    draw_row(y, w, @"RAM", mem_s, mem_color(pct)); y += 16;
+
+    NSString *fan_s = S.n_fans > 0 ? [NSString stringWithFormat:@"%.0f rpm", S.rpm[0]] : @"0 rpm";
+    NSString *hot_s = S.t_hot > 0 ? [NSString stringWithFormat:@"%.0f°C", S.t_hot] : @"--";
+    draw_row(y, w, @"FAN", [NSString stringWithFormat:@"%@  hot %@", fan_s, hot_s], temp_color(S.t_hot)); y += 16;
+
+    draw_row(y, w, @"DISK", [NSString stringWithFormat:@"↓%.1f  ↑%.1f MB/s", S.rd, S.wr], c_white()); y += 16;
+
+    draw_row(y, w, @"FRM", [NSString stringWithFormat:@"%llu  (gen %llu)", f->frames, f->generated], c_dim());
 }
 
 static void draw_hud(NSRect bounds) {
-    // The card: dark, rounded, a hairline edge (readable over bright and dark scenes alike).
-    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:14 yRadius:14];
-    [rgb(0.06, 0.07, 0.09, 0.78) setFill];
-    [card fill];
-    [rgb(1, 1, 1, 0.12) setStroke];
-    card.lineWidth = 1;
-    [card stroke];
-    CalvadosFrames *f = &S.f;
-    NSColor *fc = fps_color(f->fps);
-    // Frames.
-    text([NSString stringWithFormat:@"%.0f", f->fps], PAD, 6, 38, NSFontWeightHeavy, fc, NO);
-    text(@"FPS", PAD + 4 + (f->fps >= 100 ? 70 : f->fps >= 10 ? 48 : 26), 30, 11, NSFontWeightBold, fc, NO);
-    text([NSString stringWithFormat:@"%.1f ms", f->frame_ms], W - PAD, 12, 15, NSFontWeightBold, rgb(1, 1, 1, 0.92), YES);
-    text([NSString stringWithFormat:@"worst %.1f ms", f->worst_ms], W - PAD, 32, 11, NSFontWeightMedium, dim(), YES);
-    text([NSString stringWithFormat:@"%u×%u   %llu real · %llu generated · %llu total", f->width, f->height,
-          f->frames - f->generated, f->generated, f->frames], PAD, 52, 10, NSFontWeightMedium, dim(), NO);
-    // Frame-time graph, 60 and 30 fps marked.
-    NSRect g = NSMakeRect(PAD, 70, W - 2 * PAD, 58);
-    rounded(g, 8, rgb(0, 0, 0, 0.28));
-    double top = 50;
-    for (int i = 0; i < S.hist_n; i++) top = MAX(top, MIN(S.hist[i] * 1.15, 150.0));
-    for (int k = 0; k < 2; k++) {
-        double ms = k ? 33.3 : 16.7;
-        CGFloat y = NSMaxY(g) - g.size.height * ms / top;
-        NSBezierPath *l = [NSBezierPath bezierPath];
-        [l moveToPoint:NSMakePoint(NSMinX(g) + 4, y)];
-        [l lineToPoint:NSMakePoint(NSMaxX(g) - 24, y)];
-        CGFloat dash[] = {3, 3};
-        [l setLineDash:dash count:2 phase:0];
-        [rgb(1, 1, 1, 0.22) setStroke];
-        [l stroke];
-        text(k ? @"30" : @"60", NSMaxX(g) - 4, y - 7, 9, NSFontWeightMedium, rgb(1, 1, 1, 0.45), YES);
-    }
-    double v[240];
-    for (int i = 0; i < S.hist_n; i++) v[i] = S.hist[i];
-    NSRect plot = NSInsetRect(g, 2, 4);
-    plot.size.width -= 22; // the 60/30 labels' gutter
-    spark(plot, v, S.hist_n, top, fc);
-    if (compact) return;
-
-    CGFloat y = 142;
-    y = section(y, @"CPU", [NSString stringWithFormat:@"%.0f%%", S.cpu], load_color(S.cpu), S.cpu / 100, S.t_cpu, &S.cpu_s);
-    // Per-core bars.
-    if (S.n_cores > 0) {
-        CGFloat gap = 3, bw = (W - 2 * PAD - gap * (S.n_cores - 1)) / S.n_cores, h = 26;
-        for (int i = 0; i < S.n_cores; i++) {
-            NSRect b = NSMakeRect(PAD + i * (bw + gap), y, bw, h);
-            rounded(b, 2, rgb(1, 1, 1, 0.08));
-            double p = S.cores[i] / 100;
-            NSRect fill = NSMakeRect(b.origin.x, NSMaxY(b) - h * p, bw, h * p);
-            if (p > 0.01) rounded(fill, 2, load_color(S.cores[i]));
-        }
-        y += h + 12;
-    }
-    NSString *gpu_figure = S.g_load < 0 ? @"--" : [NSString stringWithFormat:@"%.0f%%", S.g_load];
-    y = section(y, @"GPU", gpu_figure, load_color(S.g_load), S.g_load / 100, S.t_gpu, &S.gpu_s);
-    text([NSString stringWithFormat:@"renderer %.0f%%  ·  tiler %.0f%%  ·  %.1f GB in use", MAX(S.g_render, 0),
-          MAX(S.g_tiler, 0), MAX(S.g_mem, 0)], PAD, y - 6, 10, NSFontWeightMedium, dim(), NO);
-    y += 14;
-    double mem = S.total > 0 ? 100 * S.used / S.total : 0;
-    y = section(y, @"UNIFIED MEMORY", [NSString stringWithFormat:@"%.1f / %.0f GB", S.used, S.total], load_color(mem),
-                mem / 100, -9, &S.mem_s);
-    text([NSString stringWithFormat:@"title %.1f GB  ·  GPU %.1f GB", S.title, MAX(S.g_mem, 0)], PAD, y - 6, 10,
-         NSFontWeightMedium, dim(), NO);
-    y += 18;
-    // System: fans, the hottest sensor, storage.
-    text(@"SYSTEM", PAD, y, 10, NSFontWeightSemibold, dim(), NO);
-    y += 16;
-    NSMutableString *fan = [NSMutableString string];
-    if (S.n_fans == 0) [fan appendString:@"no fan"];
-    for (int i = 0; i < S.n_fans; i++) [fan appendFormat:@"%@%.0f rpm", i ? @"  " : @"", S.rpm[i]];
-    text([NSString stringWithFormat:@"fan %@", fan], PAD, y, 12, NSFontWeightMedium, rgb(1, 1, 1, 0.9), NO);
-    text([NSString stringWithFormat:@"hottest %@", temp_text(S.t_hot)], W - PAD, y, 12, NSFontWeightMedium,
-         temp_color(S.t_hot), YES);
-    y += 18;
-    text([NSString stringWithFormat:@"disk ↓ %.1f MB/s   ↑ %.1f MB/s", S.rd, S.wr], PAD, y, 12, NSFontWeightMedium,
-         rgb(1, 1, 1, 0.9), NO);
-    double dv[SERIES];
-    double dtop = 10;
-    for (int i = 0; i < S.disk_s.n; i++) { dv[i] = S.disk_s.v[i]; dtop = MAX(dtop, dv[i] * 1.2); }
-    spark(NSMakeRect(PAD + 230, y - 2, W - 2 * PAD - 230, 16), dv, S.disk_s.n, dtop, rgb(0.45, 0.75, 1, 1));
-    y += 24;
-    text(@"F12 or ⌃⌥O hide  ·  ⇧F12 / ⌃⌥P move  ·  ⌥F12 / ⌃⌥M compact", PAD, y, 9, NSFontWeightMedium,
-         rgb(1, 1, 1, 0.38), NO);
+    if (mode == 1) draw_minimal(bounds);
+    else if (mode == 2) draw_detailed(bounds);
+    else draw_bar(bounds);
 }
 
 @interface CalvadosHUD : NSView
@@ -439,24 +591,17 @@ static void gather(BOOL system) {
     calvados_overlay_frames(&S.f);
     S.hist_n = (int)calvados_overlay_history(S.hist, 240);
     if (!system) return;
-    S.n_cores = cpu_loads(S.cores, 64, &S.cpu);
+    cpu_loads(NULL, 64, &S.cpu);
     memory(&S.used, &S.total, &S.title);
     gpu(&S.g_load, &S.g_render, &S.g_tiler, &S.g_mem);
     temperatures(&S.t_cpu, &S.t_gpu, &S.t_hot);
     S.n_fans = fans(S.rpm, 4);
     storage(&S.rd, &S.wr);
-    push(&S.cpu_s, S.cpu);
-    push(&S.gpu_s, MAX(S.g_load, 0));
-    push(&S.mem_s, S.total > 0 ? 100 * S.used / S.total : 0);
-    push(&S.disk_s, S.rd + S.wr);
 }
 
 static void place(void) {
     NSView *parent = hud.superview;
     if (!parent) return;
-    CGFloat h = compact ? COMPACT_H : FULL_H;
-    // The picture's rectangle in the window (the layer keeps the frames' aspect: bars where
-    // the window's differs), the HUD at its corner.
     NSRect b = parent.bounds, pic = b;
     CGSize d = picture ? picture.drawableSize : CGSizeZero;
     if (d.width > 0 && d.height > 0 && b.size.width > 0 && b.size.height > 0) {
@@ -464,10 +609,11 @@ static void place(void) {
         pic.size = NSMakeSize(d.width * k, d.height * k);
         pic.origin = NSMakePoint(NSMidX(b) - pic.size.width / 2, NSMidY(b) - pic.size.height / 2);
     }
-    CGFloat m = 12;
-    CGFloat x = (corner & 1) ? NSMaxX(pic) - W - m : NSMinX(pic) + m;
-    CGFloat y = (corner & 2) ? NSMinY(pic) + m : NSMaxY(pic) - m - h;
-    hud.frame = NSMakeRect(x, y, W, h);
+    CGSize sz = hud_size_for_mode(mode, pic.size.width);
+    CGFloat m = 10;
+    CGFloat x = (corner & 1) ? NSMaxX(pic) - sz.width - m : NSMinX(pic) + m;
+    CGFloat y = (corner & 2) ? NSMinY(pic) + m : NSMaxY(pic) - m - sz.height;
+    hud.frame = NSMakeRect(x, y, sz.width, sz.height);
 }
 
 static void tick(void) {
@@ -482,11 +628,13 @@ void calvados_overlay_attach(NSWindow *window) {
     if (hud) return;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     corner = (int)[d integerForKey:@"CalvadosOverlayCorner"] & 3;
-    compact = [d boolForKey:@"CalvadosOverlayCompact"];
+    mode = (int)[d integerForKey:@"CalvadosOverlayMode"];
+    if (mode < 0 || mode > 2) mode = 0;
     NSView *container = window.contentView;
     for (NSView *v in container.subviews)
         if ([v.layer isKindOfClass:[CAMetalLayer class]]) picture = (CAMetalLayer *)v.layer;
-    hud = [[CalvadosHUD alloc] initWithFrame:NSMakeRect(0, 0, W, FULL_H)];
+    CGSize sz = hud_size_for_mode(mode, container.bounds.size.width);
+    hud = [[CalvadosHUD alloc] initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
     hud.wantsLayer = YES;
     [container addSubview:hud positioned:NSWindowAbove relativeTo:nil];
     const char *on = getenv("CALVADOS_OVERLAY");
@@ -517,16 +665,16 @@ void calvados_overlay_toggle(void) {
     }
 }
 
-// Main thread: the HUD to the next corner of the picture (remembered).
+// Main thread: moves the HUD to the next corner of the picture (remembered).
 void calvados_overlay_next_corner(void) {
     corner = (corner + 1) & 3;
     [[NSUserDefaults standardUserDefaults] setInteger:corner forKey:@"CalvadosOverlayCorner"];
     if (hud) place();
 }
 
-// Main thread: compact (frames and graph) or full (remembered).
+// Main thread: cycles HUD modes: Horizontal Bar -> Minimal FPS -> Detailed HUD (remembered).
 void calvados_overlay_toggle_compact(void) {
-    compact = !compact;
-    [[NSUserDefaults standardUserDefaults] setBool:compact forKey:@"CalvadosOverlayCompact"];
+    mode = (mode + 1) % 3;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"CalvadosOverlayMode"];
     if (hud) { place(); [hud setNeedsDisplay:YES]; }
 }

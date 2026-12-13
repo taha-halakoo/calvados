@@ -1,15 +1,16 @@
 //! The frame figures of the performance overlay (`overlay.m`): presents counted at each
 //! present of the title's swap chain (`crate::progress::watch_gpu` hooks larp-gpu's).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
-/// The last frame times in milliseconds (the overlay's graph), oldest first.
-static HISTORY: Mutex<std::collections::VecDeque<f32>> = Mutex::new(std::collections::VecDeque::new());
+/// The last frame times in milliseconds (for the frametime graph & 1% low), oldest first.
+static HISTORY: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 const HISTORY_LEN: usize = 240;
-/// Present times of the last second.
+/// Present timestamps over the last 10 seconds (always keeping the last 2 so sub-1 FPS works).
 static RECENT: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
 /// A present of the title's (from larp-gpu's present hook).
@@ -18,21 +19,34 @@ pub fn presented() {
     let now = Instant::now();
     let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(last) = r.last() {
+        let dt_ms = now.duration_since(*last).as_secs_f32() * 1000.0;
         let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         if h.len() == HISTORY_LEN {
             h.pop_front();
         }
-        h.push_back(now.duration_since(*last).as_secs_f32() * 1000.0);
+        h.push_back(dt_ms);
     }
     r.push(now);
-    let keep = r.iter().position(|t| now.duration_since(*t).as_secs_f64() <= 1.0).unwrap_or(r.len());
-    r.drain(..keep);
+    // Keep up to 10 s of timestamps, always retaining at least the last 2 presents so
+    // slow frames (0.2–0.9 FPS) still report exact frame time and FPS instead of 0.0 ms.
+    if r.len() > 2 {
+        let keep = r
+            .iter()
+            .position(|t| now.duration_since(*t).as_secs_f64() <= 10.0)
+            .unwrap_or(r.len().saturating_sub(2))
+            .min(r.len().saturating_sub(2));
+        if keep > 0 {
+            r.drain(..keep);
+        }
+    }
 }
 
 #[repr(C)]
 pub struct Frames {
     fps: f64,
+    low1_fps: f64,
     frame_ms: f64,
+    last_ms: f64,
     worst_ms: f64,
     frames: u64,
     generated: u64,
@@ -40,23 +54,82 @@ pub struct Frames {
     height: u32,
 }
 
-/// The overlay's frame figures: presents over the last half second, mean and longest gap.
+/// Computes `(fps, low1_fps, avg_ms, last_ms, worst_ms)` from recent present timestamps
+/// and frame-time history. Smooth and continuous across both 60+ FPS and sub-1 FPS stalls.
+fn compute_metrics(recent: &[Instant], history: &VecDeque<f32>, now: Instant) -> (f64, f64, f64, f64, f64) {
+    let last_ms = history.back().copied().map(f64::from).unwrap_or(0.0);
+    let since_last_ms = recent.last().map(|t| now.duration_since(*t).as_secs_f64() * 1000.0).unwrap_or(0.0);
+
+    // Prefer gaps inside the last 1.0 s for snappy average FPS; fall back to the most recent
+    // recorded gap when frame intervals exceed 1.0 s (sub-1 FPS).
+    let mut sum_ms = 0.0f64;
+    let mut count = 0usize;
+    for w in recent.windows(2) {
+        if now.duration_since(w[1]).as_secs_f64() <= 1.0 {
+            sum_ms += w[1].duration_since(w[0]).as_secs_f64() * 1000.0;
+            count += 1;
+        }
+    }
+    let avg_ms = if count > 0 {
+        sum_ms / count as f64
+    } else if last_ms > 0.0 {
+        last_ms
+    } else {
+        since_last_ms
+    };
+
+    // If the in-flight frame is already noticeably longer than our recent average, reflect
+    // the live stall rather than freezing at an outdated FPS.
+    let live_ms = if avg_ms > 0.0 && since_last_ms > avg_ms.max(500.0) * 1.25 {
+        since_last_ms
+    } else {
+        avg_ms
+    };
+    let fps = if live_ms > 0.0 { 1000.0 / live_ms } else { 0.0 };
+
+    // 1% low FPS and worst frame time from the last 120 recorded frame times.
+    let tail_n = history.len().min(120);
+    let (low1_fps, worst_ms) = if tail_n > 0 {
+        let mut sorted: Vec<f64> = history.iter().skip(history.len() - tail_n).map(|&v| f64::from(v)).collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p99_idx = ((tail_n * 99) / 100).min(tail_n - 1);
+        let p99_ms = sorted[p99_idx].max(live_ms);
+        let worst = sorted[tail_n - 1].max(live_ms);
+        let low1 = if p99_ms > 0.0 { 1000.0 / p99_ms } else { 0.0 };
+        (low1, worst)
+    } else {
+        (fps, live_ms)
+    };
+
+    (fps, low1_fps, live_ms, if last_ms > 0.0 { last_ms } else { live_ms }, worst_ms)
+}
+
+/// The overlay's frame figures: continuous FPS, 1% low FPS, average/last/worst frame time.
 #[unsafe(no_mangle)]
 pub extern "C" fn calvados_overlay_frames(out: *mut Frames) {
     let now = Instant::now();
     let r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let half: Vec<&Instant> = r.iter().filter(|t| now.duration_since(**t).as_secs_f64() <= 0.5).collect();
-    let fps = half.len() as f64 * 2.0;
-    let gaps: Vec<f64> = r.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f64() * 1000.0).collect();
-    let frame_ms = if gaps.is_empty() { 0.0 } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
-    let worst_ms = gaps.iter().copied().fold(0.0, f64::max);
+    let h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let (fps, low1_fps, frame_ms, last_ms, worst_ms) = compute_metrics(&r, &h, now);
+    drop(h);
+    drop(r);
     let (width, height) = super::output_size();
     if out.is_null() {
         return;
     }
     // SAFETY: the overlay's out struct.
     unsafe {
-        out.write(Frames { fps, frame_ms, worst_ms, frames: FRAMES.load(Ordering::Relaxed), generated: 0, width, height });
+        out.write(Frames {
+            fps,
+            low1_fps,
+            frame_ms,
+            last_ms,
+            worst_ms,
+            frames: FRAMES.load(Ordering::Relaxed),
+            generated: 0,
+            width,
+            height,
+        });
     }
 }
 
@@ -71,4 +144,42 @@ pub extern "C" fn calvados_overlay_history(out: *mut f32, most: u32) -> u32 {
         unsafe { out.add(i).write(*v) };
     }
     n as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn metrics_accurate_at_60fps_and_sub_1fps() {
+        let base = Instant::now();
+        // 60 FPS with one 50 ms hitch.
+        let mut recent = Vec::new();
+        let mut hist = VecDeque::new();
+        let mut t = base;
+        recent.push(t);
+        for i in 0..60 {
+            let ms = if i == 30 { 50.0 } else { 16.6667 };
+            t += Duration::from_secs_f64(ms / 1000.0);
+            recent.push(t);
+            hist.push_back(ms as f32);
+        }
+        let (fps, low1, avg_ms, _last_ms, worst_ms) = compute_metrics(&recent, &hist, t + Duration::from_millis(5));
+        assert!(fps > 55.0 && fps < 61.0, "fps={fps}");
+        assert!(low1 > 18.0 && low1 < 22.0, "low1={low1}");
+        assert!(avg_ms > 16.0 && avg_ms < 18.0, "avg_ms={avg_ms}");
+        assert!((worst_ms - 50.0).abs() < 0.2, "worst_ms={worst_ms}");
+
+        // Sub-1 FPS (0.4 FPS = 2500 ms/frame): must never collapse to 0.0 ms.
+        let slow_recent = vec![base, base + Duration::from_millis(2500)];
+        let slow_hist: VecDeque<f32> = [2500.0f32].into_iter().collect();
+        let (sfps, slow1, savg, slast, sworst) =
+            compute_metrics(&slow_recent, &slow_hist, base + Duration::from_millis(2700));
+        assert!((sfps - 0.4).abs() < 0.02, "sfps={sfps}");
+        assert!((slow1 - 0.4).abs() < 0.02, "slow1={slow1}");
+        assert!((savg - 2500.0).abs() < 1.0, "savg={savg}");
+        assert!((slast - 2500.0).abs() < 1.0, "slast={slast}");
+        assert!((sworst - 2500.0).abs() < 1.0, "sworst={sworst}");
+    }
 }
