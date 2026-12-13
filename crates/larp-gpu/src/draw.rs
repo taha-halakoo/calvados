@@ -4881,7 +4881,7 @@ impl State {
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -4903,11 +4903,10 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
+            crate::pipeline::note_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
-            }
+            self.list_dropped_roots([x, y, z]);
             return;
         };
         if !p.compute {
@@ -5790,6 +5789,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+            #[cfg(all(target_os = "macos", not(feature = "diagnostics")))]
+            crate::pipeline::note_drop(self.pipeline as This);
         }
     }
 
@@ -7559,6 +7560,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+            #[cfg(all(target_os = "macos", not(feature = "diagnostics")))]
+            crate::pipeline::note_drop(self.pipeline as This);
         }
     }
 
@@ -7739,6 +7742,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+            #[cfg(all(target_os = "macos", not(feature = "diagnostics")))]
+            crate::pipeline::note_drop(self.pipeline as This);
         }
     }
 }
@@ -7759,7 +7764,7 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
@@ -7779,7 +7784,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };

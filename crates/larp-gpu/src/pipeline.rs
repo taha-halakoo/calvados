@@ -844,8 +844,8 @@ pub(crate) fn host_counts() -> [u64; 4] {
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// (diagnostics; on macOS too, for the frame line's reasons).
+#[cfg(any(feature = "diagnostics", target_os = "macos"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -888,8 +888,8 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// for want of a host pipeline (diagnostics; on macOS too).
+#[cfg(any(feature = "diagnostics", target_os = "macos"))]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
@@ -899,6 +899,7 @@ pub(crate) fn note_drop(this: This) {
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| {
                 let why = make::missing(&p.host);
+                #[cfg(feature = "diagnostics")]
                 if why.as_deref() == Some("being made") {
                     make::note_dropped(&p.host);
                 }
@@ -910,16 +911,19 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// Counts a draw or dispatch dropped for `why` (diagnostics; on macOS too).
+#[cfg(any(feature = "diagnostics", target_os = "macos"))]
 pub(crate) fn note_why(why: String) {
     note_why_of(std::ptr::null_mut(), why);
 }
 
 /// [`note_why`] for a draw or dispatch of `this`: its listing line names
 /// the pipeline's programs (and whether they are the structure builder's).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", target_os = "macos"))]
 pub(crate) fn note_why_of(this: This, why: String) {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = this;
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || {
         let mut line = format!("DROPPED {why}");
         if !this.is_null() {
@@ -938,8 +942,8 @@ pub(crate) fn note_why_of(this: This, why: String) {
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// The drops counted since the last call, most first (diagnostics; on macOS too).
+#[cfg(any(feature = "diagnostics", target_os = "macos"))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();

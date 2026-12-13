@@ -14456,13 +14456,19 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", target_os = "macos"))]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            // On macOS without the diagnostics feature: why draws find no host pipeline
+            // (a shader that does not translate, or the host refused the pipeline).
+            #[cfg(all(target_os = "macos", not(feature = "diagnostics")))]
+            for (why, n) in drops.iter().take(12) {
+                tracing::info!("draws dropped without a host pipeline: {:.1} a frame, {why}", *n as f64 / frames);
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
