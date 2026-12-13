@@ -68,6 +68,14 @@ fn main() -> Result<()> {
         Some("--convert-check-test") => std::process::exit(gpu::convert_check::self_test(&args[2..])),
         _ => {}
     }
+    // D3DMetal reports on stdout through C's stdio, which holds a pipe's output (`| tee`) in
+    // 4 KiB blocks: its messages came out minutes late, the last only at exit. A line at a
+    // time, like a terminal.
+    unsafe extern "C" {
+        static __stdoutp: *mut libc::FILE;
+    }
+    // SAFETY: the process's stdout stream, before anything writes to it.
+    unsafe { libc::setvbuf(__stdoutp, std::ptr::null_mut(), libc::_IOLBF, 0) };
     // First, before any library maps memory there: the title's 32-bit address space.
     host::low::reserve();
     let path = std::env::args().nth(1).context("usage: calvados <title.exe>")?;
@@ -129,6 +137,7 @@ fn main() -> Result<()> {
     gpu::init(|| {
         eprintln!("calvados: window closed");
         host::ucrt::flush_all();
+        progress::panel("the window closed (stopped by hand)");
     });
     std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
         thread::enter();

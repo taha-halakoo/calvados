@@ -189,3 +189,14 @@ from `cd89dd6` on).
   global tables, descriptor tables"; full suite 17 passed; import check.
 - Open: the user's next run. Then the D3DMetal no-op pipelines (vertex/pixel linking,
   mesh size, geometry stages).
+
+## 2026-12-13 (night, later still), Claude Code (Opus)
+
+- The user: each run "gets stuck" on D3DMetal's "marking PSO(n) as no-op" lines and never
+  shows the progress panel. Found: the lines are not a loop at the end. D3DMetal prints on
+  stdout through C stdio, which buffers a pipe (`| tee`) in 4 KiB blocks, so they come
+  out late and the last block only at exit (57 after "window closed"; all pipelines were
+  made 3 minutes earlier). The panel printed only when a run stopped by itself.
+- Done (`main.rs`): stdout line-buffered (`setvbuf(__stdoutp, _IOLBF)`) for the run (not
+  for the convert-check helper); the progress panel is printed when the window closes.
+- Checked: build, full suite 17 passed, import check, `--convert-check-test`, load-only.
