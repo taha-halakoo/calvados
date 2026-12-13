@@ -365,3 +365,15 @@ from `cd89dd6` on).
   `~/Games/calvados/d3dmetal-noops.log`, with a summary line every 10 s.
 - Checked: build, suite 17, load-only output intact.
 
+
+## 2026-12-13 (evening, 17:00), Claude Code (Opus)
+
+- The user: stop hiding XPC lines, fix them. The no-op line filter is opt-in now
+  (`CALVADOS_D3DMETAL_LOG=summary`); DirectStorage counts print with `kill -USR1`.
+- XPC (7 crashers, offline): combining variants does not help the last 3 (`LARP_SHADER_OPT=0`
+  mesh with an all-outputs or o0 pixel shader still crash). Apple's libLLVM is in the sealed
+  system cache, so its crash frames cannot be named here. What works so far: a pixel shader
+  that reads every mesh output (4/7; Metal then prunes nothing), a pixel shader that reads
+  none (5/7, not usable). Next: the pipeline-level fix (larp-gpu gives D3DMetal mesh shaders
+  pruned to what the pixel shader reads, or the pixel shader reads all outputs to no effect),
+  measured on all 9,050 mesh pairs with `spikes/mesh_pipeline.m`.
