@@ -220,3 +220,18 @@ from `cd89dd6` on).
   "convert check 4" so the next run asks again for every pipeline.
 - Checked: build, full suite 17 passed, import check, detour test, a saved `.msg` replayed.
 - Open: the user's next run fills `rejected/`; then replay offline and fix.
+
+## 2026-12-13 (morning), Claude Code (Opus)
+
+- Run of ~10:20 kept D3DMetal's rejected pipelines (40 link, 40 compile, 40 stage, 12 mesh
+  size, 15 XPC, 1 other). Their signatures and PSV0 agree, each shader converts alone with
+  the right names, yet the link errors name inputs the pair does not have.
+- Found: D3DMetal caches converted shaders by the container's `HASH` part, which
+  larp-shader wrote as zeros for every shader. Replays: empty cache (new program name) ->
+  made; filled cache with a unique hash patched in -> made; with zero hash -> no-op.
+- Done: `emit/shader.rs` `finish` writes an MD5 of the parts into HASH; new test
+  `every_shader_carries_its_own_hash`. larp-shader lib 147 passed; calvados suite 17
+  passed; import check ok.
+- Still open: mesh size over 32768 (12) and XPC drop-outs (~15) fail with a unique hash too.
+- The old D3DMetal caches (`$(getconf DARWIN_USER_CACHE_DIR)d3dm/calvados*`, ~2.8 GB)
+  hold the zero-hash conversions; new hashes never hit them, so they are only stale space.

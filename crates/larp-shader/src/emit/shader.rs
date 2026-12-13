@@ -1267,8 +1267,24 @@ impl Shader {
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
         });
-        let hash = [0u8; 20];
         let psg1 = program_signature(&self.prims, false);
+        // The shader's own hash (flags, then 16 bytes), as DXC writes it.
+        // D3DMetal names shaders by it in its caches, in memory and on disk
+        // (~/Library/Caches/d3dm/<program>/shaders.cache): with every shader's
+        // hash zero, a pipeline gets another shader's conversion (fragment
+        // inputs "not written by the vertex shader", "Shader stage 2 does not
+        // match expected stage 5", functions that fail to compile).
+        let hash = {
+            let mut all = Vec::with_capacity(
+                dxil.len() + psv0.len() + isg1.len() + osg1.len() + psg1.len() + 4,
+            );
+            for part in [&sfi0[..], &isg1, &osg1, &psg1, &psv0, &dxil] {
+                all.extend_from_slice(part);
+            }
+            let mut h = [0u8; 20];
+            h[4..].copy_from_slice(&container::hash(&all));
+            h
+        };
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {
@@ -1406,8 +1422,12 @@ mod tests {
     }
 
     fn build_shader(use_fast: bool) -> Vec<u8> {
+        build_shader_with(use_fast, 64)
+    }
+
+    fn build_shader_with(use_fast: bool, threads: u32) -> Vec<u8> {
         let mut s = Shader::new(false);
-        s.threads = Some([64, 1, 1]);
+        s.threads = Some([threads, 1, 1]);
         let b = s.entry;
         let h_srv = s.root_srv_handle(0);
         let h_uav = s.root_uav_handle(1);
@@ -1447,6 +1467,27 @@ mod tests {
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
+    }
+
+    /// The container's HASH part (flags, then the 16-byte shader hash).
+    fn hash_part(c: &[u8]) -> [u8; 20] {
+        let word = |at: usize| u32::from_le_bytes(c[at..at + 4].try_into().unwrap()) as usize;
+        (0..word(28))
+            .map(|i| word(32 + 4 * i))
+            .find(|&o| &c[o..o + 4] == b"HASH")
+            .map(|o| c[o + 8..o + 28].try_into().unwrap())
+            .expect("a HASH part")
+    }
+
+    /// D3DMetal names shaders by this hash in its caches: it must be set and
+    /// differ between shaders.
+    #[test]
+    fn every_shader_carries_its_own_hash() {
+        let a = hash_part(&build_shader_with(true, 64));
+        let b = hash_part(&build_shader_with(true, 32));
+        assert_ne!(a[4..], [0u8; 16]);
+        assert_ne!(a, b);
+        assert_eq!(a, hash_part(&build_shader_with(true, 64)));
     }
 
     #[test]

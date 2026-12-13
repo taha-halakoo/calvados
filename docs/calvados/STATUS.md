@@ -19,11 +19,12 @@ in the world now). **No picture yet:** 0 draws a frame run; 22 a frame are dropp
 **Why:** D3DMetal cannot make a large share of the translated pipelines and makes them
 no-ops (the log is full of "Failed to compile a pipeline, marking PSO(n) as no-op"):
 - vertex/pixel interface mismatches ("Fragment input(s) ... mismatching vertex shader
-  output", "Failed to compile fragment/vertex function"): larp-shader's outputs must
-  match what the next stage reads, as Metal requires (the pipeline-linking fix);
+  output", "Failed to compile fragment/vertex function"): not the signatures, but
+  D3DMetal's cache mixing up shaders whose HASH part was zero (fixed, see below);
 - mesh shaders over Metal's limit ("Total mesh size (34816) exceeds the maximum mesh size
   allowed (32768)");
-- geometry emulation ("Shader stage 1/2 does not match expected stage 5/7/8");
+- geometry emulation ("Shader stage 1/2 does not match expected stage 5/7/8"): the same
+  cache mix-up (fixed);
 - Metal's compiler service dropping out under the load ("XPC_ERROR_CONNECTION_INTERRUPTED");
 - five compute shaders that do not translate ("a descriptor read only as data").
 
@@ -32,22 +33,35 @@ tables, not for want of pipelines. larp's `descriptor_tables` and `global_tables
 now applied (`apps/calvados/src/hooks/tables.rs`). Run of 04:00: **21 draws a frame run,
 0 dropped**; still a black window (the stage "first frame on screen" is not marked yet).
 
-**D3DMetal's no-op pipelines (open):** ~5,500 of 60,628 (log of 04:00): ~1,450 "Fragment
-input(s) user(...) mismatching vertex shader output type(s) or not written", ~1,900
-"Failed to compile fragment function", ~1,400 vertex, ~300 mesh, 12 over Metal's mesh
-size, 16 XPC drop-outs. What is known:
-- `crates/larp-shader/tests/link_check.rs` (offline, no game run) translates every
-  vertex/mesh + pixel pair the title creates (3,835, from larp-gpu's
-  `created-pipelines.bin`) and compares the signatures by Metal's rule: **all agree** in
-  name, type, width, components written and register placement, as do the title's own.
-  So the link errors come from inside D3DMetal's conversion, not from the signatures. (A
-  canonical interface, every element 4 x f32 in its own row, was tried and reverted: it
-  changed nothing and broke the placement of 21 pairs.)
-- The convert-check helpers reproduce the errors. From 2026-12-13 they keep every pipeline
-  D3DMetal makes a no-op, up to 40 per kind a run, in
-  `~/Games/calvados/cache/convert-check/<key>/rejected/<kind>/` (`<hex>.msg` replays
-  with `calvados --convert-check <D3DMetal> < <hex>.msg`; `<hex>-<i>.dxil`; `<hex>.txt`
-  the log lines). Next: replay those offline, find what D3DMetal refuses, fix it.
+**D3DMetal's no-op pipelines (cause found and fixed 2026-12-13, to confirm in a run):**
+~5,500 of 60,628 (log of 04:00): ~1,450 "Fragment input(s) user(...) mismatching vertex
+shader output type(s) or not written", ~1,900 "Failed to compile fragment function",
+~1,400 vertex, ~300 mesh, "Shader stage X does not match expected stage Y".
+- **Cause:** larp-shader wrote every container's `HASH` part as zeros. D3DMetal names
+  shaders by that hash in its caches (in memory, and on disk in
+  `$(getconf DARWIN_USER_CACHE_DIR)d3dm/<program name>/shaders.cache/`), so a pipeline got
+  *another* shader's conversion: the names in the link errors (`user(color0)` and so on)
+  are not even in the pair's signatures, and a pixel shader came back as a vertex one.
+- **Proof:** the run of 10:20 kept the rejected pipelines (`rejected/<kind>/`, see below).
+  Replayed under a new program name (empty D3DMetal cache) every one tried is made; under
+  the old, filled cache the same pipelines with a unique hash put in are made and with the
+  zero hash fail (link, stage, compile, geometry: 13 of 13).
+- **Fix** (`crates/larp-shader/src/emit/shader.rs`, `finish`): the HASH part carries an
+  MD5 over the shader's parts (SFI0, signatures, PSV0, DXIL), like DXC's. Test
+  `emit::shader::tests::every_shader_carries_its_own_hash`. Changing larp-shader changes
+  the shader-cache key, so the next run translates every shader again.
+- **Not this cause, still open:** 12 mesh shaders over Metal's mesh size ("Total mesh size
+  (34816/38400) exceeds the maximum mesh size allowed (32768)") and ~15 pipelines where
+  Metal's compiler service drops out (`XPC_ERROR_CONNECTION_INTERRUPTED`): both fail the
+  same way with a unique hash.
+- Tools for this: `crates/larp-shader/tests/link_check.rs` (offline, compares every
+  vertex/mesh + pixel pair the title creates by Metal's rule; all 3,835 agree). The
+  convert-check helpers keep every pipeline D3DMetal makes a no-op, up to 40 per kind a
+  run, in `~/Games/calvados/cache/convert-check/<key>/rejected/<kind>/` (`<hex>.msg`
+  replays with `calvados --convert-check <D3DMetal> < <hex>.msg`; `<hex>-<i>.dxil`;
+  `<hex>.txt` the log lines). DXIL disassembles with D3DMetal's DXC
+  (`apps/calvados/spikes/dxil_disassemble.c`; with the 11.0 engine's dylib pass vtable
+  shift 0). D3DMetal converts each shader alone correctly (`metal_ir_convert.c`).
 
 ## Known issues
 
