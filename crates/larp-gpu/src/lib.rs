@@ -233,3 +233,17 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+/// Makes the host device and larp-gpu's own pipelines outside any title and says how each
+/// went (a platform's `--gpu-selftest`): the in-process shader compiler, the indirect
+/// argument clamp and the GPU mip detile, which failed in-game on macOS with an empty error.
+pub fn selftest() {
+    eprintln!("host device: {}", if host::host().is_some() { "made" } else { "none" });
+    let cs = "RWStructuredBuffer<uint> o : register(u0);\n[numthreads(64,1,1)] void main(uint3 t : SV_DispatchThreadID) { o[t.x] = t.x * 2; }\n";
+    match host::compile(cs, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+        Ok(b) => eprintln!("D3DCompile in process: {} bytes", b.len()),
+        Err(e) => eprintln!("D3DCompile in process: failed: {:#010x} {e}", e.code().0 as u32),
+    }
+    eprintln!("argument clamp pipeline: {}", indirect::selftest());
+    eprintln!("mip detile pipeline: {}", detile_gpu::selftest());
+}

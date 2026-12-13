@@ -130,6 +130,14 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// How making the detile pass goes now (the platform's self-test).
+pub(crate) fn selftest() -> String {
+    match make_pass() {
+        Ok(_) => "made".into(),
+        Err(e) => format!("failed: {:#010x} {e}", e.code().0 as u32),
+    }
+}
+
 fn make_pass() -> windows::core::Result<Pass> {
     let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
     make_pass_for(&host.device)

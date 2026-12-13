@@ -69,7 +69,241 @@ d3dmetal_forward! {
     D3D12SerializeVersionedRootSignature(desc, blob, error);
     CreateDXGIFactory1(iid, out);
     CreateDXGIFactory2(flags, iid, out);
-    D3DCompile(data, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+}
+
+// ---- D3DCompile: D3DMetal's, else DXC ----
+
+/// D3DMetal's `D3DCompile`, the export.
+fn d3dmetal_compile() -> usize {
+    static F: OnceLock<usize> = OnceLock::new();
+    *F.get_or_init(|| d3dmetal::get().ok().and_then(|d| d.sym("D3DCompile")).unwrap_or(0))
+}
+
+/// `D3DCompile`: D3DMetal's; where it gives no bytecode (in Calvados' process it answers
+/// S_FALSE with none, though the same call works in a process of its own:
+/// `spikes/d3dmetal_d3dcompile.c`), the HLSL compiled by DXC (D3DMetal's
+/// `libdxcompiler.dylib`) to DXIL, shader model 5.x targets as 6.0. larp-gpu's own
+/// pipelines (indirect argument clamp, depth planes, mip detile, card compare) are made
+/// from these; without them their draws were dropped in game.
+#[unsafe(no_mangle)]
+pub extern "win64" fn D3DCompile(
+    data: usize,
+    size: usize,
+    name: usize,
+    defines: usize,
+    include: usize,
+    entry: usize,
+    target: usize,
+    flags1: usize,
+    flags2: usize,
+    code: *mut usize,
+    errors: *mut usize,
+) -> usize {
+    let f = d3dmetal_compile();
+    if f != 0 {
+        // SAFETY: D3DMetal's export (Microsoft x64), with the caller's arguments.
+        let compile: extern "win64" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, *mut usize, *mut usize) -> usize =
+            unsafe { std::mem::transmute(f) };
+        let hr = compile(data, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+        // SAFETY: the caller's out pointer.
+        if (hr as i32) >= 0 && !code.is_null() && unsafe { *code } != 0 {
+            return hr;
+        }
+    }
+    // SAFETY: the caller's source, entry and target (NUL-terminated) and macro list.
+    let (source, entry, target) = unsafe {
+        (
+            std::slice::from_raw_parts(data as *const u8, size),
+            std::ffi::CStr::from_ptr(entry as *const std::ffi::c_char).to_string_lossy().into_owned(),
+            std::ffi::CStr::from_ptr(target as *const std::ffi::c_char).to_string_lossy().into_owned(),
+        )
+    };
+    let mut macros = Vec::new();
+    let mut at = defines as *const [usize; 2];
+    // SAFETY: a D3D_SHADER_MACRO list ending in a null name.
+    while !at.is_null() && unsafe { (*at)[0] } != 0 {
+        // SAFETY: as above.
+        let [n, v] = unsafe { *at };
+        // SAFETY: NUL-terminated name and optional value.
+        let (n, v) = unsafe {
+            (
+                std::ffi::CStr::from_ptr(n as *const std::ffi::c_char).to_string_lossy().into_owned(),
+                if v == 0 { String::new() } else { std::ffi::CStr::from_ptr(v as *const std::ffi::c_char).to_string_lossy().into_owned() },
+            )
+        };
+        macros.push(if v.is_empty() { n } else { format!("{n}={v}") });
+        at = at.wrapping_add(1);
+    }
+    let profile = match target.split_once('_') {
+        Some((stage, model)) if model.starts_with('5') || model.starts_with('4') => format!("{stage}_6_0"),
+        _ => target.clone(),
+    };
+    match dxc::compile(source, &entry, &profile, &macros) {
+        Ok(bytes) => {
+            if !code.is_null() {
+                // SAFETY: the caller's out pointer.
+                unsafe { *code = blob::new(bytes) };
+            }
+            if !errors.is_null() {
+                // SAFETY: as above.
+                unsafe { *errors = 0 };
+            }
+            noted("D3DCompile: D3DMetal gave no bytecode; larp-gpu's own shaders are compiled by DXC");
+            0
+        }
+        Err(text) => {
+            eprintln!("calvados: D3DCompile ({target} {entry}) through DXC failed: {text}");
+            if !errors.is_null() {
+                // SAFETY: as above.
+                unsafe { *errors = blob::new(text.into_bytes()) };
+            }
+            if !code.is_null() {
+                // SAFETY: as above.
+                unsafe { *code = 0 };
+            }
+            0x8000_4005 // E_FAIL
+        }
+    }
+}
+
+/// `ID3DBlob`s of ours (Microsoft x64 methods): bytes and a reference count.
+mod blob {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[repr(C)]
+    struct Blob {
+        vtable: &'static [usize; 5],
+        refs: AtomicU32,
+        bytes: Vec<u8>,
+    }
+
+    extern "win64" fn query(this: *mut Blob, _iid: usize, out: *mut usize) -> i32 {
+        add_ref(this);
+        // SAFETY: the caller's out pointer.
+        unsafe { *out = this as usize };
+        0
+    }
+    extern "win64" fn add_ref(this: *mut Blob) -> u32 {
+        // SAFETY: a live blob.
+        unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+    }
+    extern "win64" fn release(this: *mut Blob) -> u32 {
+        // SAFETY: a live blob; the last reference frees it.
+        let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
+        if left == 0 {
+            // SAFETY: made by `new` with Box.
+            drop(unsafe { Box::from_raw(this) });
+        }
+        left
+    }
+    extern "win64" fn pointer(this: *mut Blob) -> *const u8 {
+        // SAFETY: a live blob.
+        unsafe { (*this).bytes.as_ptr() }
+    }
+    extern "win64" fn size(this: *mut Blob) -> usize {
+        // SAFETY: a live blob.
+        unsafe { (*this).bytes.len() }
+    }
+    static VTABLE: [usize; 5] = [0; 5];
+
+    /// A new blob holding `bytes`, one reference.
+    pub fn new(bytes: Vec<u8>) -> usize {
+        static TABLE: std::sync::OnceLock<[usize; 5]> = std::sync::OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            [query as usize, add_ref as usize, release as usize, pointer as usize, size as usize]
+        });
+        let _ = &VTABLE;
+        Box::into_raw(Box::new(Blob { vtable: t, refs: AtomicU32::new(1), bytes })) as usize
+    }
+}
+
+/// DXC from D3DMetal's `libdxcompiler.dylib` (loaded with D3DMetal, `super::d3dmetal`):
+/// a native macOS library (System V calls, 32-bit `wchar_t`).
+mod dxc {
+    type Guid = (u32, u16, u16, [u8; 8]);
+    const CLSID_COMPILER: Guid = (0x73e22d93, 0xe6ce, 0x47f3, [0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0]);
+    const IID_COMPILER3: Guid = (0x228b4687, 0x5a6a, 0x4730, [0x90, 0x0c, 0x97, 0x02, 0xb2, 0x20, 0x3f, 0x54]);
+    const CLSID_UTILS: Guid = (0x6245d6af, 0x66e0, 0x48fd, [0x80, 0xb4, 0x4d, 0x27, 0x17, 0x96, 0x74, 0x8c]);
+    const IID_UTILS: Guid = (0x4605c4cb, 0x2019, 0x492a, [0xad, 0xa4, 0x65, 0xf2, 0x0b, 0xb7, 0xd6, 0x7f]);
+    const IID_RESULT: Guid = (0x58346cda, 0xdde7, 0x4497, [0x94, 0x61, 0x6f, 0x87, 0xaf, 0x5e, 0x06, 0x59]);
+
+    #[repr(C)]
+    struct Buffer {
+        ptr: *const u8,
+        size: usize,
+        encoding: u32,
+    }
+
+    fn slot(o: usize, i: usize) -> usize {
+        // SAFETY: a live COM object: its vtable's entry `i`.
+        unsafe { (*(o as *const *const usize)).add(i).read() }
+    }
+
+    fn wide(s: &str) -> Vec<u32> {
+        s.chars().map(|c| c as u32).chain(std::iter::once(0)).collect()
+    }
+
+    fn bytes_of(blob: usize) -> Vec<u8> {
+        // SAFETY: IDxcBlob's GetBufferPointer (3) and GetBufferSize (4).
+        unsafe {
+            let p: extern "C" fn(usize) -> *const u8 = std::mem::transmute(slot(blob, 3));
+            let n: extern "C" fn(usize) -> usize = std::mem::transmute(slot(blob, 4));
+            std::slice::from_raw_parts(p(blob), n(blob)).to_vec()
+        }
+    }
+
+    /// `source` compiled for `profile` at `entry`: DXIL, or DXC's messages.
+    pub fn compile(source: &[u8], entry: &str, profile: &str, macros: &[String]) -> Result<Vec<u8>, String> {
+        let create = {
+            let c = c"DxcCreateInstance";
+            // SAFETY: a symbol lookup in the loaded images.
+            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) as usize }
+        };
+        if create == 0 {
+            return Err("libdxcompiler.dylib is not loaded".into());
+        }
+        // SAFETY: DxcCreateInstance(clsid, iid, out), native convention.
+        let create: extern "C" fn(*const Guid, *const Guid, *mut usize) -> i32 = unsafe { std::mem::transmute(create) };
+        let (mut utils, mut compiler) = (0usize, 0usize);
+        if create(&CLSID_UTILS, &IID_UTILS, &mut utils) < 0 || create(&CLSID_COMPILER, &IID_COMPILER3, &mut compiler) < 0 {
+            return Err("no DXC compiler".into());
+        }
+        let mut args: Vec<Vec<u32>> = ["larp.hlsl", "-T", profile, "-E", entry, "-HV", "2018", "-O3"].iter().map(|a| wide(a)).collect();
+        for m in macros {
+            args.push(wide("-D"));
+            args.push(wide(m));
+        }
+        let ptrs: Vec<*const u32> = args.iter().map(|a| a.as_ptr()).collect();
+        let buffer = Buffer { ptr: source.as_ptr(), size: source.len(), encoding: 0 };
+        let mut result = 0usize;
+        // SAFETY: IDxcCompiler3::Compile (slot 3), native convention, our arguments.
+        let hr = unsafe {
+            let f: extern "C" fn(usize, *const Buffer, *const *const u32, u32, usize, *const Guid, *mut usize) -> i32 =
+                std::mem::transmute(slot(compiler, 3));
+            f(compiler, &buffer, ptrs.as_ptr(), ptrs.len() as u32, 0, &IID_RESULT, &mut result)
+        };
+        if hr < 0 || result == 0 {
+            return Err(format!("compile call failed {:#010x}", hr as u32));
+        }
+        let mut status = 0i32;
+        let (mut errors, mut object) = (0usize, 0usize);
+        // SAFETY: IDxcResult's GetStatus (3), GetResult (4), GetErrorBuffer (5).
+        unsafe {
+            let st: extern "C" fn(usize, *mut i32) -> i32 = std::mem::transmute(slot(result, 3));
+            st(result, &mut status);
+            let er: extern "C" fn(usize, *mut usize) -> i32 = std::mem::transmute(slot(result, 5));
+            er(result, &mut errors);
+            if status >= 0 {
+                let ob: extern "C" fn(usize, *mut usize) -> i32 = std::mem::transmute(slot(result, 4));
+                ob(result, &mut object);
+            }
+        }
+        if status < 0 || object == 0 {
+            let text = if errors != 0 { String::from_utf8_lossy(&bytes_of(errors)).into_owned() } else { String::new() };
+            return Err(format!("{:#010x} {text}", status as u32));
+        }
+        Ok(bytes_of(object))
+    }
 }
 
 /// D3DMetal's `D3D12CreateDevice`, its pipeline methods wrapped by the convert check

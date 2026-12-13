@@ -369,6 +369,14 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
     clamp().map(|c| &c.pso)
 }
 
+/// How making the clamp's pipeline goes now (the platform's self-test).
+pub(crate) fn selftest() -> String {
+    match make() {
+        Ok(_) => "made".into(),
+        Err(e) => format!("failed: {:#010x} {e}", e.code().0 as u32),
+    }
+}
+
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_for(device)
