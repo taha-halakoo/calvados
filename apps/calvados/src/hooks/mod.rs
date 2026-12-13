@@ -7,6 +7,7 @@
 //! Ported so far: [`pager::stream_pager`], [`tables::global_tables`] and
 //! [`tables::descriptor_tables`].
 
+mod memory;
 mod mips;
 mod pager;
 mod tables;
@@ -27,6 +28,15 @@ pub fn install(path: &std::path::Path, base: usize) {
         return;
     };
     let mut applied = Vec::new();
+    // In larp's order (`apps/larp/src/run.rs`): the pools before the pager.
+    match memory::capacities(&hash, base) {
+        Ok(what) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Err(e) => eprintln!("calvados: hooks: capacities not applied ({e}): the console's heap and alias pool sizes"),
+    }
+    match memory::range_allocator(&hash, base) {
+        Ok(()) => applied.push("range allocator locked"),
+        Err(e) => eprintln!("calvados: hooks: range allocator not locked ({e})"),
+    }
     match pager::stream_pager(&hash, base) {
         Ok(()) => applied.push("stream pager"),
         Err(e) => eprintln!("calvados: hooks: stream pager not applied: {e}"),
