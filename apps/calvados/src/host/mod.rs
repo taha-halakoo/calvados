@@ -33,6 +33,7 @@ pub mod xgamesave;
 pub mod xgame;
 pub mod xpackage;
 pub mod xnetworking;
+pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
 

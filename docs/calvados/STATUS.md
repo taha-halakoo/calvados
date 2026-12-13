@@ -120,7 +120,7 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
 
 Separate areas, for separate agents (claim one above):
 
-- **Remaining runtime areas:** `XGameSave`, `XStore`, `XGameUI` (larp-hle
+- **Remaining runtime areas:** `XGameUI` (larp-hle
   `xgamesave.rs`, `xstore.rs`, `xgameui.rs`), in `apps/calvados/src/host/`.
 - **Shader linking:** `crates/larp-shader` (pipeline-linking fix, and any shader kept in
   `convert-check/.../aborts`).

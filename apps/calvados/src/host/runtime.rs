@@ -103,6 +103,7 @@ fn interfaces() -> Vec<Interface> {
         super::xgamesave::INTERFACES,
         super::xnetworking::INTERFACES,
         super::xpackage::INTERFACES,
+        super::xstore::INTERFACES,
         super::local_storage::INTERFACES,
         super::display::INTERFACES,
         super::speech::INTERFACES,

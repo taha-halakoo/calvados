@@ -279,3 +279,15 @@ from `cd89dd6` on).
   for devices, reads readings, read a press / held keys). Ported larp's hold: no presses
   reach the title while `larp_gpu::pipeline::holding_input()` (the banner); a line says so.
 - Checked: build, input tests. Next: the user's run with these lines.
+
+## 2026-12-13 (afternoon, later), Claude Code (Opus)
+
+- Run of 13:57 (first input build) went on: once every pipeline was made, a controller
+  press got the title past its start screen (draws 21 -> 6 a frame, a new frame interval),
+  then it asked for **XStore**, not implemented, and ~2 s later an access violation
+  reading 0x0 at title+0x523885b went to its crash reporter.
+- Done: larp-hle's `xstore.rs` ported (`host/xstore.rs`, `extern "win64"`, Calvados' title
+  info; offline store: the game's licence owned, add-ons by `LARP_OWNED`, store-service
+  calls fail with the store network error), registered in `runtime::interfaces`.
+- Checked: build, suite, imports. Not yet in a run: whether the fault was XStore's.
+
