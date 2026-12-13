@@ -706,3 +706,40 @@ document here; never suggest Just Cause 4; give the user the full run command.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound cleanly.
 - Open: user's next GTA VI run should get past frame 3454's guard-page storm into
   `stage 8/8: in game` (**M6 100%**, **100% overall**) with live audio (**M7 100%**).
+
+## 2026-12-13 (night, 23:33), Antigravity (Gemini 4 Neon)
+- Live GTA VI run result (with `a1c1970`): **GTA VI cleared frame 3454 with zero crashes and
+  entered the live opening Vice City cutscene** (skyline, characters, subtitles, credits, live
+  CoreAudio sound — **M1–M7 100%**, kept running continuously).
+- Diagnosed the three live in-game issues from the user's screenshots/logs and local caches
+  (read-only investigation; handoff to next agent):
+  1. **0.4–0.5 fps (`copies 980–1,200 ms, 8,500–30,460 MB/frame` + `1,500–2,500 ms GPU`)**:
+     `GetWriteWatch` returns failed on macOS (`apps/calvados/src/gpu/platform.rs:577`), so
+     `crates/larp-gpu/src/shadow.rs:3490–3558` falls back to `watch::is_view()`
+     (`crates/larp-gpu/src/watch.rs:2029`), which only accepts `MEM_MAPPED`. Both
+     `XMemVirtualAlloc` heaps (`apps/calvados/src/host/xbox.rs:123`) and single-mapped
+     `XMemMapPhysicalPages` (`mach_vm_region` `info.shared == 0` until aliased) report
+     `MEM_PRIVATE` in `apps/calvados/src/host/memory.rs:259`, so `shadow.rs:3558` marks them
+     `NOT_WATCHED` and copies 8.5–30.5 GB every frame. Fix: mark `XMemMapPhysicalPages` as
+     `MEM_MAPPED` explicitly and enable guard-page watching on `XMemVirtualAlloc` `MEM_PRIVATE`
+     GPU buffers on macOS (excluding stacks and Calvados' own heap).
+  2. **Missing bodies / blocky cutouts (`1,500–4,000 indirect executions dropped/frame` +
+     `1,000–2,800 draws dropped without a host pipeline`)**:
+     - `indirect.rs:358` (`no argument clamp`), `host.rs:2389` (`depth planes: no pipeline`),
+       and `detile_gpu.rs:126` (`GPU mip detile unavailable`) all failed with `error=0x00000000`
+       (`Error::empty()`). Standalone `apps/calvados/spikes/d3dmetal_d3dcompile.c` succeeds
+       (`hr=0x00000000, 2896 bytes`), so check `D3D12SerializeRootSignature(..., None)` in
+       `crates/larp-gpu/src/host.rs:3128` (`convert_check.rs:1020` passes `&mut err`) and
+       `D3DCompile`/`CreateComputePipelineState` on those three internal HLSL shaders.
+     - `~/Games/calvados/cache/convert-check/62445a58e691644e/rejected/compile/` gained new
+       entries at 23:23 (`377` files: fragment/geometry/mesh compile failures) to inspect for
+       the `1,000–2,800` dropped draws/frame.
+  3. **Choppy/distorted sound**: `apps/calvados/src/host/wasapi.rs:608–652` sleeps 2 ms and
+     fires `EventHandle` every 2 ms while `ring.free_frames() >= period_frames` (480) instead
+     of locking to the 10 ms hardware audio quantum cadence, plus `spatial.rs` ring capacity is
+     only `3 * quantum` (30 ms). Fix: strict 10 ms quantum pacing tied to `read_pos` / consumed
+     quanta, bump ring capacity to `6 * quantum` (60 ms), and verify multichannel downmix
+     headroom.
+- Checked: no code modified since `cd96fd4`; standalone `apps/calvados/spikes/d3dmetal_d3dcompile.c`
+  compiled and passed (`D3DCompile cs_5_1: hr=0x00000000, 2896 bytes of bytecode`).
+- Open: implement fixes 1 -> 2 -> 3 above in priority order.

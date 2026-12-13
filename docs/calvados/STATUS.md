@@ -228,19 +228,54 @@ Separate areas, for separate agents (claim one above):
 Two of these touching the same file (most often `host/mod.rs`, a one-line addition
 each) is fine if both pull and rebase before pushing.
 
-## Handoff (2026-12-13 23:20)
+## Handoff (2026-12-13 23:33)
 
-**M7 hit 100% (80% overall) and GTA VI cleared the loading screen into the world!** In the
-22:10 run with Spatial Audio (`8618f0a`), GTA VI played sound cleanly through CoreAudio
-(`audio: first sound reached CoreAudio output` at 98.05s) and left the loading screen into
-the first world frame (frame 3454), where it hit an unhandled `SIGBUS` (`KERN_PROTECTION_FAILURE`
-at `0x414dffe8` in `0x40b00000-0x42600000 r--/rw- SM=SHM`, `title+0x2474afc`) while two
-worker threads (`T64`, `T66`) faulted concurrently on `larp-gpu`'s guard-page write watch.
-Root causes fixed in `a1c1970`: `VirtualQuery`/`VirtualProtect` (`host/memory.rs`, `host/low.rs`)
-now query live Mach VM protections via `mach_vm_region` (fixing stale `PAGE_READWRITE` on
-`PAGE_READONLY` pages and `MEM_RESERVE/0` on mapped XMem `SM=SHM` views), and `on_fault`
-(`crash.rs`, `seh.rs`, `host/misc.rs`, `thread.rs`) is now lock-free, allocation-free,
-TLS-free, uses `SA_NODEFER`, and unblocks synchronous trap signals on every title thread.
-Extended `guardpages.c` reproduced all 5 `VirtualQuery`/`VirtualProtect` failures before the
-fix and passed after (`21/21` tests normal and traced). Next: the user runs GTA VI again to
-verify frame 3454 completes and triggers `stage 8/8: in game` (**M6 100%, 100% overall**).
+**GTA VI is running live in-game (M1–M7 100%, opening Vice City cutscene, subtitles, credits,
+and CoreAudio sound — zero crashes!)** after `a1c1970` cleared the frame-3454 `SIGBUS`.
+Three in-game issues were observed in the ~23:25 run and diagnosed (no code edited yet;
+working tree clean on `macos-port`):
+
+1. **Performance: 0.4–0.5 fps (`2,000–3,500 ms/frame`: `copies 980–1,200 ms, 8,500–30,460 MB/frame` + `1,500–2,500 ms GPU`)** — **HIGHEST PRIORITY**
+   - `GetWriteWatch` fails on macOS (`apps/calvados/src/gpu/platform.rs:577`).
+   - `larp-gpu` (`crates/larp-gpu/src/shadow.rs:3490–3558`) falls back to `writes_guarded_marked`
+     -> `watch::guard` -> `watch::is_view()` (`crates/larp-gpu/src/watch.rs:2029`), which **only
+     accepts `info.Type == MEM_MAPPED`** and rejects `MEM_PRIVATE`.
+   - On macOS, **every `XMemVirtualAlloc` heap** (`apps/calvados/src/host/xbox.rs:123`) AND
+     **single-mapped `XMemMapPhysicalPages`** (`mach_vm_region` sets `info.shared == 0` unless
+     aliased) report `MEM_PRIVATE` in `VirtualQuery` (`apps/calvados/src/host/memory.rs:259`).
+   - Result: `shadow.rs:3558` sets `self.watched = NOT_WATCHED` on almost every GPU buffer and
+     blindly `memcpy`s **8.5–30.5 GB every single frame**.
+   - **Next fix:** report `XMemMapPhysicalPages` mappings as `MEM_MAPPED` (track them in
+     `host/memory.rs`/`xbox.rs`, not only via `mach_vm_region`'s `shared` bit), and on macOS
+     allow `watch::is_view()` to guard `XMemVirtualAlloc` (`MEM_PRIVATE`) GPU ranges (excluding
+     thread stacks and Calvados' own heap). Also drop `CALVADOS_TRACE=1` for gameplay FPS tests.
+
+2. **Visuals: missing solid bodies, blurry scene, blocky dark cutouts (`1,500–4,000 indirect executions dropped/frame` + `1,000–2,800 draws dropped without a host pipeline`)**
+   - **2a. Internal `larp-gpu` HLSL helper pipelines all failed with `error=0x00000000` (`Error::empty()`):**
+     - `WARN no argument clamp: indirect execution dropped error=0x00000000` (`crates/larp-gpu/src/indirect.rs:358`) -> drops **1,500–4,000 indirect draws/frame** (world geometry, characters, buildings!).
+     - `WARN depth planes: no pipeline to draw one from its twin ... error=0x00000000` (`crates/larp-gpu/src/host.rs:2389`) -> depth-plane twin copies skipped (blocky depth/DOF cutouts!).
+     - `WARN GPU mip detile unavailable; using CPU detile error=0x00000000` (`crates/larp-gpu/src/detile_gpu.rs:126`) -> forces slow CPU detiling.
+     - Verified `apps/calvados/spikes/d3dmetal_d3dcompile.c` passes standalone (`hr=0x00000000, 2896 bytes`).
+     - **Next check:** test which exact call in `indirect::make_from` / `detile_gpu::make_pass_for` /
+       `PlanePass::make` returns `Error::empty()` (`0x00000000`) — prime suspect is
+       `D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)` in
+       `crates/larp-gpu/src/host.rs:3128` passing `NULL` for `ppErrorBlob` (whereas
+       `convert_check.rs:1020` passes `&mut err`), or `D3DCompile` returning `S_OK` with null
+       `code` on those shaders.
+   - **2b. `1,000–2,800 draws/frame dropped without a host pipeline (0 being made)`:**
+     - `~/Games/calvados/cache/convert-check/62445a58e691644e/rejected/compile/` was freshly
+       updated at `23:23` during this run (`377` files: `Failed to compile fragment function` /
+       `geometry function` / `mesh function`). Inspect the newest `.dxil`/`.txt` files there and
+       check `crates/larp-gpu/src/host.rs:14470` (`draws dropped without a host pipeline: ...`)
+       to see which shader failure accounts for the 1,000–2,800 dropped draws/frame.
+
+3. **Audio: Spatial Audio plays through CoreAudio but sounds choppy/distorted**
+   - Partly caused by the 0.4 fps CPU saturation, plus a concrete pacing bug in
+     `apps/calvados/src/host/wasapi.rs:608–652` (`AudioOutput::start`, `require_full_period = true`):
+     the pacer sleeps 2 ms and fires `signal_event(ev)` every 2 ms whenever
+     `ring.free_frames() >= period_frames` (480), latching `EventHandle` at up to 500 Hz instead
+     of the 100 Hz (10 ms) hardware audio quantum clock when the title's audio thread lags >2 ms.
+   - **Next fix:** pace `require_full_period` strictly on a 10 ms quantum clock (signal only when
+     `read_pos / period_frames` advances or a full 10 ms tick passes after consumption), bump
+     `spatial.rs`'s `AudioRing` capacity from `quantum * 3` (30 ms) to `quantum * 6` (60 ms),
+     and verify downmix headroom when >2 static bed channels are active.
