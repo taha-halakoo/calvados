@@ -1,0 +1,8 @@
+LIBRARY MFPlat.DLL
+EXPORTS
+MFStartup
+MFShutdown
+MFGetSystemTime
+MFCreateAttributes
+MFCreateMediaType
+MFCreateSourceResolver

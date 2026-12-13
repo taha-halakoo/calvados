@@ -14,6 +14,7 @@ pub mod low;
 pub mod display;
 pub mod kernel;
 pub mod memory;
+pub mod mf;
 pub mod misc;
 pub mod net;
 pub mod printf;
@@ -24,11 +25,13 @@ pub mod sync;
 pub mod title;
 pub mod ucrt;
 pub mod unwind;
+pub mod wasapi;
 pub mod xasync;
 pub mod xbox;
 pub mod acphal;
 pub mod chad;
 pub mod xapu;
+pub mod xaudio2;
 pub mod xg;
 pub mod xgamesave;
 pub mod xgame;
@@ -87,6 +90,8 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(acphal::exports())
             .chain(xapu::exports())
             .chain(chad::exports())
+            .chain(xaudio2::exports())
+            .chain(mf::exports())
         {
             t.insert(e.0, e.1);
         }

@@ -86,7 +86,7 @@ for t in $tests; do
         if metalconvert; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
         continue
     fi
-    if ! x86_64-w64-mingw32-gcc -O1 -o "$out/$t.exe" "$src/$t.c" -L"$out" -ld3d12_xs -lxmem -lacphal -lxapu -lchad 2>"$out/$t.build.txt"; then
+    if ! x86_64-w64-mingw32-gcc -O1 -o "$out/$t.exe" "$src/$t.c" -L"$out" -ld3d12_xs -lxmem -lacphal -lxapu -lchad -lxaudio2_9 -lmfplat -lmfreadwrite -lole32 2>"$out/$t.build.txt"; then
         echo "  FAIL $t (build: $out/$t.build.txt)"; fail=$((fail + 1)); continue
     fi
     (cd "$out" && perl -e 'alarm 120; exec @ARGV' "$bin" "./$t.exe" >"$t.txt" 2>&1)

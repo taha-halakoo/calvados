@@ -4,7 +4,7 @@
 //! really implements), with a panel printed when the run stops.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::modules::{BINDINGS, Binding};
@@ -31,7 +31,20 @@ pub const FRAME: usize = 6;
 pub const IN_GAME: usize = 7;
 
 static REACHED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static SOUND_HEARD: AtomicBool = AtomicBool::new(false);
 static START: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Marks that audible audio frames reached the Mac's CoreAudio output.
+pub fn mark_sound_heard() {
+    if !SOUND_HEARD.swap(true, Ordering::AcqRel) {
+        eprintln!("  ▸ [{:7.2}s] audio: first sound reached CoreAudio output  ({}% of the port)", elapsed(), overall());
+    }
+}
+
+/// Whether audio has reached the Mac's CoreAudio output in this run.
+pub fn sound_heard() -> bool {
+    SOUND_HEARD.load(Ordering::Acquire)
+}
 
 fn elapsed() -> f64 {
     START.lock().ok().and_then(|s| s.map(|t| t.elapsed().as_secs_f64())).unwrap_or(0.0)
@@ -165,6 +178,8 @@ fn completion() -> [f64; 7] {
     let renderer_ready = r.iter().filter(|s| s.1).count() as f64 / r.len() as f64;
     // The world: drawn (its mesh geometry) once the title is in game.
     let world = if reached().is_some_and(|s| s >= IN_GAME) { 1.0 } else { 0.0 };
+    // Audio & input: half imports, half real sound reaching CoreAudio.
+    let sound = if sound_heard() { 1.0 } else { 0.0 };
     [
         1.0,
         ratio(c[1]),
@@ -172,7 +187,7 @@ fn completion() -> [f64; 7] {
         ratio(c[3]),
         0.2 * ratio(c[4]) + 0.8 * renderer_ready,
         world,
-        0.5 * ratio(c[6]),
+        0.5 * ratio(c[6]) + 0.5 * sound,
     ]
 }
 
@@ -205,6 +220,12 @@ pub fn panel(stopped_by: &str) {
                 let next = r.iter().find(|s| !s.1).map_or("done", |s| s.0);
                 format!("{}/{} imports; renderer {done}/{}, next: {next}", c[i].0, c[i].1, r.len())
             }
+            6 => format!(
+                "{}/{} imports; {}",
+                c[i].0,
+                c[i].1,
+                if sound_heard() { "sound heard" } else { "next: sound heard (CoreAudio)" }
+            ),
             _ => format!("{}/{} imports", c[i].0, c[i].1),
         };
         eprintln!("   {:<40} {}  {:3}%  {}", m.name, bar(comp[i]), (comp[i] * 100.0).round() as u32, detail);

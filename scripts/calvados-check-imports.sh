@@ -6,7 +6,7 @@
 # apps/calvados/src/gpu/platform.rs.
 set -eu
 bin=${1:-target/x86_64-apple-darwin/release/calvados}
-bad=$(nm -m "$bin" | awk '/\(undefined\)/ && $3 ~ /^_[A-Z][a-z]/ && $0 !~ /from (AppKit|Foundation|CoreGraphics|Metal|QuartzCore|CoreFoundation)\)?$/ {print $3, $NF}' | grep -v -E '^_(CG|MTL|NS|CF)' || true)
+bad=$(nm -m "$bin" | awk '/\(undefined\)/ && $3 ~ /^_[A-Z][a-z]/ && $0 !~ /from (AppKit|Foundation|CoreGraphics|Metal|QuartzCore|CoreFoundation|AudioToolbox)\)?$/ {print $3, $NF}' | grep -v -E '^_(CG|MTL|NS|CF)' || true)
 if [ -n "$bad" ]; then
     echo "Windows API names bound to macOS libraries (define them in gpu/platform.rs):"
     echo "$bad"

@@ -106,8 +106,11 @@ extern "win64" fn EventWriteTransfer(_h: u64, _desc: usize, _a: usize, _r: usize
     0
 }
 
-// COM: no classes are registered.
-extern "win64" fn CoCreateInstance(_clsid: usize, _outer: usize, _ctx: u32, _iid: usize, out: *mut usize) -> i32 {
+// COM: WASAPI (`MMDeviceEnumerator`) is backed by CoreAudio; unknown classes return REGDB_E_CLASSNOTREG.
+extern "win64" fn CoCreateInstance(clsid: *const u8, _outer: usize, _ctx: u32, iid: *const u8, out: *mut usize) -> i32 {
+    if let Some(hr) = super::wasapi::co_create_instance(clsid, iid, out) {
+        return hr;
+    }
     if !out.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { out.write_unaligned(0) };
@@ -116,8 +119,39 @@ extern "win64" fn CoCreateInstance(_clsid: usize, _outer: usize, _ctx: u32, _iid
 }
 
 extern "win64" fn PropVariantClear(v: *mut u8) -> i32 {
-    // SAFETY: the caller's 24-byte PROPVARIANT.
-    unsafe { std::ptr::write_bytes(v, 0, 24) };
+    if v.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's 24-byte PROPVARIANT:
+    // vt at +0; VT_UNKNOWN=13 (IUnknown* at +8), VT_LPWSTR=31 (pwszVal at +8),
+    // VT_CLSID=72 (puuid at +8), VT_BLOB=65 (pBlobData at +16), VT_VECTOR|VT_UI1=0x1011 (pElems at +16).
+    unsafe {
+        let vt = (v as *const u16).read_unaligned();
+        match vt {
+            13 => {
+                let unk = (v.add(8) as *const usize).read_unaligned();
+                if unk != 0 {
+                    let vtbl = *(unk as *const *const usize);
+                    let release: extern "win64" fn(usize) -> u32 = std::mem::transmute(*vtbl.add(2));
+                    release(unk);
+                }
+            }
+            31 | 72 => {
+                let ptr = (v.add(8) as *const usize).read_unaligned();
+                if ptr != 0 {
+                    libc::free(ptr as *mut libc::c_void);
+                }
+            }
+            65 | 0x1011 => {
+                let ptr = (v.add(16) as *const usize).read_unaligned();
+                if ptr != 0 {
+                    libc::free(ptr as *mut libc::c_void);
+                }
+            }
+            _ => {}
+        }
+        std::ptr::write_bytes(v, 0, 24);
+    }
     0
 }
 

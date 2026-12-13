@@ -198,6 +198,9 @@ fn bind(module: &'static Module) {
                 (None, ImportSymbol::Ordinal(1)) if imp.dll.eq_ignore_ascii_case("gameinput.dll") => {
                     crate::host::lookup("GameInputCreate")
                 }
+                (None, ImportSymbol::Ordinal(1)) if imp.dll.eq_ignore_ascii_case("xaudio2_9.dll") => {
+                    crate::host::lookup("XAudio2Create")
+                }
                 (None, ImportSymbol::Ordinal(_)) => None,
             };
             let binding = match (&target, &shipped) {
