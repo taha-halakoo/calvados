@@ -54,6 +54,8 @@ typedef HRESULT (*event_write_fn)(void *self, const void *user, const char *scid
 
 // XSpeechSynthesizer (accessibility).
 static const GUID SPEECH_PROVIDER = {0x3e241977, 0x6237, 0x41e9, {0x85, 0x59, 0x10, 0x2c, 0x2d, 0x99, 0x83, 0xf1}};
+static const GUID SAVE_PROVIDER = {0x704c3f58, 0xe629, 0x4cc2, {0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2}};
+static const GUID SAVE_IID_2026 = {0x1bfff3af, 0xf14a, 0x40a3, {0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9}};
 static const GUID SPEECH_IID      = {0xd722b373, 0x8c4d, 0x4692, {0x9e, 0x51, 0xd6, 0xad, 0x9b, 0x37, 0xaa, 0x7d}};
 
 typedef HRESULT (*speech_enum_fn)(void *self, void *ctx, const void *cb);
@@ -167,6 +169,11 @@ int main(void) {
         CHECK(((event_write_fn)vt[3])(ev_obj, 0, "00000000-0000-0000-0000-00004d530aa4", "sess", "BootFinished", "{}", "{}") == S_OK,
               "XGameEventWrite");
     }
+
+    // XGameSave, as GTA VI asks for it (the provider with its 2026 interface id).
+    void *save = 0, *save_old = 0;
+    CHECK(query(&SAVE_PROVIDER, &SAVE_IID_2026, &save) == S_OK && save, "QueryApiImpl XGameSave (2026 IID)");
+    CHECK(query(&SAVE_PROVIDER, &SAVE_PROVIDER, &save_old) == S_OK && save_old == save, "QueryApiImpl XGameSave (provider id)");
 
     // 5. XSpeechSynthesizer.
     void *sp = 0;

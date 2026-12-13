@@ -46,6 +46,14 @@ pub fn title() -> Title {
         .clone()
 }
 
+impl Title {
+    /// Where the user's game saves are kept (XGameSave): beside persistent local storage,
+    /// `~/Games/calvados/drives/saves`.
+    pub fn saves(&self) -> PathBuf {
+        self.storage.with_file_name("saves")
+    }
+}
+
 /// The drive a host folder is mounted as: persistent local storage is `S:`.
 pub fn mount(_folder: &std::path::Path) -> Option<char> {
     Some('S')

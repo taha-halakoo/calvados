@@ -100,6 +100,7 @@ fn interfaces() -> Vec<Interface> {
         super::xuser::INTERFACES,
         super::xsystem::INTERFACES,
         super::xgame::INTERFACES,
+        super::xgamesave::INTERFACES,
         super::xnetworking::INTERFACES,
         super::xpackage::INTERFACES,
         super::local_storage::INTERFACES,

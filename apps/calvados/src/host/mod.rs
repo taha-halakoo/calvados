@@ -29,6 +29,7 @@ pub mod acphal;
 pub mod chad;
 pub mod xapu;
 pub mod xg;
+pub mod xgamesave;
 pub mod xgame;
 pub mod xpackage;
 pub mod xnetworking;
