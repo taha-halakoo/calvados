@@ -4,9 +4,11 @@
 //! paths they take out (the streaming pager's page pool, for one) are paths the layer
 //! does not serve.
 //!
-//! Ported so far: [`pager::stream_pager`].
+//! Ported so far: [`pager::stream_pager`], [`tables::global_tables`] and
+//! [`tables::descriptor_tables`].
 
 mod pager;
+mod tables;
 
 /// Applies the hooks for the executable at `path`, mapped at `base`, if it is a build
 /// `larp-game` has tables for. Call before the title runs.
@@ -26,6 +28,14 @@ pub fn install(path: &std::path::Path, base: usize) {
     match pager::stream_pager(&hash, base) {
         Ok(()) => applied.push("stream pager"),
         Err(e) => eprintln!("calvados: hooks: stream pager not applied: {e}"),
+    }
+    match tables::global_tables(&hash, base) {
+        Ok(()) => applied.push("global tables"),
+        Err(e) => eprintln!("calvados: hooks: global tables not applied ({e}): threads may rewrite a shared table while another reads it"),
+    }
+    match tables::descriptor_tables(&hash, base) {
+        Ok(()) => applied.push("descriptor tables"),
+        Err(e) => eprintln!("calvados: hooks: descriptor tables not applied ({e}): every draw that reads a descriptor table is dropped"),
     }
     eprintln!("calvados: hooks for this build (BLAKE3 {}…): {}", &hash[..16], applied.join(", "));
 }

@@ -128,3 +128,66 @@ fn stub(at: usize, hook: usize) -> Result<usize, Refused> {
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), s as *mut u8, 16) };
     Ok(s)
 }
+
+/// Puts `hook` in place of the function at `at`, whose first bytes are `entry` (whole
+/// instructions, at least 5, none a relative branch nor branched into), and returns what
+/// to call for the function as it was: a copy of `entry` beside the title (each 32-bit
+/// RIP-relative displacement at the offsets `rip_relative` aimed again), then a jump to
+/// the rest of the function. On an error the function is as it was.
+///
+/// # Safety
+/// As [`replace`]; `hook` has the function's signature (`win64`).
+pub unsafe fn detour(at: usize, entry: &[u8], rip_relative: &[usize], hook: usize) -> Result<usize, Refused> {
+    let len = entry.len();
+    if !(5..=32).contains(&len) || rip_relative.iter().any(|&r| r + 4 > len) {
+        return Err(Refused::Length(len));
+    }
+    check(at, entry)?;
+    let copy = near(at, len + 14)?;
+    let mut code = entry.to_vec();
+    for &r in rip_relative {
+        let old = i32::from_le_bytes(code[r..r + 4].try_into().expect("four bytes"));
+        let aimed = (at + r + 4).wrapping_add_signed(old as isize);
+        let new = i32::try_from(aimed as i64 - (copy + r + 4) as i64).map_err(|_| Refused::NoRoom)?;
+        code[r..r + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    // jmp [rip+0] to the rest of the function.
+    code.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    code.extend_from_slice(&((at + len) as u64).to_le_bytes());
+    // SAFETY: our own executable memory, just taken, of that length.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), copy as *mut u8, code.len()) };
+    // SAFETY: by the contract.
+    unsafe { replace(at, entry, hook)? };
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn hook(a: u64, b: u64) -> u64 {
+        // SAFETY: the copy `detour` returned, the function's signature.
+        let original: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+        original(a, b) + 100
+    }
+
+    /// A function `rcx + rdx` (`mov rax, rcx; add rax, rdx; ret`) detoured: the hook runs
+    /// and reaches the function as it was through the copy of its first two instructions.
+    #[test]
+    fn detour_calls_the_original() {
+        let code = [0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xc3];
+        let at = super::near(0x1_4000_0000, 64).expect("memory");
+        // SAFETY: our own executable memory, 64 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        // SAFETY: the function just written, its first 6 bytes two whole instructions.
+        let copy = unsafe { super::detour(at, &code[..6], &[], hook as *const () as usize) }.expect("detoured");
+        ORIGINAL.store(copy, Ordering::Release);
+        // SAFETY: the detoured function, `win64`, two integer arguments.
+        let f: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(at) };
+        assert_eq!(f(2, 3), 105);
+        // Another build's bytes are refused, and nothing changes.
+        assert!(matches!(unsafe { super::detour(at, &code[..6], &[], 0) }, Err(super::Refused::OtherCode(..))));
+    }
+}

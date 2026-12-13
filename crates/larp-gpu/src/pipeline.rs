@@ -911,8 +911,8 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics; on macOS too).
-#[cfg(any(feature = "diagnostics", target_os = "macos"))]
+/// Counts a draw or dispatch dropped for `why` (diagnostics).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_why(why: String) {
     note_why_of(std::ptr::null_mut(), why);
 }
