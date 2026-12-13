@@ -136,6 +136,17 @@ host_forward! {
     WaitForSingleObject(h, ms);
 }
 
+/// `DiscardVirtualMemory`: the pages' content goes back to the system and the range stays
+/// committed, its content undefined (`madvise(MADV_FREE)`); 0 (`ERROR_SUCCESS`) when done.
+/// larp-gpu gives up streamed textures' pages with it once they are on the card
+/// (`larp_gpu::streamed`).
+#[unsafe(no_mangle)]
+pub extern "win64" fn DiscardVirtualMemory(address: usize, size: usize) -> usize {
+    // SAFETY: committed pages larp-gpu names, which nothing reads again until rewritten.
+    let r = unsafe { libc::madvise(address as *mut libc::c_void, size, libc::MADV_FREE) };
+    if r == 0 { 0 } else { 87 } // ERROR_INVALID_PARAMETER
+}
+
 /// `WaitOnAddress`: waits while the `size` bytes at `address` equal those at `compare`.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WaitOnAddress(address: usize, compare: usize, size: usize, ms: usize) -> usize {

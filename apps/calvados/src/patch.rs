@@ -209,3 +209,21 @@ mod tests {
         assert!(matches!(unsafe { super::detour(at, &code[..6], &[], 0) }, Err(super::Refused::OtherCode(..))));
     }
 }
+
+/// [`detour`], storing what to call for the function as it was in `original` (larp's
+/// `larp_loader::detour` form, for code ported from larp).
+///
+/// # Safety
+/// As [`detour`].
+pub unsafe fn detour_into(
+    at: usize,
+    entry: &[u8],
+    rip_relative: &[usize],
+    hook: usize,
+    original: &std::sync::atomic::AtomicUsize,
+) -> Result<(), Refused> {
+    // SAFETY: the caller's contract.
+    let was = unsafe { detour(at, entry, rip_relative, hook) }?;
+    original.store(was, std::sync::atomic::Ordering::Release);
+    Ok(())
+}

@@ -10,6 +10,8 @@
 mod memory;
 mod mips;
 mod pager;
+mod pieces;
+mod streamed;
 mod tables;
 mod watchdog;
 
@@ -37,6 +39,10 @@ pub fn install(path: &std::path::Path, base: usize) {
         Ok(()) => applied.push("range allocator locked"),
         Err(e) => eprintln!("calvados: hooks: range allocator not locked ({e})"),
     }
+    match pieces::install(&hash, base) {
+        Ok(()) => applied.push("buffer pieces"),
+        Err(e) => eprintln!("calvados: hooks: buffer pieces not applied ({e})"),
+    }
     match pager::stream_pager(&hash, base) {
         Ok(()) => applied.push("stream pager"),
         Err(e) => eprintln!("calvados: hooks: stream pager not applied: {e}"),
@@ -46,6 +52,8 @@ pub fn install(path: &std::path::Path, base: usize) {
         Ok(()) => applied.push("mip streaming"),
         Err(e) => eprintln!("calvados: hooks: mip streaming not applied: {e}"),
     }
+    streamed::streamed_final(&hash, base);
+    applied.push("streamed chunks final");
     match tables::global_tables(&hash, base) {
         Ok(()) => applied.push("global tables"),
         Err(e) => eprintln!("calvados: hooks: global tables not applied ({e}): threads may rewrite a shared table while another reads it"),
@@ -54,6 +62,8 @@ pub fn install(path: &std::path::Path, base: usize) {
         Ok(()) => applied.push("descriptor tables"),
         Err(e) => eprintln!("calvados: hooks: descriptor tables not applied ({e}): every draw that reads a descriptor table is dropped"),
     }
+    streamed::wcheap_final(&hash, base);
+    applied.push("write-combined heap final");
     match watchdog::render_phases_create(&hash, base) {
         Ok(()) => applied.push("render phases held for their pipelines"),
         Err(e) => eprintln!("calvados: hooks: render phases not held ({e}): the world may start with pipelines unmade"),
