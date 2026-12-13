@@ -3565,10 +3565,116 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::regions::why(from, to, crate::regions::Why::Unwatched);
-        self.copy(from, to);
+        #[cfg(target_os = "macos")]
+        let copied = self.copy_diff_unwatched(from, to);
+        #[cfg(not(target_os = "macos"))]
+        let copied = {
+            self.copy(from, to);
+            to - from
+        };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        crate::copystat::whole(from, copied, started.elapsed().as_micros() as u64);
+        copied
+    }
+
+    /// On macOS, unwatched buffers (such as the write-combined heap, left unguarded because
+    /// Rosetta cannot recover from a write fault in AVX `vcvtps2ph`) are compared in 4 KiB
+    /// chunks against `self.data` after their first copy so unchanged pages neither dirty
+    /// upload memory nor trigger multi-gigabyte GPU `CopyBufferRegion` stalls.
+    #[cfg(target_os = "macos")]
+    fn copy_diff_unwatched(&self, from: usize, to: usize) -> usize {
+        const CHUNK: usize = 4096;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let len = to - from;
+        if len < CHUNK || crate::regions::touches_taken(from, len) {
+            return self.copy(from, to);
+        }
+        let in_heap = crate::regions::in_committed_heap(from, len);
+        let _reading = if in_heap {
+            None
+        } else {
+            let guard = crate::watch::title_memory_reading_now(from, len);
+            if guard.is_none() || !crate::titleviews::shown(from, len) {
+                return self.copy(from, to);
+            }
+            guard
+        };
+        let base_page = start / PAGE;
+        let first_page = from / PAGE;
+        let last_page = to.div_ceil(PAGE);
+        let page_count = last_page - first_page;
+        let was_copied: Vec<bool> = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            (first_page..last_page)
+                .map(|p| copied.get(p - base_page).is_some_and(|&v| v != 0))
+                .collect()
+        };
+        let mut copied_bytes = 0usize;
+        let mut run: Option<(usize, usize)> = None;
+        let mut flush = |run: &mut Option<(usize, usize)>, bytes: &mut usize| {
+            if let Some((a, b)) = run.take() {
+                // SAFETY: `[a, b)` lies within committed readable title memory (`in_heap` or
+                // `shown` under `_reading`) and within `[start, end)` of `self.data`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(a as *const u8, self.data.add(a - start), b - a);
+                }
+                self.card_changed(a - start, b - start);
+                *bytes += b - a;
+            }
+        };
+        let mut cur = from;
+        while cur < to {
+            let next = ((cur + CHUNK) & !(CHUNK - 1)).min(to);
+            let n = next - cur;
+            let page_idx = (cur / PAGE) - first_page;
+            let dirty = if page_idx < page_count && was_copied[page_idx] {
+                // SAFETY: `cur..next` is committed readable title memory and `self.data + (cur - start)`
+                // is inside the host mapping of `self.len` bytes.
+                let (src, dst) = unsafe {
+                    (
+                        std::slice::from_raw_parts(cur as *const u8, n),
+                        std::slice::from_raw_parts(self.data.add(cur - start), n),
+                    )
+                };
+                src != dst
+            } else {
+                true
+            };
+            if dirty {
+                match &mut run {
+                    Some((_, b)) if *b == cur => *b = next,
+                    Some(_) => {
+                        flush(&mut run, &mut copied_bytes);
+                        run = Some((cur, next));
+                    }
+                    None => run = Some((cur, next)),
+                }
+            } else if run.is_some() {
+                flush(&mut run, &mut copied_bytes);
+            }
+            cur = next;
+        }
+        flush(&mut run, &mut copied_bytes);
+        // Mark only 64 KiB pages completely covered by `[from, to)` as initialized, so partial
+        // boundary pages never skip an uncopied neighbour on a later ask.
+        {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for p in first_page..last_page {
+                let p_start = (p * PAGE).max(start);
+                let p_end = ((p + 1) * PAGE).min(end);
+                if p_start >= from && p_end <= to
+                    && let Some(slot) = copied.get_mut(p - base_page)
+                    && *slot == 0
+                {
+                    *slot = 1;
+                }
+            }
+        }
+        copied_bytes
     }
 
     /// Copies the pages of `[from, to)` written after their last copy

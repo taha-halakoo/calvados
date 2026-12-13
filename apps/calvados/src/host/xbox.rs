@@ -136,14 +136,23 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u3
             if kind & MEM_COMMIT != 0 {
                 // SAFETY: commits pages of the title's reservation.
                 let ok = unsafe { libc::mprotect(base as *mut libc::c_void, size, prot) } == 0;
-                return if ok { base } else { 0 };
+                if ok {
+                    larp_gpu::regions::reserved(base, size, kind, flags, protect, true);
+                    return base;
+                }
+                return 0;
             }
+            larp_gpu::regions::reserved(base, size, kind, flags, protect, true);
             return base;
         }
         if kind & MEM_COMMIT != 0 {
             // SAFETY: commits pages of the title's reservation.
             let ok = unsafe { libc::mprotect(base as *mut libc::c_void, size, prot) } == 0;
-            return if ok { base } else { 0 };
+            if ok {
+                larp_gpu::regions::reserved(base, size, kind, flags, protect, true);
+                return base;
+            }
+            return 0;
         }
         // A reservation at the title's address.
         let mut at = base as u64;
@@ -155,6 +164,7 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u3
             return 0;
         }
         super::memory::register(base, size, protect, false);
+        larp_gpu::regions::reserved(base, size, kind, flags, protect, true);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -168,6 +178,7 @@ pub(crate) extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u3
         return 0;
     };
     super::memory::register(at, size, protect, commit);
+    larp_gpu::regions::reserved(at, size, kind, flags, protect, false);
     at
 }
 
@@ -327,41 +338,62 @@ fn map_pages(address: usize, n: usize, pages: *const usize) -> usize {
     if n == 0 {
         return address;
     }
+    let Some(total) = n.checked_mul(PAGE) else { return 0 };
+    // Hold larp-gpu's remapping gate across the range so concurrent in-place readers
+    // (`safecopy`) wait instead of faulting mid-remap, and forget replaced views first.
+    let _changing = larp_gpu::title_memory_remapping(address, total);
+    larp_gpu::title_memory_remapped(address, total);
     if pages.is_null() {
         // SAFETY: puts back an empty reservation over the title's range.
         let r = unsafe {
-            libc::mmap(address as *mut libc::c_void, n * PAGE, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0)
+            libc::mmap(address as *mut libc::c_void, total, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0)
         };
         return if r == libc::MAP_FAILED { 0 } else { address };
     }
-    let p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the caller's array of `n` page numbers.
-    for (i, number) in unsafe { std::slice::from_raw_parts(pages, n) }.iter().enumerate() {
-        let Some(&(entry, offset)) = p.pages.get(number) else {
-            eprintln!("calvados: XMemMapPhysicalPages: unknown page {number:#x}");
-            return 0;
-        };
-        let mut at = (address + i * PAGE) as u64;
-        // SAFETY: maps one page of a memory entry over the title's reservation (aliases allowed).
-        let r = unsafe {
-            mach_vm_map(
-                task(),
-                &mut at,
-                PAGE as u64,
-                0,
-                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                entry,
-                offset,
-                0,
-                VM_PROT_RW,
-                VM_PROT_RW,
-                VM_INHERIT_NONE,
-            )
-        };
-        if r != 0 {
-            eprintln!("calvados: XMemMapPhysicalPages: mapping page {number:#x} at {at:#x} failed ({r})");
-            return 0;
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    {
+        let p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the caller's array of `n` page numbers.
+        for (i, number) in unsafe { std::slice::from_raw_parts(pages, n) }.iter().enumerate() {
+            let Some(&(entry, offset)) = p.pages.get(number) else {
+                eprintln!("calvados: XMemMapPhysicalPages: unknown page {number:#x}");
+                return 0;
+            };
+            let va = address + i * PAGE;
+            let mut at = va as u64;
+            // SAFETY: maps one page of a memory entry over the title's reservation (aliases allowed).
+            let r = unsafe {
+                mach_vm_map(
+                    task(),
+                    &mut at,
+                    PAGE as u64,
+                    0,
+                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                    entry,
+                    offset,
+                    0,
+                    VM_PROT_RW,
+                    VM_PROT_RW,
+                    VM_INHERIT_NONE,
+                )
+            };
+            if r != 0 {
+                eprintln!("calvados: XMemMapPhysicalPages: mapping page {number:#x} at {at:#x} failed ({r})");
+                return 0;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.0 + last.1 == va
+                && last.2 == entry as usize
+                && last.3 + last.1 as u64 == offset
+            {
+                last.1 += PAGE;
+            } else {
+                runs.push((va, PAGE, entry as usize, offset));
+            }
         }
+    }
+    for (va, len, section, offset) in runs {
+        larp_gpu::title_memory_view(va, len, section, offset);
     }
     address
 }
