@@ -468,3 +468,23 @@ from `cd89dd6` on).
   (`dx.op.atomicBinOp.i64`), which D3DMetal's converter does not take ("Failed to compile
   fragment function"). Kept in convert-check `rejected/compile/b3bc03d1…`.
 - No "mesh fallback: drawn" line yet in this run (the loading screen draws 13 a frame).
+
+## 2026-12-13 (night, 16:52 loading stall), Claude Code (Opus)
+
+- After A: stuck on the loading art again. `kill -USR1`: DirectStorage 24,318 reads
+  enqueued, 24,318 served, 0 failed, 0 unfinished: not a read left hanging.
+- The waiting thread (lldb on the live process): title+0x3a15850 asks the streaming
+  system for one object (`0x141420e90(handle, obj+8, 3, obj+0x10)`, priority 3), then
+  `while (!0x144e7ac10(handle)) Sleep(1)`. 0x144e7ac10 maps the handle to a streaming
+  index (0x144d9ede0) and tests that index's bit in the manager's loaded bitmap
+  (`0x144d9eda0()` + 0x16850). The trace's leftover registers give the index: **0x2f73**
+  (r8 = 0x17b = 0x2f73 >> 5). Its loaded bit is never set.
+- The assert stepped over thousands of times (title+0x4dcbc9d) is a byte-buffer append
+  whose room check fails (`[rcx+0x10] - [rcx+0x18] < size`): it returns "did not fit"
+  without copying. Not `capacities`' allocator or placer (none of its call stack is there).
+- Calvados still lacks most of larp's pre-run hooks (`apps/larp/src/run.rs` 256-293):
+  recording_threads, constant_uploads, fence_wait, capacities, range_allocator, pieces,
+  streamed_final, wcheap_final, view_pool_free, stream_band_choice, settings, weather,
+  mip_counts, speech, video_planes, heap_events (and options). larp never runs the title
+  without them, so the stall may be any path they take out. Not yet ported: they lean on
+  larp-hle (Windows memory: wcdemand, alias pool sections), which Calvados does not use.
