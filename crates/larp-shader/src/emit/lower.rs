@@ -6153,21 +6153,26 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 Ã— 32-bit product.
     ///
-    /// On macOS, a 64-bit product shifted down: D3DMetal's converter to Metal
-    /// (metal-shaderconverter) does not take DXIL's two-output multiplies
-    /// (`IMul` 41, `UMul` 42) and aborts the process on one.
+    /// On macOS, from 32-bit operations only ([`Self::mul_hi_parts`]): D3DMetal's
+    /// converter to Metal (metal-shaderconverter) aborts the process on DXIL's two-output
+    /// multiplies (`IMul` 41, `UMul` 42), and D3DMetal lowers a 64-bit multiply into one
+    /// (GTA VI's compute shader 070a5e1b3f1bd670 aborted so).
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         if cfg!(target_os = "macos") {
-            let i64t = self.s.m.int(64);
-            self.s.flags |= flags::INT64;
-            let widen = if signed { Cast::SExt } else { Cast::ZExt };
-            let a = self.s.m.cast(c, widen, a, i64t);
-            let b = self.s.m.cast(c, widen, b, i64t);
-            let product = self.s.m.bin(c, Bin::Mul, a, b);
-            let k32 = self.s.m.int_const(i64t, 32);
-            let high = self.s.m.bin(c, Bin::LShr, product, k32);
-            return self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
+            let high = self.mul_hi_parts(a, b);
+            if !signed {
+                return high;
+            }
+            // The signed high word: the unsigned one, less b where a < 0 and a where
+            // b < 0 (mod 2^32).
+            let zero = self.s.m.i32(0);
+            let a_neg = self.s.m.cmp(c, pred::SLT, a, zero);
+            let b_neg = self.s.m.cmp(c, pred::SLT, b, zero);
+            let less_b = self.s.m.select(c, a_neg, b, zero);
+            let less_a = self.s.m.select(c, b_neg, a, zero);
+            let high = self.s.m.bin(c, Bin::Sub, high, less_b);
+            return self.s.m.bin(c, Bin::Sub, high, less_a);
         }
         let i32t = self.s.t.i32;
         let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t; 2]);
@@ -6182,6 +6187,34 @@ impl<'a> Lower<'a> {
         );
         // DXIL's multiply returns {high, low}.
         self.s.m.extract(c, product, 0)
+    }
+
+    /// The unsigned high dword of `a Ã— b` from 32-bit operations: four 16 Ã— 16-bit
+    /// partial products. `mid` (below 3 Ã— 2^16) carries the middle column into the high
+    /// word; no sum here passes 2^32.
+    fn mul_hi_parts(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let (k16, mask) = (m.i32(16), m.i32(0xffff));
+        let a0 = m.bin(c, Bin::And, a, mask);
+        let a1 = m.bin(c, Bin::LShr, a, k16);
+        let b0 = m.bin(c, Bin::And, b, mask);
+        let b1 = m.bin(c, Bin::LShr, b, k16);
+        let p00 = m.bin(c, Bin::Mul, a0, b0);
+        let p01 = m.bin(c, Bin::Mul, a0, b1);
+        let p10 = m.bin(c, Bin::Mul, a1, b0);
+        let p11 = m.bin(c, Bin::Mul, a1, b1);
+        let p00_hi = m.bin(c, Bin::LShr, p00, k16);
+        let p01_lo = m.bin(c, Bin::And, p01, mask);
+        let p10_lo = m.bin(c, Bin::And, p10, mask);
+        let mid = m.bin(c, Bin::Add, p00_hi, p01_lo);
+        let mid = m.bin(c, Bin::Add, mid, p10_lo);
+        let p01_hi = m.bin(c, Bin::LShr, p01, k16);
+        let p10_hi = m.bin(c, Bin::LShr, p10, k16);
+        let mid_hi = m.bin(c, Bin::LShr, mid, k16);
+        let high = m.bin(c, Bin::Add, p11, p01_hi);
+        let high = m.bin(c, Bin::Add, high, p10_hi);
+        m.bin(c, Bin::Add, high, mid_hi)
     }
 
     /// `0 Ã— anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
@@ -11097,15 +11130,36 @@ impl<'a> Lower<'a> {
                 let x = self.src64(inst, 2)?;
                 let i64t = self.s.m.int(64);
                 self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                let product = self.s.m.bin(c, Bin::Mul, a, b);
-                let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                let (lo, hi, carry) = if cfg!(target_os = "macos") {
+                    // No 64-bit multiply (see `mul_hi`): the product's words from 32-bit
+                    // operations, the sum in two words with its carry, and the carry
+                    // out (r < x as 64 bits) from the words.
+                    let p_lo = self.s.m.bin(c, Bin::Mul, a, b);
+                    let p_hi = self.mul_hi_parts(a, b);
+                    let (x_lo, x_hi) = self.split64(x);
+                    let i32t = self.s.t.i32;
+                    let lo = self.s.m.bin(c, Bin::Add, p_lo, x_lo);
+                    let low_carry = self.s.m.cmp(c, pred::IULT, lo, p_lo);
+                    let low_carry = self.s.m.cast(c, Cast::ZExt, low_carry, i32t);
+                    let hi = self.s.m.bin(c, Bin::Add, p_hi, x_hi);
+                    let hi = self.s.m.bin(c, Bin::Add, hi, low_carry);
+                    let hi_lt = self.s.m.cmp(c, pred::IULT, hi, x_hi);
+                    let hi_eq = self.s.m.cmp(c, pred::EQ, hi, x_hi);
+                    let lo_lt = self.s.m.cmp(c, pred::IULT, lo, x_lo);
+                    let tie = self.s.m.bin(c, Bin::And, hi_eq, lo_lt);
+                    (lo, hi, self.s.m.bin(c, Bin::Or, hi_lt, tie))
+                } else {
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                    let product = self.s.m.bin(c, Bin::Mul, a, b);
+                    let r = self.s.m.bin(c, Bin::Add, product, x);
+                    let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                    let (lo, hi) = self.split64(r);
+                    (lo, hi, carry)
+                };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
