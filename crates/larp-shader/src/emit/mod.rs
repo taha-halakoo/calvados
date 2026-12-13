@@ -1176,6 +1176,16 @@ fn emit_program(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    // The console's 16-bit interstage values as 16-bit on the host too
+    // ([`host_f16`]): the outputs a pixel program reads and its inputs.
+    if host_f16() {
+        if matches!(native.stage, HwStage::Vs | HwStage::Ms | HwStage::Gs) {
+            to_f16(&mut outputs);
+        }
+        if pixel {
+            to_f16(&mut inputs);
+        }
+    }
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -1422,4 +1432,26 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// `LARP_HOST_F16=1` (off by default): the console's 16-bit float interstage values (the
+/// outputs of vertex, mesh and geometry programs, the inputs of pixel programs) declared
+/// 16-bit on the host (`SigElement::comp` 8) instead of 32-bit. Both sides of every pair
+/// follow the console's own 16-bit flags (all 11,472 GTA VI pairs link).
+///
+/// Measured on macOS (183 GTA VI mesh pairs of 9 to 21 output rows, D3DMetal 11.0_1's
+/// converter, M6): it ends Metal's 32 KiB mesh size refusals (36 to 13), but Apple's
+/// compiler crashes (XPC_ERROR_CONNECTION_INTERRUPTED) on more of them (59 to 96): 74 made
+/// against 88 with 32-bit. The two fail on partly different pairs (104 made by one or the
+/// other), so it is kept as a variant, not the default.
+pub(crate) fn host_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HOST_F16").is_ok_and(|v| v == "1"))
+}
+
+/// The 16-bit float elements of `elements` that are not system values declared 16-bit.
+pub(crate) fn to_f16(elements: &mut [container::SigElement]) {
+    for e in elements.iter_mut().filter(|e| e.half && e.comp == 9 && e.kind == 0) {
+        e.comp = 8;
+    }
 }

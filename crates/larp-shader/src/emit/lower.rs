@@ -4700,7 +4700,7 @@ impl<'a> Lower<'a> {
     /// Whether input row `row`'s channel `channel` is a float element.
     fn float_input(&self, row: u8, channel: u8) -> bool {
         self.find_input(row, channel)
-            .is_some_and(|(id, _)| self.s.inputs[id].comp == 9)
+            .is_some_and(|(id, _)| matches!(self.s.inputs[id].comp, 8 | 9))
     }
 
     fn load_input(&mut self, id: usize, col: u8) -> Val {
@@ -4716,7 +4716,21 @@ impl<'a> Lower<'a> {
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
-        let (int, bit) = (e.comp != 9, e.comp == 1);
+        let (int, bit) = (!matches!(e.comp, 8 | 9), e.comp == 1);
+        if e.comp == 8 {
+            // A 16-bit input (`super::host_f16`): loaded 16-bit, widened (exactly).
+            let entry = self.s.entry;
+            let h = self.s.m.half();
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+                self.s.m.undef(self.s.t.i32),
+            ];
+            let v = self.s.op(entry, "loadInput.f16", Attr::ReadNone, h, 4, &args);
+            let f = self.s.m.cast(entry, Cast::FpExt, v, self.s.t.f32);
+            return Val::I32(self.s.m.cast(entry, Cast::Bitcast, f, self.s.t.i32));
+        }
         let ty = if bit {
             self.s.t.i1
         } else if int {
@@ -13660,7 +13674,7 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
-        let rebuilt = Self::rebuilds_vertices() && self.s.inputs[id].comp == 9;
+        let rebuilt = Self::rebuilds_vertices() && matches!(self.s.inputs[id].comp, 8 | 9);
         let mode = match eval {
             Eval::Mode(mode) => mode,
             // Rebuilt from the interpolated element (`vertex_basis`).
@@ -13733,7 +13747,7 @@ impl<'a> Lower<'a> {
         let loaded = self.load_any_input(id, col);
         let a = float(self, loaded)?;
         let zero = self.s.m.f32(0);
-        if self.s.inputs[id].comp != 9 {
+        if !matches!(self.s.inputs[id].comp, 8 | 9) {
             return Ok((a, zero, zero));
         }
         let y = self.barycentric(Barycentric::PerspectiveCenter, 0);
@@ -15550,6 +15564,16 @@ impl<'a> Lower<'a> {
                         None => self.as_float(x),
                     };
                     (".f32", f)
+                }
+                // A 16-bit output (`super::host_f16`): the value narrowed (exact for the
+                // console's 16-bit values, which come widened from 16 bits).
+                8 => {
+                    let f = match self.floats.get(&value) {
+                        Some(&f) if half.is_none() => f,
+                        _ => self.as_float(x),
+                    };
+                    let h = self.s.m.half();
+                    (".f16", self.s.m.cast(self.cur, Cast::FpTrunc, f, h))
                 }
                 _ => (".i32", x),
             };

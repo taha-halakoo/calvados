@@ -146,6 +146,14 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   nothing, 5 of 7 crashers are made (2 then over the mesh size); with one that reads every
   mesh output, 4 of 7: the pair matters (Metal's pruning of unread mesh outputs is one
   trigger, not the only one). All three installed D3DMetal engines ship the same converter.
+  **By output rows (2026-12-13 evening, 183 mesh pairs, 15 per row count):** made with
+  9 rows 14/15, 12 rows 11/15, 15 rows 5/15, 16-18 rows 2-4/15, 19-21 rows 0. 16-bit
+  outputs (`LARP_HOST_F16=1`, larp-shader, off by default) end most size refusals but
+  crash more: 74 made against 88 (104 made by one or the other). Not helping either:
+  `LARP_MESH_EXACT`, `meshThreadgroupSizeIsMultipleOfThreadExecutionWidth`. About 5,000
+  of the 9,050 mesh pairs have 9 rows or more. **Fix in progress:** run those mesh
+  pipelines without a Metal mesh function (the mesh program as a compute dispatch that
+  writes vertices and indices, then a plain draw).
   The log: D3DMetal's no-op lines go to `~/Games/calvados/d3dmetal-noops.log`
   (`apps/calvados/src/noops.rs`), a summary line every 10 s takes their place
   (`CALVADOS_D3DMETAL_LOG=all` for the old stream).

@@ -1,7 +1,8 @@
 // Builds a mesh render pipeline from two metallibs (from metal_ir_convert.c / D3DMetal's converter) as
 // D3DMetal does, to reproduce Apple's compiler crashes offline (XPC_ERROR_CONNECTION_INTERRUPTED).
 // clang -arch x86_64 -fobjc-arc -framework Metal -framework Foundation -o mesh_pipeline mesh_pipeline.m
-// MESH_MAX=128 sets maxTotalThreadsPerMeshThreadgroup.
+// MESH_MAX=128 sets maxTotalThreadsPerMeshThreadgroup; MESH_SIMD=1 sets
+// meshThreadgroupSizeIsMultipleOfThreadExecutionWidth.
 // meshpso <mesh.metallib> <frag.metallib>: makes a mesh render pipeline as D3DMetal would.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -22,6 +23,7 @@ int main(int argc, char **argv) {
         m.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         m.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         if (getenv("MESH_MAX")) m.maxTotalThreadsPerMeshThreadgroup = atoi(getenv("MESH_MAX"));
+        if (getenv("MESH_SIMD")) m.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
         NSError *e = nil;
         id ps = [d newRenderPipelineStateWithMeshDescriptor:m options:0 reflection:nil error:&e];
         printf("%s\n", ps ? "MADE" : e.localizedDescription.UTF8String);

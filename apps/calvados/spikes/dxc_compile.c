@@ -33,11 +33,11 @@ int main(int argc, char **argv) {
     default_include(utils, &include);
     wchar_t wsrc[1024], wprof[32];
     mbstowcs(wsrc, argv[2], 1024); mbstowcs(wprof, argv[3], 32);
-    const wchar_t *args[] = {wsrc, L"-T", wprof, L"-E", L"main", L"-HV", L"2021", L"-O3", L"-Qstrip_reflect"};
+    const wchar_t *args[] = {wsrc, L"-T", wprof, L"-E", L"main", L"-HV", L"2021", L"-O3", L"-Qstrip_reflect", L"-enable-16bit-types"};
     DxcBuffer buf = {src, (size_t)n, 0};
     void *result = 0;
     long (*compile)(void *, const DxcBuffer *, const wchar_t **, uint32_t, void *, const GUID *, void **) = slot(compiler, 3);
-    long hr = compile(compiler, &buf, args, 9, include, &IID_IDxcResult, &result);
+    long hr = compile(compiler, &buf, args, getenv("DXC_16BIT") ? 10 : 9, include, &IID_IDxcResult, &result);
     if (hr < 0 || !result) { printf("compile call failed 0x%lx\n", hr & 0xffffffff); return 1; }
     long status = 0;
     ((long (*)(void *, long *))slot(result, 3))(result, &status);

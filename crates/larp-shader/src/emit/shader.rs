@@ -263,6 +263,9 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// 16-bit values in the signature (`comp` 8): LowPrecisionPresent and
+    /// UseNativeLowPrecision, as DXC sets them with 16-bit types (`SFI0` 0x40000).
+    pub const NATIVE_16: u64 = 1 << 5 | 1 << 23;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -1210,7 +1213,13 @@ impl Shader {
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
 
+        if self.inputs.iter().chain(&self.outputs).any(|e| e.comp == 8) {
+            self.flags |= flags::NATIVE_16;
+        }
         let mut features = 0u64;
+        if self.flags & flags::NATIVE_16 != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }

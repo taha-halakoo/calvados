@@ -393,3 +393,22 @@ from `cd89dd6` on).
   dispatch writing vertices and indices, then a plain draw).
 - The experiment switches (`LARP_MESH_F16_INT`, `LARP_MESH_DROP`) are not committed (a
   larp-shader source change re-translates every shader); `LARP_LINK_CHECK_ONLY` is (tests).
+
+## 2026-12-13 (night), Claude Code (Opus)
+
+- larp-shader: native 16-bit interstage values (`LARP_HOST_F16=1`, in the shader cache
+  key, off by default). The console's 16-bit float outputs of vertex, mesh and geometry
+  programs and the inputs of pixel programs are declared F16 (signature comp 8, D3D
+  FLOAT16 6), stored with `store*Output.f16` (fptrunc) and loaded with `loadInput.f16`
+  (fpext); shader flags 1<<5 | 1<<23 and SFI0 0x40000, as DXC writes them (checked
+  against a DXC `-enable-16bit-types` mesh and pixel shader). The bitcode writer gained
+  `half` and FpTrunc/FpExt. The rectangle-list geometry shader follows. All 11,472 pairs
+  link either way; 147 lib tests pass either way.
+- Measured (183 mesh pairs of 9-21 rows): 88 made with 32-bit outputs, 74 with 16-bit
+  (size refusals 36 to 13, compiler crashes 59 to 96). Not the fix, so off. Also no help:
+  `LARP_MESH_EXACT=1` and `meshThreadgroupSizeIsMultipleOfThreadExecutionWidth`.
+- The XPC crash grows with the output rows (19+ rows: none made). The way to 100% is not
+  giving Metal those mesh functions at all: the compute fallback (next).
+- Spikes: `metal_ir_convert.c` writes the metallib with a third argument;
+  `mesh_pipeline.m` has `MESH_SIMD=1`. (The scratch tools were lost to an `rm -rf` of the
+  scratch folder by me; rebuilt from these spikes.)

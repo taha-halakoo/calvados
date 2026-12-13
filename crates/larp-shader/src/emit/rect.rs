@@ -27,7 +27,7 @@
 //! first vertex follows from the hardware's provoking-vertex setting for
 //! triangles; it is not measured on a rectangle.
 
-use super::bitcode::{Attr, Bin, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Geometry, Shader};
 use crate::ShaderError;
@@ -54,7 +54,12 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
             None => Ok(Vec::new()),
         }
     };
-    let outputs = sig(&Container::parse(vs)?, FourCC::OSG1)?;
+    let mut outputs = sig(&Container::parse(vs)?, FourCC::OSG1)?;
+    // The vertex program's 16-bit outputs stay 16-bit (`super::host_f16`): its
+    // container says 16-bit, which reads back as the console's flag.
+    if super::host_f16() {
+        super::to_f16(&mut outputs);
+    }
     let (wanted, vertex_order) = match ps {
         Some(ps) => {
             let ps = Container::parse(ps)?;
@@ -206,7 +211,7 @@ fn build(
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let input = &s.inputs[id];
-        let float = input.comp == 9;
+        let float = matches!(input.comp, 8 | 9);
         let flat = !float
             || ps_inputs.iter().any(|e| {
                 e.interp == 1 && input.name.eq_ignore_ascii_case(&e.name) && input.index == e.index
@@ -263,18 +268,18 @@ fn build(
             block = s.m.new_block();
         }
         for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
+            let (name, half) = match s.outputs[id].comp {
+                8 => ("storeOutput.f16", true),
+                9 => ("storeOutput.f32", false),
+                _ => ("storeOutput.i32", false),
             };
             for (col, values) in columns.iter().enumerate() {
-                let args = [
-                    s.m.i32(id as u32),
-                    s.m.i32(0),
-                    s.m.i8(col as u8),
-                    values[vertex],
-                ];
+                let mut value = values[vertex];
+                if half {
+                    let h = s.m.half();
+                    value = s.m.cast(block, Cast::FpTrunc, value, h);
+                }
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col as u8), value];
                 s.op(block, name, Attr::NoUnwind, s.t.void, 5, &args);
             }
         }
@@ -318,14 +323,18 @@ fn strip_vertices<T: Copy, C: Copy>(
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = if s.inputs[id].comp == 9 {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
-    };
     let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
     let entry = s.entry;
-    s.op(entry, name, Attr::ReadNone, ty, 4, &args)
+    match s.inputs[id].comp {
+        // 16-bit (`super::host_f16`): widened, the lowering's floats are 32-bit.
+        8 => {
+            let h = s.m.half();
+            let v = s.op(entry, "loadInput.f16", Attr::ReadNone, h, 4, &args);
+            s.m.cast(entry, Cast::FpExt, v, s.t.f32)
+        }
+        9 => s.op(entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args),
+        _ => s.op(entry, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args),
+    }
 }
 
 /// Two floats are equal.
