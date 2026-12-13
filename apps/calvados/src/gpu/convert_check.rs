@@ -660,10 +660,10 @@ impl Guard {
             let _ = std::fs::File::create(ok_mark);
             return Some(true);
         }
-        self.free(h.slot);
         if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
             let _ = h.child.kill();
             let _ = h.child.wait();
+            self.free(h.slot);
             eprintln!("calvados: convert check: a pipeline took over {} s to make; passed unchecked", TIMEOUT_MS / 1000);
             return None;
         }
@@ -672,6 +672,13 @@ impl Guard {
         let log = std::fs::read_to_string(&h.log).unwrap_or_default();
         let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
         let message = lines.iter().rev().find(|l| l.contains("Fatal")).or(lines.last()).map_or("", |l| l.trim()).to_owned();
+        // Only now: a new helper in this slot starts its log afresh.
+        self.free(h.slot);
+        // The whole pipeline as the helper read it (`calvados --convert-check <D3DMetal>
+        // < <hash>.msg` makes it again, root signature and all).
+        let mut framed = (m.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(m);
+        let _ = std::fs::write(bad_mark.with_extension("msg"), framed);
         for (i, &(off, len)) in p.shaders.iter().enumerate() {
             let (off, len) = (off as usize, len as usize);
             if let Some(bytes) = p.data.get(off..off + len) {
