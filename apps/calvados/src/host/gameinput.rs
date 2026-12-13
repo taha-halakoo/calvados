@@ -11,6 +11,10 @@
 //! Keys and mouse come from the title's window only (`appkit.m`), none while it is not the
 //! key window.
 //!
+//! As larp, no presses reach the title while larp-gpu holds it at its menu until its
+//! pipelines are made (`larp_gpu::pipeline::holding_input`, the "Compiling pipelines"
+//! banner).
+//!
 //! A poll thread (a title thread: device callbacks are title code) turns host state into
 //! readings, a new one per change.
 #![allow(non_snake_case)]
@@ -132,6 +136,14 @@ unsafe extern "C" {
     fn calvados_input_pad(slot: i32, out: *mut PadState) -> i32;
 }
 
+/// Prints `what` once per `bit` (`CALVADOS: input:` lines, to follow input end to end).
+fn once(bit: u32, what: std::fmt::Arguments) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        eprintln!("calvados: input: {what}");
+    }
+}
+
 /// A pad pressed something since the start: the keyboard is then only a keyboard.
 static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
 
@@ -142,7 +154,14 @@ impl Source {
     fn pad(slot: usize) -> Option<PadState> {
         let mut pad = PadState::default();
         // SAFETY: room for one reading.
-        (unsafe { calvados_input_pad(slot as i32, &mut pad) } != 0).then_some(pad)
+        let found = unsafe { calvados_input_pad(slot as i32, &mut pad) } != 0;
+        if found {
+            once(1 << 8, format_args!("a game controller is connected (GameController.framework)"));
+            if pad.pressed() {
+                once(1 << 9, format_args!("the game controller's first press: {pad:?}"));
+            }
+        }
+        found.then_some(pad)
     }
 
     /// Keys held in the title's window, as Windows devices report them (left/right
@@ -151,7 +170,14 @@ impl Source {
         let mut held = [0u8; 128];
         let (mut buttons, mut dx, mut dy) = (0u32, 0i64, 0i64);
         // SAFETY: room for 128 keys and the mouse's state.
-        unsafe { calvados_input_keys(held.as_mut_ptr(), &mut buttons, &mut dx, &mut dy) };
+        let key = unsafe { calvados_input_keys(held.as_mut_ptr(), &mut buttons, &mut dx, &mut dy) };
+        if key != 0 {
+            once(1 << 10, format_args!("the title's window has the keyboard"));
+        }
+        if held.iter().any(|&h| h != 0) {
+            once(1 << 11, format_args!("first key held in the title's window (macOS key codes {:?})",
+                held.iter().enumerate().filter(|&(_, &h)| h != 0).map(|(c, _)| c).collect::<Vec<_>>()));
+        }
         held.iter()
             .enumerate()
             .filter(|&(_, &h)| h != 0)
@@ -613,6 +639,14 @@ impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // As larp: while larp-gpu holds the title at its menu until its pipelines are made
+        // (the "Compiling pipelines" banner), it gets no presses, so a press cannot start
+        // the world before them.
+        let holding = larp_gpu::pipeline::holding_input();
+        if holding && (pad.pressed() || !keys.is_empty()) {
+            once(64, format_args!("presses held back while pipelines compile (as larp); press again when the banner is gone"));
+        }
+        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
         let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
         self.update(devices, PAD, Value::Pad(with_keys(pad, &typed)), now, &mut events);
         self.update(devices, KEYBOARD, Value::Keys(keys), now, &mut events);
@@ -661,6 +695,7 @@ extern "win64" fn GameInputCreate(out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    once(1, format_args!("the title made its GameInput object"));
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write_unaligned(&HUB.object) };
     S_OK
@@ -706,6 +741,7 @@ extern "win64" fn timestamp(_: This) -> u64 {
 }
 
 extern "win64" fn current_reading(this: This, kind: u32, device: *const Device, out: Out) -> HRESULT {
+    once(2, format_args!("the title reads input (GetCurrentReading, kind {kind:#x})"));
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| state.slots[i].history.back().filter(|r| r.kind() & kind != 0);
@@ -807,6 +843,7 @@ extern "win64" fn register_device(
     let Some(callback) = callback else {
         return E_INVALIDARG;
     };
+    once(4, format_args!("the title asks to hear of devices (kind {kind:#x}, enumeration {enumeration})"));
     let hub = hub(this);
     let registration = Registration {
         token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
@@ -1014,6 +1051,9 @@ extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
+    if !keys.is_empty() {
+        once(32, format_args!("the title read held keys"));
+    }
     if out.is_null() {
         return 0;
     }
@@ -1025,6 +1065,9 @@ extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState
 extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            if state.pressed() {
+                once(16, format_args!("the title read a press: {state:?}"));
+            }
             // SAFETY: checked non-null.
             unsafe { out.write_unaligned(*state) };
             true

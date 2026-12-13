@@ -268,3 +268,14 @@ from `cd89dd6` on).
 - Checked: build; 3 new tests (`host::gameinput::tests`); suite 17 passed; imports ok.
   Not checked in a run yet.
 
+
+## 2026-12-13 (afternoon), Claude Code (Opus)
+
+- Run of 13:57 (input build): the user reports no keyboard or controller effect at the
+  start screen, during larp-gpu's "Compiling pipelines 861 / 60628" banner. The log shows
+  nothing of input: GameInput's methods are object calls, not traced imports.
+- Done: one-time `calvados: input:` lines along the way (window has the keyboard, first
+  key held, controller connected and first press, title made its GameInput object, asked
+  for devices, reads readings, read a press / held keys). Ported larp's hold: no presses
+  reach the title while `larp_gpu::pipeline::holding_input()` (the banner); a line says so.
+- Checked: build, input tests. Next: the user's run with these lines.
