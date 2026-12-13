@@ -17,20 +17,25 @@ fn main() {
         Ok("aarch64") => "arm64",
         _ => "x86_64",
     };
-    let obj = out.join("appkit.o");
-    let status = Command::new("clang")
-        .args(["-arch", arch, "-fno-objc-arc", "-O2", "-Wall", "-c", "src/gpu/appkit.m", "-o"])
-        .arg(&obj)
-        .status()
-        .expect("clang (Xcode command line tools) is needed to build calvados");
-    assert!(status.success(), "compiling src/gpu/appkit.m failed");
+    println!("cargo:rerun-if-changed=src/gpu/overlay.m");
+    let mut objs = Vec::new();
+    for src in ["appkit", "overlay"] {
+        let obj = out.join(format!("{src}.o"));
+        let status = Command::new("clang")
+            .args(["-arch", arch, "-fno-objc-arc", "-O2", "-Wall", "-c", &format!("src/gpu/{src}.m"), "-o"])
+            .arg(&obj)
+            .status()
+            .expect("clang (Xcode command line tools) is needed to build calvados");
+        assert!(status.success(), "compiling src/gpu/{src}.m failed");
+        objs.push(obj);
+    }
     let lib = out.join("libcalvados_appkit.a");
     let _ = std::fs::remove_file(&lib);
-    let status = Command::new("ar").arg("crs").arg(&lib).arg(&obj).status().expect("ar");
+    let status = Command::new("ar").arg("crs").arg(&lib).args(&objs).status().expect("ar");
     assert!(status.success(), "archiving appkit.o failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=calvados_appkit");
-    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "Foundation", "GameController", "AudioToolbox"] {
+    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "Foundation", "GameController", "AudioToolbox", "IOKit"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
 }

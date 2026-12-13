@@ -165,7 +165,10 @@ fn renderer() -> [(&'static str, bool); 6] {
 /// Marks the stages larp-gpu sees: a present (the first frame), the first draw of the
 /// world's mesh geometry (in game). Before the title runs.
 pub fn watch_gpu() {
-    larp_gpu::queue::on_present(|| stage(FRAME));
+    larp_gpu::queue::on_present(|| {
+        stage(FRAME);
+        crate::gpu::overlay::presented();
+    });
     larp_gpu::meshfallback::on_first_draw(|| stage(IN_GAME));
 }
 

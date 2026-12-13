@@ -3,6 +3,7 @@
 
 pub mod convert_check;
 pub mod d3dmetal;
+pub mod overlay;
 pub mod platform;
 
 use std::ffi::{CString, c_char, c_void};

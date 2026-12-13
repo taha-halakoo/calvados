@@ -794,3 +794,10 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - **Choppy sound** (Antigravity's item 3): the Spatial Audio pacer signalled the title's
     event every 2 ms while a period was free (up to 500 Hz under load); now once per period
     the output consumed. The spatial ring is 6 quanta (60 ms), was 3. spatial/wasapi tests pass.
+  - **Performance overlay** (user ask): `apps/calvados/src/gpu/overlay.m` (+ `overlay.rs`), a
+    panel over the title's window, F12 toggles (`CALVADOS_OVERLAY=0` starts hidden): FPS,
+    mean/worst frame time, frames real/generated/total, render size, CPU total and per core,
+    CPU/GPU/hottest temperatures (IOHID SoC sensors), GPU device/renderer/tiler load and memory
+    (IOAccelerator), unified memory and the title's footprint, fans (SMC), storage MB/s.
+    Checked with `spikes/overlay_test.m` on this Mac (12 cores, 45 °C, fan 1000 rpm).
+    Generated frames stay 0: no frame generation yet.

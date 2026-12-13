@@ -27,6 +27,8 @@ static _Atomic int window_key; // the title's window is the key window
 static _Atomic uint32_t mouse_buttons;
 static _Atomic int64_t mouse_dx, mouse_dy;
 static NSWindow *title_window;
+void calvados_overlay_attach(NSWindow *window);
+void calvados_overlay_toggle(void);
 
 static void clear_input(void) {
     for (int i = 0; i < 128; i++) held_keys[i] = 0;
@@ -63,6 +65,11 @@ static void input_monitor(void) {
             // Command shortcuts stay the application's; the rest are the title's (and do
             // not beep: no view takes them).
             if (e.modifierFlags & NSEventModifierFlagCommand) return e;
+            // F12: the performance overlay (overlay.m), not the title's.
+            if (e.keyCode == 111) {
+                if (e.type == NSEventTypeKeyDown && !e.isARepeat) calvados_overlay_toggle();
+                return nil;
+            }
             if (e.keyCode < 128) held_keys[e.keyCode] = e.type == NSEventTypeKeyDown;
             return nil;
         case NSEventTypeFlagsChanged:
@@ -227,6 +234,7 @@ void *calvados_window_create(const char *title, int width, int height) {
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             [win toggleFullScreen:nil];
         }
+        calvados_overlay_attach(win);
         cw->window = win;
         cw->view = [view retain];
         cw->layer = [layer retain];
