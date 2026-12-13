@@ -163,7 +163,9 @@ fn title_pairs_link() {
         for (hash, dxil) in &translated {
             std::fs::write(format!("{out}/{hash}.dxil"), dxil).unwrap();
         }
-        eprintln!("dumped {} shaders to {out}", translated.len());
+        let list: String = pairs.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
+        std::fs::write(format!("{out}/pairs.txt"), list).unwrap();
+        eprintln!("dumped {} shaders to {out} (pairs in pairs.txt)", translated.len());
     }
     let (mut title_why, mut host_why) = (BTreeMap::new(), BTreeMap::new());
     let (mut title_bad, mut host_bad, mut checked) = (0, 0, 0);

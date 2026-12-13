@@ -119,8 +119,15 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   (`RegAllocBase::allocatePhysRegs`) under `AGCModule<MeshProgramKey>::compileLLVMObject`:
   mesh pipelines (vs= empty). Deterministic for those shaders (a replay alone fails too).
   Reports in `~/Library/Logs/DiagnosticReports/MTLCompilerService-*.ips`. Those pipelines
-  are no-ops; to find what in larp-shader's mesh output trips it (offline, with the saved
-  `rejected/xpc/` pipelines and `metal_ir_convert`).
+  are no-ops. **Offline repro (2026-12-13):** `apps/calvados/spikes/mesh_pipeline.m` makes
+  a mesh pipeline from two converted metallibs: a saved xpc pair fails in 1.5 s. Every
+  translated pair dumps with `LARP_LINK_CHECK_DUMP_ALL=<dir>` (shaders and `pairs.txt`):
+  9,050 mesh pairs. In a sample, the crashers are the large mesh shaders (2,200-9,700
+  DXIL lines; all made ones under 2,600): register pressure in Apple's greedy allocator.
+  Ruled out: the f16 ops (`legacyF32ToF16`: exact narrowing crashes as often),
+  `maxTotalThreadsPerMeshThreadgroup = 128` (no change), larp-shader's passes off
+  (`LARP_SHADER_OPT=0`: 2 of 7 made). Next: lower mesh shaders' pressure (fewer live
+  values to the output writes, or splitting).
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
