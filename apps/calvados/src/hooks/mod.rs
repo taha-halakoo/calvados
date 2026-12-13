@@ -21,12 +21,15 @@ mod pieces;
 mod rest;
 mod streamed;
 mod tables;
+mod ultrawide;
 mod watchdog;
 mod weather;
 
-/// Applies the hooks for the executable at `path`, mapped at `base`, if it is a build
+/// Applies the hooks for the executable at `path` (mapped as `exe`), if it is a build
 /// `larp-game` has tables for. Call before the title runs.
-pub fn install(path: &std::path::Path, base: usize) {
+pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
+    let base = exe.m.base;
+    let image_size = exe.m.size;
     let hash = match hash(path) {
         Ok(h) => h,
         Err(e) => {
@@ -48,6 +51,11 @@ pub fn install(path: &std::path::Path, base: usize) {
     match memory::capacities(&hash, base) {
         Ok(what) => applied.push(Box::leak(what.into_boxed_str()) as &str),
         Err(e) => eprintln!("calvados: hooks: capacities not applied ({e}): the console's heap and alias pool sizes"),
+    }
+    match ultrawide::install(base, image_size) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: ultrawide patches not applied ({e})"),
     }
     match memory::range_allocator(&hash, base) {
         Ok(()) => applied.push("range allocator locked"),

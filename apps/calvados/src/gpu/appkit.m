@@ -251,10 +251,11 @@ void *calvados_window_create(const char *title, int width, int height) {
         title_window = win;
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
-        // A window by default; fullscreen on the display with CALVADOS_FULLSCREEN=1.
+        // Allow entering macOS fullscreen anytime via the green title-bar button, while
+        // starting windowed by default unless CALVADOS_FULLSCREEN=1 is requested.
+        win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
         if (getenv("CALVADOS_FULLSCREEN")) {
             win.contentAspectRatio = NSMakeSize(0, 0);
-            win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             [win toggleFullScreen:nil];
         }
         calvados_overlay_attach(win);

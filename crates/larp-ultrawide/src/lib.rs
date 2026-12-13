@@ -10,21 +10,28 @@
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
 #![allow(unsafe_code, clippy::all)]
+#![cfg_attr(not(windows), allow(dead_code))]
 mod options;
 mod patches;
 mod sys;
+#[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
 mod window;
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use sys::{SetEnvironmentVariableW, wide};
 
+#[cfg(windows)]
 fn set_env(k: &str, v: &str) {
     unsafe { SetEnvironmentVariableW(wide(k).as_ptr(), wide(v).as_ptr()) };
 }
 
 /// What [`start`] did.
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     /// The resolution the title is patched for, when one is set (res_x/res_y or auto_res).
@@ -39,6 +46,7 @@ pub struct Started {
 /// the patcher and the borderless watcher it asks for. `game_dir` is the
 /// title's folder, for the version check (its `MicrosoftGame.Config`).
 /// Call once, before the title is mapped.
+#[cfg(windows)]
 pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
     start_at(dir, game_dir, None)
 }
@@ -49,6 +57,7 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
+#[cfg(windows)]
 pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(u32, u32)>) -> Started {
     let _ = std::fs::create_dir_all(&dir);
     let _ = sys::DIR.set(dir.clone());
@@ -81,6 +90,31 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(u32, u3
             .ok();
     }
     Started { res: o.res, patching, ini: dir.join("uw-options.ini") }
+}
+
+/// Applies VI-Ultrawide's resolution, aspect-ratio, FOV, and HUD/menu scaling patches directly
+/// to a title image already mapped at `base` (used by Calvados on macOS, where `hosted = true`
+/// leaves WC heap, alias pool, and back-buffer budgets to `hooks::memory::capacities`).
+pub fn apply_to_mapped_image(
+    base: usize,
+    res: (u32, u32),
+    fov: Option<f64>,
+    hud_scale: Option<f64>,
+    loading_fill: bool,
+    hosted: bool,
+    read: &dyn Fn(usize, usize) -> Option<Vec<u8>>,
+    alloc_near: &dyn Fn(usize) -> Option<usize>,
+    write: &dyn Fn(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    let o = options::Options {
+        res: Some(res),
+        fov,
+        hud_scale,
+        loading_fill,
+        hosted,
+        ..Default::default()
+    };
+    patches::apply_in_place(base, &o, read, alloc_near, write)
 }
 
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for

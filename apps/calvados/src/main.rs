@@ -122,7 +122,7 @@ fn main() -> Result<()> {
     progress::stage(progress::LOADED);
     gpu_caches();
     // larp's title hooks for a known build, before any title code runs.
-    hooks::install(&path, exe.m.base);
+    hooks::install(&path, exe);
     if std::env::var_os("CALVADOS_LIST_STUBS").is_some() {
         for n in stubs::names() {
             eprintln!("    stub  {n}");

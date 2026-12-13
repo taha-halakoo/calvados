@@ -7,6 +7,7 @@ pub type Hwnd = *mut c_void;
 #[repr(C)] #[derive(Clone, Copy, Default)] pub struct Rect { pub l: i32, pub t: i32, pub r: i32, pub b: i32 }
 #[repr(C)] pub struct Msg { pub hwnd: Hwnd, pub message: u32, pub wparam: usize, pub lparam: isize, pub time: u32, pub pt: [i32; 2] }
 #[repr(C)] pub struct MonitorInfo { pub size: u32, pub monitor: Rect, pub work: Rect, pub flags: u32 }
+#[cfg(windows)]
 #[cfg_attr(windows, link(name = "user32"))] // MSVC builds do not link it by default
 unsafe extern "system" {
     pub fn LoadLibraryW(name: *const u16) -> *mut c_void;

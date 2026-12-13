@@ -3,11 +3,13 @@
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
 #![allow(unsafe_code)]
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::path::PathBuf;
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
+#[cfg(windows)]
 use crate::tiles;
 
 pub type Patch = (usize, Vec<u8>, Vec<u8>);
@@ -406,6 +408,7 @@ fn loading_art() -> Vec<Patch> {
 const DEVICE_THUNK: usize = 0x5F3FD80;
 const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
 
+#[cfg(windows)]
 fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
     let Some((rx, _)) = o.res else { return vec![] };
     if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
@@ -752,6 +755,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
 }
 
 /// Fresh executable memory within rel32 reach above the game image.
+#[cfg(windows)]
 fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
     let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
@@ -991,13 +995,16 @@ pub fn restore_exe() {
 }
 
 // ---- patch the mapped image in memory as soon as VIctory has mapped it ----
+#[cfg(windows)]
 #[repr(C)] struct Mbi { base: usize, alloc: usize, ap: u32, _p1: u32, size: usize, state: u32, protect: u32, ty: u32, _p2: u32 }
+#[cfg(windows)]
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
+#[cfg(windows)]
 fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let mut v = vec![0u8; n];
     let mut got = 0usize;
@@ -1063,6 +1070,7 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
+#[cfg(windows)]
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
@@ -1151,6 +1159,59 @@ pub fn memory_patcher(o: Options) {
     }
 }
 
+/// Applies VI-Ultrawide's patches directly to a mapped game image at `base` (cross-platform: used
+/// by Calvados on macOS where the title image is already mapped before title threads start).
+///
+/// `read(rva, len)` reads bytes from the mapped image (or allocated near page);
+/// `alloc_near(bytes)` allocates zero-filled RWX memory at an address > `base` within 2 GiB;
+/// `write(rva, old, new)` checks `old` and writes `new` at `base + rva`.
+pub fn apply_in_place(
+    base: usize,
+    o: &Options,
+    read: Read,
+    alloc_near_fn: &dyn Fn(usize) -> Option<usize>,
+    write: &dyn Fn(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    if !wanted(o) {
+        return Ok(0);
+    }
+    let Some(id) = image_id(read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+        return Err("mapped image does not look like a GTA VI executable".into());
+    };
+    if !is_game_image(id, read) || !version_ok(o, id) {
+        return Err(format!("unsupported game image ({:08x}-{:x})", id.0, id.1));
+    }
+    let hud_at = if hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+        let m = alloc_near_fn(HUD_MEM);
+        if m.is_none() {
+            eprintln!("uw: no memory near the game for the HUD scale");
+        }
+        m.and_then(|addr| addr.checked_sub(base))
+    } else {
+        None
+    };
+    let extra = memory_only(o, hud_at, None);
+    let extra_bad = differing(&extra, read);
+    let mut list = patch_list(o, read)
+        .map_err(|bad| format!("game code differs at {}", offsets(&bad)))?;
+    if extra_bad.is_empty() {
+        list.extend(extra);
+    } else {
+        eprintln!(
+            "uw: game code differs at {}; HUD scale and menu patches left out",
+            offsets(&extra_bad)
+        );
+    }
+    if !GATE.begin() {
+        return Err("patch gate already closed".into());
+    }
+    for (at, old, new) in &list {
+        write(*at, old, new)?;
+    }
+    GATE.finish();
+    Ok(list.len())
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1233,6 +1294,7 @@ mod tests {
         assert!(has(&a, 1.5) && !has(&a, 1.25) && has(&b, 1.25) && !has(&b, 1.5));
     }
 
+    #[cfg(windows)]
     #[test]
     fn lighting_is_only_hooked_past_4096_render_px() {
         let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();

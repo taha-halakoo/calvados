@@ -6,8 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[dependencies]
-# The title's shaders are zlib packed (tiles.rs).
+[target.'cfg(windows)'.dependencies]
+# The title's shaders are zlib packed (tiles.rs, Windows-only >4096px patch).
 miniz_oxide = "0.8"
 
 [features]

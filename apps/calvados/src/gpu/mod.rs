@@ -130,23 +130,64 @@ pub fn next_drawable(layer: usize) -> *mut c_void {
     unsafe { calvados_layer_next_drawable(layer as *mut c_void) }
 }
 
-/// The output size the title is given (`larp_gpu::set_display_size`): `CALVADOS_RESOLUTION`
-/// (`WxH`, one of the sizes the title lists: 3840x2160, 2560x1440, 1920x1080, 1664x936,
-/// 1280x720), else the largest of those that fits the main display (2560x1440 on a
-/// 3440x1440 ultrawide: 44% of 4K's pixels). The window shows it scaled at its aspect
-/// ratio; `CALVADOS_FULLSCREEN=1` opens it fullscreen (`appkit.m`). Sizes the title does not list (21:9) need
-/// larp's ultrawide patches, not ported yet.
+/// The output size the title is given (`larp_gpu::set_display_size`).
+///
+/// - `CALVADOS_RESOLUTION=WxH`: any resolution in `640..=7680` x `360..=4320` (e.g.
+///   `3440x1440`, `2560x1080`, `1920x804`, `2560x1440`, `1920x1080`), or `native`/`auto`
+///   for the main display's native pixels.
+/// - Without `CALVADOS_RESOLUTION`: on an ultrawide display (aspect > 1.85, e.g. 3440x1440)
+///   and unless `CALVADOS_ULTRAWIDE=0`, uses the display's native ultrawide pixels (capped at
+///   4096 wide) and applies `larp-ultrawide`'s resolution, aspect, and HUD scaling patches.
+///   Otherwise picks the largest of the title's own 16:9 sizes that fits the main display.
 pub fn output_size() -> (u32, u32) {
     let sizes = larp_game::settings::TITLE_SIZES;
+    let (dw, dh, _) = main_display();
+    let valid = |w: u32, h: u32| (640..=7680).contains(&w) && (360..=4320).contains(&h);
     if let Ok(v) = std::env::var("CALVADOS_RESOLUTION") {
-        let asked = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("native") || t.eq_ignore_ascii_case("display") || t.eq_ignore_ascii_case("auto") {
+            if valid(dw, dh) {
+                return (dw, dh);
+            }
+        }
+        let asked = t.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
         match asked {
-            Some(s) if sizes.contains(&s) => return s,
-            _ => eprintln!("calvados: CALVADOS_RESOLUTION={v}: not one of the title's sizes {sizes:?}; the display's is used"),
+            Some((w, h)) if valid(w, h) => return (w, h),
+            _ => eprintln!("calvados: CALVADOS_RESOLUTION={v}: expected WxH (640..7680 x 360..4320) or native; using display default"),
         }
     }
-    let (w, h, _) = main_display();
-    sizes.iter().copied().find(|&(sw, sh)| (w == 0 || sw <= w) && (h == 0 || sh <= h)).unwrap_or((1920, 1080))
+    let uw_disabled = std::env::var("CALVADOS_ULTRAWIDE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let uw_forced = std::env::var("CALVADOS_ULTRAWIDE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !uw_disabled && valid(dw, dh) && dw <= 4096 {
+        let aspect = f64::from(dw) / f64::from(dh);
+        if uw_forced || aspect > 1.85 {
+            return (dw, dh);
+        }
+    }
+    sizes.iter().copied().find(|&(sw, sh)| (dw == 0 || sw <= dw) && (dh == 0 || sh <= dh)).unwrap_or((1920, 1080))
+}
+
+/// Optional camera FOV multiplier (`CALVADOS_FOV`, `0.5..=2.0`).
+pub fn fov_scale() -> Option<f64> {
+    let raw = std::env::var("CALVADOS_FOV").ok()?;
+    let v = raw.trim().parse::<f64>().ok()?;
+    ((0.5..=2.0).contains(&v) && (v - 1.0).abs() > 1e-6).then_some(v)
+}
+
+/// Optional HUD scale multiplier (`CALVADOS_HUD_SCALE`, `0.8..=2.0`).
+pub fn hud_scale() -> Option<f64> {
+    let raw = std::env::var("CALVADOS_HUD_SCALE").ok()?;
+    let v = raw.trim().parse::<f64>().ok()?;
+    (0.8..=2.0).contains(&v).then_some(v)
+}
+
+/// True when `larp-ultrawide` patches are needed (non-standard resolution such as 21:9,
+/// or explicit FOV/HUD scale override).
+pub fn needs_ultrawide_patches() -> bool {
+    let res = output_size();
+    !larp_game::settings::TITLE_SIZES.contains(&res) || fov_scale().is_some() || hud_scale().is_some()
 }
 
 /// The main display's mode: (width, height, refresh rate in Hz).
