@@ -434,11 +434,19 @@ fn make(d: &super::d3dmetal::D3dMetal, device: usize, two: usize, m: &[u8], root
         _ => return REFUSED,
     };
     let mut pso = 0usize;
+    let started = std::time::Instant::now();
     // SAFETY: D3DMetal's pipeline method on a description inside the buffer.
     let hr = unsafe {
         let f: extern "win64" fn(usize, usize, usize, *mut usize) -> i32 = std::mem::transmute(super::d3dmetal::method(object, slot));
         f(object, base + desc, d.iid("IID_ID3D12PipelineState"), &mut pso)
     };
+    if std::env::var_os("CALVADOS_CONVERT_CHECK_DEBUG").is_some() {
+        eprintln!(
+            "calvados: convert check helper: kind {kind} slot {slot} object {object:#x}: hr {:#010x}, pso {pso:#x}, {} ms",
+            hr as u32,
+            started.elapsed().as_millis()
+        );
+    }
     if pso != 0 {
         // SAFETY: Release (slot 2) of the pipeline just made.
         unsafe {
@@ -447,7 +455,12 @@ fn make(d: &super::d3dmetal::D3dMetal, device: usize, two: usize, m: &[u8], root
         }
     }
     drop(buf);
-    if hr >= 0 { MADE } else { REFUSED }
+    if hr >= 0 {
+        MADE
+    } else {
+        eprintln!("calvados: convert check helper: D3DMetal refused a pipeline (kind {kind}): hr {:#010x}", hr as u32);
+        REFUSED
+    }
 }
 
 // ---- the pool of helpers ----
@@ -457,15 +470,30 @@ struct Helper {
     stdin: ChildStdin,
     stdout: ChildStdout,
     log: PathBuf,
+    /// Its slot: its executable is `helpers/calvados-convert-check-<slot>`.
+    slot: usize,
 }
+
+/// Helpers at most, each with an executable name of its own. D3DMetal keeps its disk
+/// shader cache in `<user cache dir>/d3dm/<executable name>/shaders.cache`, open for the
+/// life of a process with a device; a second process of that name does not convert a
+/// pipeline when it is made but later (it made GTA VI's 7c79 compute shader at once, while
+/// the title, holding the `calvados` cache, aborted on it). So a helper runs as a hard
+/// link of this executable under a name no other live process has, and converts when it
+/// makes the pipeline, as the title does. Each name has a cache folder of its own.
+const HELPERS: usize = 6;
 
 struct Guard {
     d3dmetal: PathBuf,
     /// The converter build's folder: `ok/<hash>` and `aborts/<hash>-<n>.dxil` (and `.txt`).
     dir: PathBuf,
+    /// Where the helpers' executables (hard links, or copies) are.
+    links: PathBuf,
     idle: Mutex<Vec<Helper>>,
+    /// Which slots a live helper has; a helper is awaited when all are taken.
+    slots: Mutex<[bool; HELPERS]>,
+    freed: std::sync::Condvar,
     known: Mutex<HashMap<[u8; 32], bool>>,
-    spawned: std::sync::atomic::AtomicU32,
 }
 
 static GUARD: OnceLock<Option<Guard>> = OnceLock::new();
@@ -497,29 +525,88 @@ fn start(d3dmetal: &Path) -> Option<Guard> {
         let t = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         h.update(&t.to_le_bytes());
     }
+    // And the check's own version: answers from helpers that shared the title's
+    // executable name were made without converting (see [`HELPERS`]) and do not count.
+    h.update(b"convert check 3: helpers under executable names of their own");
     let build = h.finalize().to_hex();
     let root = match std::env::var_os("CALVADOS_CONVERT_CHECK_DIR") {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var_os("HOME")?).join("Games/calvados/cache/convert-check"),
     };
     let dir = root.join(&build.as_str()[..16]);
+    let links = root.join("helpers");
+    std::fs::create_dir_all(&links).ok()?;
     std::fs::create_dir_all(dir.join("ok")).ok()?;
     std::fs::create_dir_all(dir.join("aborts")).ok()?;
     Some(Guard {
         d3dmetal: d3dmetal.to_owned(),
         dir,
+        links,
         idle: Mutex::new(Vec::new()),
+        slots: Mutex::new([false; HELPERS]),
+        freed: std::sync::Condvar::new(),
         known: Mutex::new(HashMap::new()),
-        spawned: std::sync::atomic::AtomicU32::new(0),
     })
 }
 
 impl Guard {
-    fn spawn(&self) -> Option<Helper> {
-        let n = self.spawned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let log = self.dir.join(format!("helper-{}.log", n % 64));
+    /// The executable for helper slot `slot`: a hard link of this one (a copy where a
+    /// link cannot be made), made again when this executable changed.
+    fn executable(&self, slot: usize) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe().ok()?;
+        let path = self.links.join(format!("calvados-convert-check-{slot}"));
+        let (a, b) = (std::fs::metadata(&exe).ok()?, std::fs::metadata(&path).ok());
+        let current = b.is_some_and(|b| {
+            (b.dev(), b.ino()) == (a.dev(), a.ino()) || (b.len() == a.len() && b.mtime() >= a.mtime())
+        });
+        if !current {
+            // Made beside it, then renamed over it: another process may be starting one.
+            let tmp = self.links.join(format!(".calvados-convert-check-{slot}.{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            if std::fs::hard_link(&exe, &tmp).is_err() {
+                std::fs::copy(&exe, &tmp).ok()?;
+            }
+            std::fs::rename(&tmp, &path).ok()?;
+        }
+        Some(path)
+    }
+
+    /// A helper: an idle one, a new one in a free slot, or, all slots taken, the next
+    /// one to be given back.
+    fn take(&self) -> Option<Helper> {
+        loop {
+            if let Some(h) = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                return Some(h);
+            }
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = slots.iter().position(|&used| !used) {
+                slots[slot] = true;
+                drop(slots);
+                let h = self.spawn(slot);
+                if h.is_none() {
+                    self.free(slot);
+                }
+                return h;
+            }
+            let _unused = self.freed.wait_timeout(slots, std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn give_back(&self, h: Helper) {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        self.freed.notify_one();
+    }
+
+    fn free(&self, slot: usize) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())[slot] = false;
+        self.freed.notify_one();
+    }
+
+    fn spawn(&self, slot: usize) -> Option<Helper> {
+        let log = self.dir.join(format!("helper-{slot}.log"));
         let err = std::fs::File::create(&log).ok()?;
-        let mut child = Command::new(std::env::current_exe().ok()?)
+        let mut child = Command::new(self.executable(slot)?)
             .arg("--convert-check")
             .arg(&self.d3dmetal)
             .stdin(Stdio::piped())
@@ -527,7 +614,7 @@ impl Guard {
             .stderr(err)
             .spawn()
             .ok()?;
-        Some(Helper { stdin: child.stdin.take()?, stdout: child.stdout.take()?, child, log })
+        Some(Helper { stdin: child.stdin.take()?, stdout: child.stdout.take()?, child, log, slot })
     }
 
     /// Whether D3DMetal makes the pipeline packed in `p` without aborting.
@@ -557,8 +644,7 @@ impl Guard {
     }
 
     fn ask(&self, m: &[u8], p: &Pack, ok_mark: &Path, bad_mark: &Path, hex: &str) -> Option<bool> {
-        let taken = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let mut h = taken.or_else(|| self.spawn())?;
+        let mut h = self.take()?;
         let sent = h
             .stdin
             .write_all(&(m.len() as u32).to_le_bytes())
@@ -570,10 +656,11 @@ impl Guard {
             && h.stdout.read_exact(&mut byte).is_ok()
             && matches!(byte[0], MADE | REFUSED);
         if got {
-            self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            self.give_back(h);
             let _ = std::fs::File::create(ok_mark);
             return Some(true);
         }
+        self.free(h.slot);
         if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
             let _ = h.child.kill();
             let _ = h.child.wait();

@@ -69,8 +69,9 @@ convertguard() {
     if [ "$refused" = 2 ] && [ "$passed" = 2 ] && grep -q "concurrent (4 threads): 12 made, 12 refused" "$out/convertguard.txt" &&
         grep -q "the process survived" "$out/convertguard.txt" && grep -q "root signature: made" "$out/convertguard-root.txt" &&
         [ "$(grep "mul_hi.dxil: " "$out/convertguard-root.txt" | grep -c "hr=0x00000000")" = 2 ] &&
-        grep -q "the process survived" "$out/convertguard-root.txt"; then
-        echo "  ok   convertguard: the aborting pipeline refused (2 ways, 4 threads), the fixed one made, also with a root signature"
+        grep -q "the process survived" "$out/convertguard-root.txt" &&
+        [ -x "$out/convert-check/helpers/calvados-convert-check-0" ]; then
+        echo "  ok   convertguard: the aborting pipeline refused (2 ways, 4 threads), the fixed one made, also with a root signature; helpers under their own names"
     else
         echo "  FAIL convertguard (output: $out/convertguard.txt, $out/convertguard-root.txt)"; return 1
     fi
