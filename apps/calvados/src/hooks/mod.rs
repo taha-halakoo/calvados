@@ -7,6 +7,7 @@
 //! Ported so far: [`pager::stream_pager`], [`tables::global_tables`] and
 //! [`tables::descriptor_tables`].
 
+mod mips;
 mod pager;
 mod tables;
 
@@ -28,6 +29,11 @@ pub fn install(path: &std::path::Path, base: usize) {
     match pager::stream_pager(&hash, base) {
         Ok(()) => applied.push("stream pager"),
         Err(e) => eprintln!("calvados: hooks: stream pager not applied: {e}"),
+    }
+    // After the stream pager, as larp: mip streaming served only under handles.
+    match mips::install(&hash, base) {
+        Ok(()) => applied.push("mip streaming"),
+        Err(e) => eprintln!("calvados: hooks: mip streaming not applied: {e}"),
     }
     match tables::global_tables(&hash, base) {
         Ok(()) => applied.push("global tables"),
@@ -54,4 +60,17 @@ fn hash(path: &std::path::Path) -> std::io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+
+/// The title's static TLS block of the calling thread (its slot in the thread's TLS array),
+/// as larp's `title_tls_block`: code of ours doing what a title function does reads its
+/// thread state there.
+pub(crate) fn title_tls_block() -> usize {
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let index = crate::modules::title_tls_index().unwrap_or(0);
+    // SAFETY: the array has a slot for every TLS index of the process.
+    unsafe { ((array + index * 8) as *const usize).read() }
 }

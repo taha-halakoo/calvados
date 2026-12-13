@@ -291,3 +291,19 @@ from `cd89dd6` on).
   calls fail with the store network error), registered in `runtime::interfaces`.
 - Checked: build, suite, imports. Not yet in a run: whether the fault was XStore's.
 
+## 2026-12-13 (afternoon, later still), Claude Code (Opus)
+
+- Run of 14:09 (XStore build): XStore answers (licences asked), the same crash ~1 s after A:
+  access violation reading 0x0 at title+0x523885b.
+- Found by reading the executable (llvm-objdump, no title code run): the fault is the
+  pager pool's buddy allocator reading its page table at 0x1471BFB08, null. Its only init
+  is called from `xmem_pager_init` (RVA 0x1E6C110), which the stream pager hook replaces
+  (larp's too: no pool). The caller chain on the stack ends in
+  `tex_mip_residency_update_q` (0x140122CE0), which larp replaces whole with its mips hook
+  (`apps/larp/src/mips.rs`, table `larp_game::mips`): Calvados had not ported it.
+- Done: `apps/calvados/src/hooks/mips.rs` (larp's, `extern "win64"`, `larp_gpu::mips`,
+  `crate::patch`); `patch::call_site`; `modules::title_tls_index` and
+  `hooks::title_tls_block`; installed after the stream pager.
+- Checked: build; load-only shows "stream pager, mip streaming, global tables, descriptor
+  tables"; mips row tests 3 passed; suite 17 passed; imports ok. Not yet in a run.
+

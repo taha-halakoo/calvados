@@ -136,6 +136,11 @@ fn load(path: &Path) -> Result<&'static Module> {
         }
     }
     let tls_index = crate::thread::register_static_tls(&m);
+    if !m.info.is_dll() {
+        if let Some(i) = tls_index {
+            TITLE_TLS_INDEX.store(i, std::sync::atomic::Ordering::Release);
+        }
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_owned();
     let module: &'static Module =
         Box::leak(Box::new(Module { name, path: path.to_path_buf(), m, exports, ordinals, forwards, tls_index }));
@@ -216,4 +221,14 @@ fn bind(module: &'static Module) {
 /// `GetProcAddress` for a host DLL name: our function, else a stub.
 pub fn host_proc(dll: &str, name: &str) -> usize {
     crate::host::lookup(name).unwrap_or_else(|| crate::stubs::stub(dll, name))
+}
+
+/// The title executable's static TLS index (`usize::MAX` before it is loaded or if it has
+/// none): its slot in every thread's TLS array.
+static TITLE_TLS_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The title executable's static TLS index, once it is loaded.
+pub fn title_tls_index() -> Option<usize> {
+    let i = TITLE_TLS_INDEX.load(std::sync::atomic::Ordering::Acquire);
+    (i != usize::MAX).then_some(i)
 }

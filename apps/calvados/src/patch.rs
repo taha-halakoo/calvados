@@ -79,6 +79,24 @@ pub unsafe fn replace(at: usize, entry: &[u8], hook: usize) -> Result<(), Refuse
     Ok(())
 }
 
+/// Aims the direct call at `at` (its five bytes `old`, an `E8 rel32`) at `hook` (a
+/// `win64` function of the called one's signature), through a stub beside the title.
+///
+/// # Safety
+/// As [`patch`]; `hook` lives as long as the process.
+pub unsafe fn call_site(at: usize, old: &[u8; 5], hook: usize) -> Result<(), Refused> {
+    if old[0] != 0xe8 {
+        return Err(Refused::OtherCode(at, old.to_vec()));
+    }
+    check(at, old)?;
+    let stub = stub(at, hook)?;
+    let rel = i32::try_from(stub as i64 - (at as i64 + 5)).map_err(|_| Refused::NoRoom)?;
+    let mut new = [0xe8u8; 5];
+    new[1..].copy_from_slice(&rel.to_le_bytes());
+    // SAFETY: by the contract.
+    unsafe { patch(at, old, &new) }
+}
+
 /// Memory of ours beside the title: `[next, end)` of the current chunk.
 static NEAR: Mutex<(usize, usize)> = Mutex::new((0, 0));
 const CHUNK: usize = 1 << 20;

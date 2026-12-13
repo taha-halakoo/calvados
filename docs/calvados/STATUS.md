@@ -84,6 +84,12 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   pipeline made twice). Pipelines it refused are kept in
   `~/Games/calvados/cache/convert-check/<build>/aborts` with the message: each is a
   shader to fix in larp-shader.
+- **After the start screen (2026-12-13):** a press of A leaves the start screen; ~1 s later
+  an access violation reading 0x0 at title+0x523885b: the pager's pool page table
+  (0x1471BFB08), set up only by the title's `xmem_pager_init` (replaced: no pool), read by
+  `tex_mip_residency_update_q` (0x140122CE0) -> 0x145204D60 -> 0x14034BC70 ->
+  0x1443C4830 -> 0x14221B9E0 -> 0x145238780. larp replaces mip streaming's functions
+  (`apps/larp/src/mips.rs`); ported the same day (`hooks/mips.rs`), to confirm in a run.
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
@@ -110,7 +116,10 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
 3. larp's remaining title hooks for this build (`crates/larp-game`, installed in
    `apps/larp/src/run.rs`): `capacities`, `fence_wait`, `constant_uploads`,
    `render_phases`, `wcheap_final`, heap events and more. Applied so far: the stream pager,
-   `global_tables`, `descriptor_tables` (`apps/calvados/src/hooks`).
+   mip streaming (`hooks/mips.rs`, larp's `apps/larp/src/mips.rs`), `global_tables`,
+   `descriptor_tables` (`apps/calvados/src/hooks`). The stream pager and mip streaming
+   go together: with the pager replaced there is no page pool, and the title's own mip
+   streaming would take pool pages (it did: the crash after the start screen, below).
 4. Rtl unwinding (milestone M3): C++ exceptions and `__try` in the title.
 5. Sound out (CoreAudio). Input: port larp's `mnk` (keyboard/mouse bindings and mouse
    look, `crates/larp-hle/src/modules/gameinput/mnk.rs`, `menumouse.rs`, `mouselook.rs`)
