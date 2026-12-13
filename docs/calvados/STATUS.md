@@ -7,7 +7,7 @@ Last updated: 2026-12-14, by Claude Code (Opus): handed off to Antigravity, see 
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | Fix mesh fallback `table_slots` bank mismatch (`roots_from_graphics`) and `MESH_FALLBACK_ARGS` unfilled-slot guard | `crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/indirect.rs` | 2026-12-14 01:36 |
 
 ## Where GTA VI stands
 
