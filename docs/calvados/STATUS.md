@@ -122,6 +122,13 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   The trace now keeps where each call came from (`from title+0x...`), folds a thread's
   repeated calls into one entry (`×n`), keeps 4000 (`CALVADOS_TRACE_KEEP`) and prints
   all of it on `kill -USR1 <pid>`.
+- **Replacement shaders (2026-12-13):** larp ships 108 hand-written HLSL programs in
+  `shaders/replace/` for title programs whose translation is the wrong shape (five compute
+  programs, the shadow atlas's, do not translate at all: "a descriptor read only as data").
+  Calvados had an empty folder (`usable=0`): no dxc on macOS. `scripts/calvados-shader-replace.sh`
+  compiles them with D3DMetal's `libdxcompiler.dylib` (`apps/calvados/spikes/dxc_compile.c`,
+  larp's flags) into `~/Games/calvados/shader-replace`: 108 compiled, larp-gpu reads 94
+  usable (14 retired by larp), 5 with interfaces, 0 refused. Run it after pulling.
 - **XPC failures (5,414 in that run):** Apple's shader compiler service
   (`MTLCompilerService`) crashes: SIGSEGV at 0x0 in libLLVM's register allocator
   (`RegAllocBase::allocatePhysRegs`) under `AGCModule<MeshProgramKey>::compileLLVMObject`:

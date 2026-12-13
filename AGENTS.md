@@ -154,3 +154,9 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
 | `LARP_*` | larp-gpu's own switches (see its log lines and `crates/larp-gpu`) |
+
+## Calvados: replacement shaders
+
+After pulling, run `scripts/calvados-shader-replace.sh`: it compiles larp's `shaders/replace/*.hlsl`
+with D3DMetal's DXC into `~/Games/calvados/shader-replace`, which Calvados gives larp-gpu. Without
+it, five compute programs of GTA VI do not translate and their dispatches are dropped.

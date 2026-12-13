@@ -161,8 +161,10 @@ fn main() -> Result<()> {
 }
 
 /// larp-gpu's shader setup before the title runs: its replacement shaders (a folder of
-/// compiled `.dxil`, `LARP_SHADER_REPLACE`; an empty one by default, so its own
-/// translations are used) and its caches of translated shaders and compiled pipelines,
+/// compiled `.dxil`, `LARP_SHADER_REPLACE`, by default `~/Games/calvados/shader-replace`,
+/// which `scripts/calvados-shader-replace.sh` fills from larp's `shaders/replace/` with
+/// D3DMetal's DXC; empty, the translations are used, and five compute programs that do not
+/// translate have their dispatches dropped) and its caches of translated shaders and compiled pipelines,
 /// kept across runs under `~/Games/calvados/cache`.
 fn gpu_caches() {
     let data = host::drives_root().parent().map(std::path::Path::to_path_buf).unwrap_or_default();

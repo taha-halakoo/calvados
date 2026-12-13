@@ -343,3 +343,15 @@ from `cd89dd6` on).
   segfaulting in LLVM register allocation for mesh programs. Not ours to fix in Apple's
   compiler; larp-shader's mesh output may be changed to avoid it (open).
 
+## 2026-12-13 (evening, 16:25), Claude Code (Opus)
+
+- The user asked about the "shader: does not translate" warnings: five compute programs
+  (shadow atlas). larp has HLSL replacements for them and 103 more (`shaders/replace/`),
+  compiled by dxc in larp's build; Calvados's folder was empty.
+- Done: `apps/calvados/spikes/dxc_compile.c` (IDxcCompiler3 from D3DMetal's
+  libdxcompiler.dylib, larp's flags, default include handler);
+  `scripts/calvados-shader-replace.sh` (compiles stale ones into
+  `~/Games/calvados/shader-replace`, copies `.views`/`.interface`). 108 compiled; load-only
+  log: usable=94 with_structure_views=64 with_interface=5 refused=0. The containers carry a
+  real HASH part. AGENTS.md says to run it after pulling.
+
