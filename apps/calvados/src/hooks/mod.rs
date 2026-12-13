@@ -22,6 +22,7 @@ mod rest;
 mod streamed;
 mod tables;
 mod ultrawide;
+mod upscaler;
 mod watchdog;
 mod weather;
 
@@ -56,6 +57,11 @@ pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
         Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
         Ok(None) => {}
         Err(e) => eprintln!("calvados: hooks: ultrawide patches not applied ({e})"),
+    }
+    match upscaler::install(&hash, exe) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: upscaler not applied ({e}): title keeps its own upscaler"),
     }
     match memory::range_allocator(&hash, base) {
         Ok(()) => applied.push("range allocator locked"),

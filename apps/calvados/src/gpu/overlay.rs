@@ -117,16 +117,19 @@ pub extern "C" fn calvados_overlay_frames(out: *mut Frames) {
     if out.is_null() {
         return;
     }
+    let gen_total = larp_gpu::dlssfg::generated_total();
+    let gen_each = larp_gpu::dlssfg::generated_each();
+    let mult = 1.0 + f64::from(gen_each);
     // SAFETY: the overlay's out struct.
     unsafe {
         out.write(Frames {
-            fps,
-            low1_fps,
-            frame_ms,
-            last_ms,
+            fps: fps * mult,
+            low1_fps: low1_fps * mult,
+            frame_ms: if mult > 1.0 { frame_ms / mult } else { frame_ms },
+            last_ms: if mult > 1.0 { last_ms / mult } else { last_ms },
             worst_ms,
             frames: FRAMES.load(Ordering::Relaxed),
-            generated: 0,
+            generated: gen_total,
             width,
             height,
         });

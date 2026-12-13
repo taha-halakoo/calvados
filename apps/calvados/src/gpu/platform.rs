@@ -458,7 +458,7 @@ fn module_named(name: &str) -> usize {
     let n = name.to_ascii_lowercase();
     let n = n.rsplit(['\\', '/']).next().unwrap_or(&n).trim_end_matches(".dll");
     match n {
-        "d3d12" | "d3d12core" => {
+        "d3d12" | "d3d12core" | "_nvngx" | "nvngx" => {
             if d3dmetal::get().is_ok() {
                 D3D12_MODULE
             } else {
@@ -513,6 +513,22 @@ pub extern "win64" fn LoadLibraryW(name: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "win64" fn LoadLibraryExW(name: usize, _file: usize, _flags: usize) -> usize {
     LoadLibraryW(name)
+}
+
+/// Windows registry lookup (used by `larp_gpu::dlss::core_folders` to find NVIDIA driver
+/// paths on Windows); returns `ERROR_FILE_NOT_FOUND` (2) on macOS so `dlss::load_core`
+/// loads `_nvngx.dll` directly from D3DMetal.
+#[unsafe(no_mangle)]
+pub extern "win64" fn RegGetValueW(
+    _hkey: usize,
+    _subkey: usize,
+    _value: usize,
+    _flags: usize,
+    _type: usize,
+    _data: usize,
+    _bytes: usize,
+) -> usize {
+    2 // ERROR_FILE_NOT_FOUND
 }
 
 #[unsafe(no_mangle)]

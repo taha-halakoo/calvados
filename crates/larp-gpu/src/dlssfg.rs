@@ -360,6 +360,12 @@ pub(crate) fn dlss_wanted() -> bool {
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
+static GENERATED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Total interpolated frames generated since the start of the run.
+pub fn generated_total() -> u64 {
+    GENERATED_TOTAL.load(Relaxed)
+}
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
 /// The frames generated to each of the title's now (0: off).
@@ -454,8 +460,9 @@ fn available_dlss() -> Result<u32, String> {
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
 }
 
-/// The most frames FSR generates to one of the title's, or why it is not
-/// there: AMD's runtime, and a version of its frame generation for the card.
+/// The most frames FSR (or Apple MetalFX Frame Interpolation on macOS)
+/// generates to one of the title's, or why it is not there.
+#[cfg(not(target_os = "macos"))]
 fn available_fsr() -> Result<u32, String> {
     crate::ffx::prepare().map_err(|why| format!("AMD's FidelityFX runtime is not there: {why}"))?;
     if CAMERA_SOURCE.get().is_none() {
@@ -466,6 +473,20 @@ fn available_fsr() -> Result<u32, String> {
         return Err("AMD's FidelityFX runtime offers no frame generation on this card".to_owned());
     }
     let _ = FSR_VERSIONS.set(versions);
+    Ok(FSR_MOST)
+}
+
+#[cfg(target_os = "macos")]
+fn available_fsr() -> Result<u32, String> {
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    let name = if crate::dlss::fg_available() {
+        "MetalFX Frame Interpolation"
+    } else {
+        "GPU Motion-Vector Frame Gen (2x)"
+    };
+    let _ = FSR_VERSIONS.set(vec![name.to_owned()]);
     Ok(FSR_MOST)
 }
 
@@ -1527,6 +1548,8 @@ pub(crate) fn present(
                     vectors_scale: inputs.vectors_scale,
                     planes: inputs.planes,
                     fov: inputs.fov,
+                    aspect: view.aspect,
+                    depth_inverted: inputs.depth_inverted,
                     frame_ms,
                     reset,
                     position,
@@ -1587,6 +1610,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    GENERATED_TOTAL.fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1904,6 +1928,7 @@ fn streamline_frame(
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
+    GENERATED_TOTAL.fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for

@@ -26,6 +26,8 @@
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.
 
+#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -187,7 +189,9 @@ fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
     }
 }
 
-/// A frame generation context of the runtime's.
+/// A frame generation context of the runtime's (AMD FidelityFX on Windows, or
+/// Apple D3DMetal MetalFX Frame Interpolation via NGX Feature 11 on macOS).
+#[cfg(not(target_os = "macos"))]
 pub(crate) struct Context {
     handle: ffx::Context,
     /// The number of the next frame given to it.
@@ -198,11 +202,32 @@ pub(crate) struct Context {
     pub(crate) memory: u64,
 }
 
+#[cfg(target_os = "macos")]
+enum MacBackend {
+    MetalFx {
+        handle: usize,
+        params: usize,
+        real_out: ID3D12Resource,
+    },
+    Mvfi {
+        prev: ID3D12Resource,
+    },
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct Context {
+    backend: MacBackend,
+    next: AtomicU64,
+    pub(crate) provider: String,
+    pub(crate) memory: u64,
+}
+
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
 unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for Context {
     fn drop(&mut self) {
         let Some(api) = ffx::api() else { return };
@@ -214,6 +239,25 @@ impl Drop for Context {
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let MacBackend::MetalFx { handle, params, .. } = self.backend {
+            let Some(ngx) = crate::dlss::ngx() else { return };
+            let _held = crate::dlss::lock();
+            // SAFETY: handle and params were created by D3DMetal NGX.
+            unsafe {
+                if handle != 0 {
+                    let _ = (ngx.release)(handle as *mut c_void);
+                }
+                if params != 0 {
+                    let _ = (ngx.destroy)(params as *mut crate::dlss::Params);
+                }
+            }
         }
     }
 }
@@ -240,6 +284,8 @@ pub(crate) struct Frame<'a> {
     pub vectors_scale: [f32; 2],
     pub planes: [f32; 2],
     pub fov: f32,
+    pub aspect: f32,
+    pub depth_inverted: bool,
     pub frame_ms: f32,
     pub reset: bool,
     /// The camera in the world: its position and its unit axes.
@@ -249,6 +295,7 @@ pub(crate) struct Frame<'a> {
     pub forward: [f32; 3],
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
@@ -355,5 +402,551 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mvfi {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// 5 descriptors per dispatch (t0 prev, t1 curr, t2 mv, t3 depth, u0 out) x 32 ring slots.
+    const SLOTS: u32 = 32;
+    const PER_SLOT: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Params {
+        pub out_w: u32,
+        pub out_h: u32,
+        pub mv_w: u32,
+        pub mv_h: u32,
+        pub mv_scale_x: f32,
+        pub mv_scale_y: f32,
+        pub depth_inverted: u32,
+        pub reset: u32,
+    }
+
+    const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
+
+    const SHADER: &str = r#"
+cbuffer Params : register(b0) {
+    uint g_out_w;
+    uint g_out_h;
+    uint g_mv_w;
+    uint g_mv_h;
+    float g_mv_scale_x;
+    float g_mv_scale_y;
+    uint g_depth_inverted;
+    uint g_reset;
+};
+
+Texture2D<float4> tPrev : register(t0);
+Texture2D<float4> tCurr : register(t1);
+Texture2D<float2> tMV   : register(t2);
+Texture2D<float>  tDepth: register(t3);
+RWTexture2D<float4> uOut : register(u0);
+SamplerState sLinear : register(s0);
+
+float luma(float3 c) {
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_out_w || tid.y >= g_out_h) {
+        return;
+    }
+    float2 inv_out = float2(1.0 / max((float)g_out_w, 1.0), 1.0 / max((float)g_out_h, 1.0));
+    float2 uv = (float2(tid.xy) + 0.5) * inv_out;
+    float4 curr_center = tCurr.SampleLevel(sLinear, uv, 0);
+    if (g_reset != 0) {
+        uOut[tid.xy] = curr_center;
+        return;
+    }
+
+    // 3x3 closest-depth velocity dilation so moving foreground objects keep crisp edges.
+    int2 mv_max = int2(max((int)g_mv_w - 1, 0), max((int)g_mv_h - 1, 0));
+    int2 mv_center = clamp(int2(uv * float2((float)g_mv_w, (float)g_mv_h)), int2(0, 0), mv_max);
+    int2 best_p = mv_center;
+    float best_d = tDepth.Load(int3(mv_center, 0));
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) continue;
+            int2 q = clamp(mv_center + int2(ox, oy), int2(0, 0), mv_max);
+            float d = tDepth.Load(int3(q, 0));
+            bool closer = (g_depth_inverted != 0) ? (d > best_d) : (d < best_d);
+            if (closer) {
+                best_d = d;
+                best_p = q;
+            }
+        }
+    }
+
+    float2 raw_mv = tMV.Load(int3(best_p, 0));
+    float2 mv_px = raw_mv * float2(g_mv_scale_x, g_mv_scale_y);
+    float2 mv_uv = mv_px / float2(max((float)g_mv_w, 1.0), max((float)g_mv_h, 1.0));
+    float mv_len = length(mv_uv);
+
+    // Guard against NaN/Inf or scene-cut teleport spikes.
+    if (!all(isfinite(mv_uv)) || mv_len > 0.25) {
+        uOut[tid.xy] = curr_center;
+        return;
+    }
+
+    // Midpoint (t = 0.5) bidirectional motion warp.
+    float2 uv_prev = clamp(uv + 0.5 * mv_uv, inv_out * 0.5, 1.0 - inv_out * 0.5);
+    float2 uv_curr = clamp(uv - 0.5 * mv_uv, inv_out * 0.5, 1.0 - inv_out * 0.5);
+    float4 c_prev = tPrev.SampleLevel(sLinear, uv_prev, 0);
+    float4 c_curr = tCurr.SampleLevel(sLinear, uv_curr, 0);
+
+    // Local 3x3 neighborhood bounds around current pixel to suppress disocclusion ghosting.
+    float3 c_min = curr_center.rgb;
+    float3 c_max = curr_center.rgb;
+    [unroll]
+    for (int cy = -1; cy <= 1; ++cy) {
+        [unroll]
+        for (int cx = -1; cx <= 1; ++cx) {
+            if (cx == 0 && cy == 0) continue;
+            float3 s = tCurr.SampleLevel(sLinear, clamp(uv + float2(cx, cy) * inv_out, 0.0, 1.0), 0).rgb;
+            c_min = min(c_min, s);
+            c_max = max(c_max, s);
+        }
+    }
+    float3 margin = max((c_max - c_min) * 0.25, float3(0.04, 0.04, 0.04));
+    float3 clamped_prev = clamp(c_prev.rgb, c_min - margin, c_max + margin);
+    float out_of_box = length(c_prev.rgb - clamped_prev);
+    float disocc = saturate(out_of_box * 6.0);
+    float luma_jump = saturate(abs(luma(c_prev.rgb) - luma(c_curr.rgb)) * 2.5 - 0.35);
+    float w_curr = lerp(0.5, 0.85, max(disocc, luma_jump * 0.6));
+
+    float3 blended = lerp(c_prev.rgb, c_curr.rgb, w_curr);
+    uOut[tid.xy] = float4(blended, curr_center.a);
+}
+"#;
+
+    pub(super) struct Pass {
+        root: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+        views: ID3D12DescriptorHeap,
+        cpu: usize,
+        gpu: u64,
+        step: u32,
+        next: AtomicU32,
+    }
+
+    unsafe impl Send for Pass {}
+    unsafe impl Sync for Pass {}
+
+    pub(super) fn srv_format_for_depth(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+        match fmt {
+            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
+            other => other,
+        }
+    }
+
+    pub(super) fn color_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+        match fmt {
+            DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+            other => other,
+        }
+    }
+
+    pub(super) fn pass(device: &ID3D12Device) -> Result<&'static Pass, String> {
+        static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
+        PASS.get_or_init(|| Pass::new(device)).as_ref().map_err(Clone::clone)
+    }
+
+    impl Pass {
+        fn new(device: &ID3D12Device) -> Result<Pass, String> {
+            let bytecode = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("MVFI shader compile failed: {e}"))?;
+            let ranges = [
+                D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 4,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: 0,
+                    OffsetInDescriptorsFromTableStart: 0,
+                },
+                D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: 0,
+                    OffsetInDescriptorsFromTableStart: 4,
+                },
+            ];
+            let params = [
+                crate::host::root_param_constants(0, CONSTANTS),
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                            NumDescriptorRanges: ranges.len() as u32,
+                            pDescriptorRanges: ranges.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let sampler = D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 1,
+                pStaticSamplers: &sampler,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            unsafe {
+                let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                    .map_err(|e| format!("MVFI SerializeRootSignature: {e}"))?;
+                let blob = blob.ok_or("MVFI root signature blob null")?;
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                let root: ID3D12RootSignature = device
+                    .CreateRootSignature(0, bytes)
+                    .map_err(|e| format!("MVFI CreateRootSignature: {e}"))?;
+                let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytecode.as_ptr().cast(), BytecodeLength: bytecode.len() },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&pso_desc)
+                    .map_err(|e| format!("MVFI CreateComputePipelineState: {e}"))?;
+                std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+                let views: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: SLOTS * PER_SLOT,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| format!("MVFI CreateDescriptorHeap: {e}"))?;
+                let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
+                let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                Ok(Pass { root, pso, views, cpu, gpu, step, next: AtomicU32::new(0) })
+            }
+        }
+
+        pub(super) fn record(
+            &self,
+            device: &ID3D12Device,
+            list: &ID3D12GraphicsCommandList,
+            prev: &ID3D12Resource,
+            curr: &ID3D12Resource,
+            mv: &ID3D12Resource,
+            depth: &ID3D12Resource,
+            out: &ID3D12Resource,
+            params: Params,
+        ) {
+            let slot = (self.next.fetch_add(1, Relaxed) % SLOTS) * PER_SLOT;
+            let cpu_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu + ((slot + i) as usize) * (self.step as usize),
+            };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: self.gpu + u64::from(slot) * u64::from(self.step),
+            };
+            let tex2d_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            unsafe {
+                let prev_fmt = color_format(prev.GetDesc().Format);
+                let curr_fmt = color_format(curr.GetDesc().Format);
+                let mv_fmt = color_format(mv.GetDesc().Format);
+                let depth_fmt = srv_format_for_depth(depth.GetDesc().Format);
+                let out_fmt = color_format(out.GetDesc().Format);
+                device.CreateShaderResourceView(prev, Some(&tex2d_srv(prev_fmt)), cpu_at(0));
+                device.CreateShaderResourceView(curr, Some(&tex2d_srv(curr_fmt)), cpu_at(1));
+                device.CreateShaderResourceView(mv, Some(&tex2d_srv(mv_fmt)), cpu_at(2));
+                device.CreateShaderResourceView(depth, Some(&tex2d_srv(depth_fmt)), cpu_at(3));
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: out_fmt,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                    },
+                };
+                device.CreateUnorderedAccessView(out, None, Some(&uav), cpu_at(4));
+                list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+                list.SetComputeRootSignature(&self.root);
+                list.SetPipelineState(&self.pso);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
+                list.SetComputeRootDescriptorTable(1, gpu);
+                list.Dispatch(params.out_w.div_ceil(8), params.out_h.div_ceil(8), 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Context {
+    /// `NVSDK_NGX_Feature_FrameGeneration` (implemented by D3DMetal via `MTLFXFrameInterpolator`).
+    const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+
+    /// Creates a frame interpolation context on macOS: uses D3DMetal's native
+    /// `MTLFXFrameInterpolator` when `FrameGeneration.Available == 1`, otherwise uses our
+    /// GPU Motion-Vector + Depth-Dilated Frame Interpolator (`MVFI 2x`) compute pass.
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, _render: [u32; 2], _flags: u32) -> Result<Context, String> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let host = crate::host::host().ok_or("no host device")?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+
+        // Prefer D3DMetal's native MetalFX Frame Interpolation when enabled by D3DMetal.
+        if crate::dlss::fg_available()
+            && let Some(ngx) = crate::dlss::ngx()
+        {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut real_out: Option<ID3D12Resource> = None;
+            if unsafe {
+                host.device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut real_out,
+                )
+            }
+            .is_ok()
+                && let Some(real_out) = real_out
+                && let Ok(list) = host.new_list()
+            {
+                let mut params = std::ptr::null_mut();
+                let mut handle = std::ptr::null_mut();
+                let created = {
+                    let _held = crate::dlss::lock();
+                    let alloc_res = unsafe { (ngx.allocate)(&mut params) };
+                    if crate::dlss::succeeded(alloc_res) && !params.is_null() {
+                        let map = crate::dlss::Map { params, layout: ngx.layout };
+                        map.set_u32(c"Width", size[0]);
+                        map.set_u32(c"Height", size[1]);
+                        map.set_u32(c"DLSSG.DynamicResolution", 1);
+                        let create_res = unsafe {
+                            (ngx.create)(list.list.as_raw(), Self::NGX_FEATURE_FRAME_GENERATION, params, &mut handle)
+                        };
+                        if crate::dlss::succeeded(create_res) && !handle.is_null() {
+                            true
+                        } else {
+                            unsafe { let _ = (ngx.destroy)(params); }
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if created {
+                    list.note_gpu_work();
+                    list.close();
+                    host.execute(&[&list]);
+                    return Ok(Context {
+                        backend: MacBackend::MetalFx {
+                            handle: handle as usize,
+                            params: params as usize,
+                            real_out,
+                        },
+                        next: AtomicU64::new(0),
+                        provider: "MetalFX Frame Interpolation".to_owned(),
+                        memory: 0,
+                    });
+                }
+            }
+        }
+
+        // GPU Motion-Vector + Depth-Dilated Frame Interpolation (MVFI 2x) compute pass.
+        let _ = mvfi::pass(&host.device)?;
+        let prev_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: mvfi::color_format(format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut prev: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &prev_desc,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut prev,
+            )
+        }
+        .map_err(|e| format!("MVFI previous frame texture failed: {e}"))?;
+        let prev = prev.ok_or("MVFI previous frame texture was null")?;
+        let memory = u64::from(size[0]) * u64::from(size[1]) * 4;
+        Ok(Context {
+            backend: MacBackend::Mvfi { prev },
+            next: AtomicU64::new(0),
+            provider: "GPU Motion-Vector Frame Gen (2x)".to_owned(),
+            memory,
+        })
+    }
+
+    /// Records frame interpolation on `list` into `f.output`.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let frame = self.next.fetch_add(1, Relaxed);
+        match &self.backend {
+            MacBackend::MetalFx { handle, params, real_out } => {
+                let ngx = crate::dlss::ngx().ok_or("NGX / MetalFX is not initialized")?;
+                let aspect = if f.aspect.is_finite() && f.aspect > 0.0 {
+                    f.aspect
+                } else {
+                    f.size[0] as f32 / f.size[1].max(1) as f32
+                };
+                let mv_scale = f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v });
+                let _held = crate::dlss::lock();
+                let map = crate::dlss::Map {
+                    params: *params as *mut crate::dlss::Params,
+                    layout: ngx.layout,
+                };
+                map.set_resource(c"DLSSG.Backbuffer", f.picture.as_raw());
+                map.set_resource(c"DLSSG.MVecs", f.vectors.as_raw());
+                map.set_resource(c"DLSSG.Depth", f.depth.as_raw());
+                map.set_resource(c"DLSSG.OutputInterpolated", f.output.as_raw());
+                map.set_resource(c"DLSSG.OutputReal", real_out.as_raw());
+                map.set_f32(c"DLSSG.CameraNear", f.planes[0]);
+                map.set_f32(c"DLSSG.CameraFar", f.planes[1]);
+                map.set_f32(c"DLSSG.CameraFOV", f.fov);
+                map.set_f32(c"DLSSG.CameraAspectRatio", aspect);
+                map.set_i32(c"DLSSG.Reset", i32::from(f.reset || frame == 0));
+                map.set_f32(c"DLSSG.MvecScaleX", mv_scale[0]);
+                map.set_f32(c"DLSSG.MvecScaleY", mv_scale[1]);
+                map.set_i32(c"DLSSG.DepthInverted", i32::from(f.depth_inverted));
+                map.set_u32(c"DLSSG.BackbufferSubrectBaseX", 0);
+                map.set_u32(c"DLSSG.BackbufferSubrectBaseY", 0);
+                map.set_u32(c"DLSSG.DepthSubrectBaseX", 0);
+                map.set_u32(c"DLSSG.DepthSubrectBaseY", 0);
+                map.set_u32(c"DLSSG.DepthSubrectWidth", f.render[0]);
+                map.set_u32(c"DLSSG.DepthSubrectHeight", f.render[1]);
+                map.set_u32(c"DLSSG.MVecsSubrectBaseX", 0);
+                map.set_u32(c"DLSSG.MVecsSubrectBaseY", 0);
+                map.set_f32(c"DLSSG.JitterOffsetX", f.jitter[0]);
+                map.set_f32(c"DLSSG.JitterOffsetY", f.jitter[1]);
+                map.set_u32(c"DLSSG.EvalFlags", 0);
+                map.set_f32(c"DLSSG.CameraRightX", f.right[0]);
+                map.set_f32(c"DLSSG.CameraRightY", f.right[1]);
+                map.set_f32(c"DLSSG.CameraRightZ", f.right[2]);
+                map.set_f32(c"DLSSG.CameraUpX", f.up[0]);
+                map.set_f32(c"DLSSG.CameraUpY", f.up[1]);
+                map.set_f32(c"DLSSG.CameraUpZ", f.up[2]);
+                map.set_f32(c"DLSSG.CameraFwdX", f.forward[0]);
+                map.set_f32(c"DLSSG.CameraFwdY", f.forward[1]);
+                map.set_f32(c"DLSSG.CameraFwdZ", f.forward[2]);
+                map.set_f32(c"DLSSG.CameraPosX", f.position[0]);
+                map.set_f32(c"DLSSG.CameraPosY", f.position[1]);
+                map.set_f32(c"DLSSG.CameraPosZ", f.position[2]);
+                let result = unsafe {
+                    (ngx.evaluate)(
+                        list.as_raw(),
+                        *handle as *const c_void,
+                        *params as *const crate::dlss::Params,
+                        std::ptr::null(),
+                    )
+                };
+                if !crate::dlss::succeeded(result) {
+                    return Err(format!("NGX EvaluateFeature(FrameGeneration) returned {result:#x}"));
+                }
+                Ok(())
+            }
+            MacBackend::Mvfi { prev } => {
+                use windows::Win32::Graphics::Direct3D12::*;
+                let host = crate::host::host().ok_or("no host device")?;
+                let pass = mvfi::pass(&host.device)?;
+                let mv_desc = unsafe { f.vectors.GetDesc() };
+                let mv_scale = f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v });
+                let params = mvfi::Params {
+                    out_w: f.size[0],
+                    out_h: f.size[1],
+                    mv_w: f.render[0].min(mv_desc.Width as u32).max(1),
+                    mv_h: f.render[1].min(mv_desc.Height).max(1),
+                    mv_scale_x: mv_scale[0],
+                    mv_scale_y: mv_scale[1],
+                    depth_inverted: u32::from(f.depth_inverted),
+                    reset: u32::from(f.reset || frame == 0),
+                };
+                pass.record(&host.device, list, prev, f.picture, f.vectors, f.depth, f.output, params);
+                // Save current picture into `prev` for the next frame's midpoint interpolation.
+                unsafe {
+                    list.ResourceBarrier(&[
+                        crate::host::transition(
+                            prev,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                        crate::host::transition(
+                            f.picture,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                    ]);
+                    list.CopyResource(prev, f.picture);
+                    list.ResourceBarrier(&[
+                        crate::host::transition(
+                            prev,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        ),
+                        crate::host::transition(
+                            f.picture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        ),
+                    ]);
+                }
+                Ok(())
+            }
+        }
     }
 }

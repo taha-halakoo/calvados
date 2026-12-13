@@ -420,8 +420,8 @@ pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
 
-// The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
-type InitProjectId = unsafe extern "C" fn(
+// The core's exports (`nvsdk_ngx.h`; Microsoft x64 `win64` on both Windows and D3DMetal/macOS).
+type InitProjectId = unsafe extern "win64" fn(
     project: *const u8,
     engine: i32,
     engine_version: *const u8,
@@ -430,14 +430,14 @@ type InitProjectId = unsafe extern "C" fn(
     version: u32,
     info: *const CommonInfo,
 ) -> u32;
-pub(crate) type GetParams = unsafe extern "C" fn(out: *mut *mut Params) -> u32;
-pub(crate) type DestroyParams = unsafe extern "C" fn(params: *mut Params) -> u32;
+pub(crate) type GetParams = unsafe extern "win64" fn(out: *mut *mut Params) -> u32;
+pub(crate) type DestroyParams = unsafe extern "win64" fn(params: *mut Params) -> u32;
 pub(crate) type CreateFeature =
-    unsafe extern "C" fn(list: *mut c_void, feature: i32, params: *mut Params, handle: *mut *mut c_void) -> u32;
+    unsafe extern "win64" fn(list: *mut c_void, feature: i32, params: *mut Params, handle: *mut *mut c_void) -> u32;
 pub(crate) type EvaluateFeature =
-    unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
-pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
-type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
+    unsafe extern "win64" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
+pub(crate) type ReleaseFeature = unsafe extern "win64" fn(handle: *mut c_void) -> u32;
+type LogCallback = unsafe extern "win64" fn(message: *const u8, level: u32, feature: i32);
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
 #[repr(C)]
@@ -515,7 +515,7 @@ impl Map {
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
         // SAFETY: the table's entry for this overload ([`Layout`]).
-        let f: unsafe extern "C" fn(*mut Params, *const u8, u32) =
+        let f: unsafe extern "win64" fn(*mut Params, *const u8, u32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_u32)) };
         // SAFETY: a live map and a terminated name.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
@@ -523,7 +523,7 @@ impl Map {
 
     pub(crate) fn set_i32(&self, name: &std::ffi::CStr, value: i32) {
         // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, i32) =
+        let f: unsafe extern "win64" fn(*mut Params, *const u8, i32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_i32)) };
         // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
@@ -531,7 +531,7 @@ impl Map {
 
     pub(crate) fn set_f32(&self, name: &std::ffi::CStr, value: f32) {
         // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, f32) =
+        let f: unsafe extern "win64" fn(*mut Params, *const u8, f32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_f32)) };
         // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
@@ -539,7 +539,7 @@ impl Map {
 
     pub(crate) fn set_resource(&self, name: &std::ffi::CStr, value: *mut c_void) {
         // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, *mut c_void) =
+        let f: unsafe extern "win64" fn(*mut Params, *const u8, *mut c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_d3d12)) };
         // SAFETY: as `set_u32`; NGX holds no reference to the resource.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
@@ -547,7 +547,7 @@ impl Map {
 
     pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
         // SAFETY: this is the void-pointer setter, with a live map and a terminated name.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
+        let f: unsafe extern "win64" fn(*mut Params, *const u8, *const c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
@@ -557,7 +557,7 @@ impl Map {
         let mut out = 0u64;
         // SAFETY: the table's entry; every overload takes a pointer to at
         // most eight bytes.
-        let f: unsafe extern "C" fn(*const Params, *const u8, *mut u64) -> u32 =
+        let f: unsafe extern "win64" fn(*const Params, *const u8, *mut u64) -> u32 =
             unsafe { std::mem::transmute(self.slot(index)) };
         // SAFETY: a live map, a terminated name and eight writable bytes.
         let result = unsafe { f(self.params, name.as_ptr().cast(), &mut out) };
@@ -584,6 +584,7 @@ pub(crate) struct Ngx {
     preset: u32,
     negate_jitter: bool,
     rr_available: bool,
+    fg_available: bool,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -599,6 +600,12 @@ pub(crate) fn ngx() -> Option<&'static Ngx> {
 
 pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
+}
+
+/// Whether NGX reports Frame Generation available directly (Apple D3DMetal MetalFX
+/// Frame Interpolation via `NVSDK_NGX_Feature_FrameGeneration = 11`).
+pub(crate) fn fg_available() -> bool {
+    NGX.get().is_some_and(|ngx| ngx.fg_available)
 }
 
 /// Whether startup would use DLSS with the RR runtime available.
@@ -691,7 +698,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
-unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
+unsafe extern "win64" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
@@ -865,6 +872,7 @@ pub fn prepare() -> Result<String, String> {
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
+    let fg_available = map.get_i32(c"FrameGeneration.Available") == Some(1);
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -889,12 +897,14 @@ pub fn prepare() -> Result<String, String> {
         preset,
         negate_jitter,
         rr_available,
+        fg_available,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}, RR {}, FG {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         if rr_available { "available" } else { "unavailable" },
+        if fg_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1977,6 +1987,161 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// Exercises NGX / D3DMetal MetalFX Temporal Scaler (`Feature 1`) and MetalFX Frame
+/// Interpolation (`Feature 11` via `crate::fsrfg`) on the host device. Used by
+/// `calvados --gpu-selftest`.
+pub(crate) fn selftest() -> String {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let prepared = match prepare() {
+        Ok(line) => line,
+        Err(why) => return format!("unavailable: {why}"),
+    };
+    let Some(host) = crate::host::host() else {
+        return format!("prepared ({prepared}), no host");
+    };
+    let Some(ngx) = ngx() else {
+        return "prepared but NGX static empty".into();
+    };
+    let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res) }.ok()?;
+        res
+    };
+
+    let (rw, rh) = (640u32, 360u32);
+    let (ow, oh) = (1280u32, 720u32);
+    let (Some(color), Some(depth), Some(mv), Some(out)) = (
+        make_tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        make_tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ) else {
+        return format!("prepared ({prepared}), texture alloc failed");
+    };
+
+    // 1. Test Super Sampling (MetalFX Temporal Scaler)
+    let sr_status = (|| -> Result<&'static str, String> {
+        let list = host.new_list().map_err(|e| format!("new_list: {e}"))?;
+        let mut params = std::ptr::null_mut();
+        let mut handle = std::ptr::null_mut();
+        {
+            let _held = lock();
+            let r = unsafe { (ngx.allocate)(&mut params) };
+            if !succeeded(r) || params.is_null() {
+                return Err(format!("AllocateParameters {r:#x}"));
+            }
+            let map = Map { params, layout: ngx.layout };
+            map.set_u32(c"Width", rw);
+            map.set_u32(c"Height", rh);
+            map.set_u32(c"OutWidth", ow);
+            map.set_u32(c"OutHeight", oh);
+            map.set_i32(c"PerfQualityValue", 0);
+            map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE);
+            let r = unsafe { (ngx.create)(list.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+            if !succeeded(r) || handle.is_null() {
+                unsafe { let _ = (ngx.destroy)(params); }
+                return Err(format!("CreateFeature(SR) {r:#x}"));
+            }
+            map.set_resource(c"Color", color.as_raw());
+            map.set_resource(c"Output", out.as_raw());
+            map.set_resource(c"Depth", depth.as_raw());
+            map.set_resource(c"MotionVectors", mv.as_raw());
+            map.set_f32(c"Jitter.Offset.X", 0.0);
+            map.set_f32(c"Jitter.Offset.Y", 0.0);
+            map.set_f32(c"MV.Scale.X", 1.0);
+            map.set_f32(c"MV.Scale.Y", 1.0);
+            map.set_u32(c"Render.Subrect.Dimensions.Width", rw);
+            map.set_u32(c"Render.Subrect.Dimensions.Height", rh);
+            map.set_f32(c"FrameTimeDeltaInMsec", 16.6);
+            map.set_f32(c"DLSS.Pre.Exposure", 1.0);
+            map.set_i32(c"Reset", 1);
+            let r = unsafe { (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null()) };
+            if !succeeded(r) {
+                unsafe { let _ = (ngx.release)(handle); let _ = (ngx.destroy)(params); }
+                return Err(format!("EvaluateFeature(SR) {r:#x}"));
+            }
+        }
+        list.note_gpu_work();
+        list.keep(&color);
+        list.keep(&depth);
+        list.keep(&mv);
+        list.keep(&out);
+        list.close();
+        host.execute(&[&list]);
+        let _held = lock();
+        unsafe {
+            let _ = (ngx.release)(handle);
+            let _ = (ngx.destroy)(params);
+        }
+        Ok("ok (640x360->1280x720)")
+    })();
+
+    // 2. Test Frame Generation (MetalFX Frame Interpolation or GPU Motion-Vector Frame Gen 2x)
+    #[cfg(target_os = "macos")]
+    let fg_status = (|| -> Result<String, String> {
+        let (Some(pic), Some(fg_out)) = (
+            make_tex(ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            make_tex(ow, oh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ) else {
+            return Err("FG texture alloc failed".into());
+        };
+        let ctx = crate::fsrfg::Context::make([ow, oh], DXGI_FORMAT_B8G8R8A8_UNORM, [rw, rh], 0)?;
+        for i in 0..2 {
+            let list = host.new_list().map_err(|e| format!("new_list: {e}"))?;
+            let frame = crate::fsrfg::Frame {
+                swap_chain: std::ptr::null_mut(),
+                depth: &depth,
+                vectors: &mv,
+                picture: &pic,
+                output: &fg_out,
+                size: [ow, oh],
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                render: [rw, rh],
+                jitter: [0.0, 0.0],
+                vectors_scale: [1.0, 1.0],
+                planes: [0.1, 1000.0],
+                fov: 1.0,
+                aspect: ow as f32 / oh as f32,
+                depth_inverted: true,
+                frame_ms: 16.6,
+                reset: i == 0,
+                position: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 0.0, 1.0],
+            };
+            ctx.generate(&list.list, &frame)?;
+            list.note_gpu_work();
+            list.keep(&depth);
+            list.keep(&mv);
+            list.keep(&pic);
+            list.keep(&fg_out);
+            list.close();
+            host.execute(&[&list]);
+        }
+        Ok(format!("ok ({}, 2 frames evaluated)", ctx.provider))
+    })();
+    #[cfg(not(target_os = "macos"))]
+    let fg_status: Result<String, String> = Ok("n/a".into());
+
+    format!("SR={sr_status:?}, FG={fg_status:?} ({prepared})")
 }
 
 #[cfg(test)]
