@@ -59,6 +59,8 @@ extern "win64" fn D3D12XboxCreateDevice(adapter: usize, params: usize, iid: usiz
     }
     progress::stage(progress::GPU);
     progress::watch_gpu();
+    // The title's XMem memory is guarded as views are (no write watches on macOS).
+    larp_gpu::set_view_test(crate::host::memory::is_xmem);
     eprintln!("calvados: the title's Xbox D3D12 device is up (larp-gpu on D3DMetal)");
     hr
 }

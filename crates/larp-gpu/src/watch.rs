@@ -2026,7 +2026,22 @@ fn faulted(g: &mut Guards, block: usize) {
 /// its copy was marked not watched for good and copied whole at every
 /// refresh, around its unmapped pages (one run: 300 such ranges, 570 MB
 /// copied a frame for them, 255 copies a frame reading around holes).
+/// A platform's own answer to "is `[start, end)` memory the title shares with the card":
+/// where `GetWriteWatch` does not exist (macOS, Calvados), the title's XMem memory (which
+/// Windows gives write watches) is guarded as views are instead of copied whole every frame.
+static VIEW_TEST: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::OnceLock::new();
+
+/// Sets the platform's view test ([`VIEW_TEST`]). Before the first copy.
+pub fn set_view_test(test: fn(usize, usize) -> bool) {
+    let _ = VIEW_TEST.set(test);
+}
+
 fn is_view(start: usize, end: usize) -> bool {
+    if let Some(test) = VIEW_TEST.get()
+        && test(start, end)
+    {
+        return true;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };

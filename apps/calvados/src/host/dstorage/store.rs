@@ -231,7 +231,7 @@ struct Files {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.read_at(out, at)? {
+        match crate::host::memory::kernel_write(out, |b| file.read_at(b, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];

@@ -206,7 +206,8 @@ extern "win64" fn ReadFile(h: Handle, buf: *mut u8, n: u32, done: *mut u32, ov: 
         Some(off) => {
             let mut total = 0;
             while total < dst.len() {
-                let k = f.read_at(&mut dst[total..], off + total as u64)?;
+                let at = off + total as u64;
+                let k = super::memory::kernel_write(&mut dst[total..], |b| f.read_at(b, at))?;
                 if k == 0 {
                     break;
                 }
@@ -217,7 +218,10 @@ extern "win64" fn ReadFile(h: Handle, buf: *mut u8, n: u32, done: *mut u32, ov: 
         None => {
             let mut total = 0;
             while total < dst.len() {
-                let k = f.read(&mut dst[total..])?;
+                let k = super::memory::kernel_write(&mut dst[total..], |b| {
+                    use std::io::Read;
+                    (&mut *f).read(b)
+                })?;
                 if k == 0 {
                     break;
                 }
@@ -605,7 +609,13 @@ extern "win64" fn _wopen(p: *const u16, flags: c_int, _mode: c_int) -> c_int {
 
 extern "win64" fn _read(fd: c_int, buf: *mut libc::c_void, n: u32) -> c_int {
     // SAFETY: the caller's buffer of `n` bytes.
-    unsafe { libc::read(fd, buf, n as usize) as c_int }
+    let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, n as usize) };
+    let r = super::memory::kernel_write(dst, |b| {
+        // SAFETY: the caller's buffer.
+        let k = unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) };
+        if k < 0 { Err(std::io::Error::last_os_error()) } else { Ok(k as c_int) }
+    });
+    r.unwrap_or(-1)
 }
 
 extern "win64" fn _write(fd: c_int, buf: *const libc::c_void, n: u32) -> c_int {

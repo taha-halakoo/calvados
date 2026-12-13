@@ -159,6 +159,7 @@ pub use host::{
     on_report, on_window_input, window_input,
 };
 pub use hostmem::title_wc_heap;
+pub use watch::set_view_test;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

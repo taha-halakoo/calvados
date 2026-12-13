@@ -1471,7 +1471,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.read_at(&mut out[done..], request.offset + done as u64) {
+        let at = request.offset + done as u64;
+        match crate::host::memory::kernel_write(&mut out[done..], |b| file.read_at(b, at)) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),

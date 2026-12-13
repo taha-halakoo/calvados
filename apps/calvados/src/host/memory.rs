@@ -308,15 +308,63 @@ fn query(addr: usize, out: *mut Mbi) -> usize {
     std::mem::size_of::<Mbi>()
 }
 
+/// The title's XMem reservations (base -> size): the memory it shares with the card.
+static XMEM: std::sync::RwLock<BTreeMap<usize, usize>> = std::sync::RwLock::new(BTreeMap::new());
+
 /// Records a reservation made elsewhere (XMem), so VirtualQuery/VirtualFree know it.
 pub fn register(base: usize, size: usize, protect: u32, committed: bool) {
     REGIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, Region { size, protect, committed });
+    XMEM.write().unwrap_or_else(|e| e.into_inner()).insert(base, size);
 }
 
 /// Releases a registered reservation.
 pub fn release(base: usize) {
+    XMEM.write().unwrap_or_else(|e| e.into_inner()).remove(&base);
     if let Some(r) = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base) {
         unmap(base, r.size);
+    }
+}
+
+/// Whether `[start, end)` lies in one of the title's XMem reservations: larp-gpu's view
+/// test on macOS (`larp_gpu::set_view_test`). Windows gives this memory write watches
+/// (larp-hle's `XMemVirtualAlloc`), which macOS has not: without the test larp-gpu copies
+/// each such buffer whole every frame (8.5 to 30 GB a frame in the first in-game runs);
+/// with it the buffers are guarded as physical-page views are, and only blocks written
+/// since are copied. Stacks and heaps are not XMem memory, so they stay unguarded.
+pub fn is_xmem(start: usize, end: usize) -> bool {
+    let x = XMEM.read().unwrap_or_else(|e| e.into_inner());
+    x.range(..=start).next_back().is_some_and(|(&b, &n)| end <= b + n)
+}
+
+/// Runs a kernel write into `buf` (a read into title memory): its pages made writable first
+/// ([`touch_for_write`]), and again for each EFAULT (a guard set again meanwhile), up to 8
+/// times.
+pub fn kernel_write<T>(buf: &mut [u8], mut op: impl FnMut(&mut [u8]) -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        touch_for_write(buf.as_mut_ptr(), buf.len());
+        match op(buf) {
+            Err(e) if e.raw_os_error() == Some(libc::EFAULT) && tries < 8 => tries += 1,
+            r => return r,
+        }
+    }
+}
+
+/// Makes `len` bytes at `buf` writable for a kernel write (a `pread` into title memory): a
+/// page larp-gpu guards ([`is_xmem`]) fails the system call with EFAULT instead of faulting,
+/// so each page is first written from here with an atomic no-op (the guard's fault marks
+/// it written and lifts the guard).
+pub fn touch_for_write(buf: *mut u8, len: usize) {
+    if len == 0 || !is_xmem(buf as usize, buf as usize + 1) {
+        return;
+    }
+    let mut at = buf as usize & !0xfff;
+    while at < buf as usize + len {
+        let p = at.max(buf as usize) as *const std::sync::atomic::AtomicU8;
+        // SAFETY: a byte of the caller's buffer; or-ing 0 changes nothing, even with other
+        // threads writing it.
+        unsafe { (*p).fetch_or(0, std::sync::atomic::Ordering::Relaxed) };
+        at += 0x1000;
     }
 }
 
