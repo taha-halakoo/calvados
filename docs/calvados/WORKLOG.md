@@ -160,3 +160,16 @@ from `cd89dd6` on).
 - Checked: build, full suite 17/17, import check. Not checked: the speed in the game.
 - Open: the assert's buffer (telemetry cache guess), five compute shaders that do not
   translate ("a descriptor read only as data"), D3DMetal's geometry-emulation refusals.
+
+## 2026-12-13 (night), Claude Code (Opus)
+
+- Done: larp-gpu's count of draws dropped by reason (`pipeline::note_drop`, `take_drops`,
+  `make::missing`) is compiled on macOS too, not only with the `diagnostics` feature, and
+  the 5-second report prints the top twelve reasons at info level there. Frame capture and
+  the per-pipeline first-drop line stay diagnostics-only.
+- Why: the run of ~03:30 made all 60,628 pipelines (the in-world cap fix works) but drew
+  nothing: 22 draws a frame dropped "without a host pipeline", none being made, and the
+  reasons are only counted with `diagnostics` (1,547 gated blocks: too heavy to turn on).
+- Checked: build without new warnings, full suite, import check.
+- Open: the user's next run, saved with `tee`, names the pipelines behind the 22 drops;
+  then fix those first (most likely vertex/pixel linking or mesh size).

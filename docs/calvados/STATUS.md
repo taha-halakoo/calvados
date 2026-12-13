@@ -11,30 +11,27 @@ Last updated: 2026-12-13 (later), by Claude Code.
 
 ## Where GTA VI stands
 
-**Reached** (run of 2026-12-13 03:23, minutes long, still running when read): the game no
-longer stops. It is in its "Game Running" state presenting at a steady 30 fps. The convert
-check refused **no** pipeline (the no-64-bit-multiply fix holds). The soft assert at
-title+0x4dcbc9d fires about 7 times a second and is stepped over (2000+ times, no harm
-seen). **No picture yet:** about 60,000 pipelines are queued (the title makes them at its
-start) and they came at about 3 a second; 21 draws a frame wait for theirs.
+**Reached** (run of 2026-12-13 ~03:30): the game runs without stopping in "Game Running" at
+30 fps, and **all 60,628 of its pipelines were made** within minutes (all pipeline workers
+in the world now). **No picture yet:** 0 draws a frame run; 22 a frame are dropped
+"without a host pipeline", with none left to make, so those pipelines failed for good.
 
-**Why so slow:** larp-gpu lets only (cores / 6) = 2 of its 8 pipeline workers run while the
-title is "in the world" (to spare gameplay stutter); the guard's helpers were nearly idle.
-**Changed for the next run (2026-12-13):** Calvados sets `LARP_IN_WORLD_PIPELINE_WORKERS`
-to the core count unless set. Also, this run saved the title's pipeline list
-(`~/Games/calvados/cache/pipelines/created-pipelines.bin`, 38 MB), so the next start queues
-them from the beginning (the folder is now made up front: the first save of the run failed
-before larp-gpu made it).
+**Why:** D3DMetal cannot make a large share of the translated pipelines and makes them
+no-ops (the log is full of "Failed to compile a pipeline, marking PSO(n) as no-op"):
+- vertex/pixel interface mismatches ("Fragment input(s) ... mismatching vertex shader
+  output", "Failed to compile fragment/vertex function"): larp-shader's outputs must
+  match what the next stage reads, as Metal requires (the pipeline-linking fix);
+- mesh shaders over Metal's limit ("Total mesh size (34816) exceeds the maximum mesh size
+  allowed (32768)");
+- geometry emulation ("Shader stage 1/2 does not match expected stage 5/7/8");
+- Metal's compiler service dropping out under the load ("XPC_ERROR_CONNECTION_INTERRUPTED");
+- five compute shaders that do not translate ("a descriptor read only as data").
 
-**Open:**
-- The soft assert: a buffer append that does not fit (data +8, capacity +0x10, used
-  +0x18; 16-byte padding records `0x1000007 | pad << 22`). A guess to check: the title's
-  telemetry cache (`T:\telemetrycache.dat` is 2 MiB), never drained with the network off.
-- Five compute shaders do not translate: "a descriptor read only as data is not
-  supported" (larp-shader; 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04,
-  002e93a6cc2aa355, dbdbf36298727135).
-- D3DMetal refuses some pipelines as no-ops: "Shader stage 1/2 does not match expected stage
-  7/8" (geometry emulation), and the vertex/fragment linking mismatches below.
+**For the next run (2026-12-13):** larp-gpu now prints, on macOS, why draws find no host
+pipeline (`draws dropped without a host pipeline: N a frame, <shaders or "refused">`, in the
+5-second report; before, only with its `diagnostics` feature). Run with the output saved
+to a file (`... 2>&1 | tee ~/Games/calvados/last-run.log`): the terminal keeps only the
+end.
 
 ## Known issues
 
