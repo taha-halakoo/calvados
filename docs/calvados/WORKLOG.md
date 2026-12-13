@@ -791,3 +791,6 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
     compute dispatch record and a draw record (groups capped by a 512 MiB buffer), then
     ExecuteIndirect(dispatch), barrier, ExecuteIndirect(draw). Clamp pipeline compiles
     (`--gpu-selftest`); tests 21/21. Not seen running.
+  - **Choppy sound** (Antigravity's item 3): the Spatial Audio pacer signalled the title's
+    event every 2 ms while a period was free (up to 500 Hz under load); now once per period
+    the output consumed. The spatial ring is 6 quanta (60 ms), was 3. spatial/wasapi tests pass.

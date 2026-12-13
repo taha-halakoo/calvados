@@ -615,6 +615,8 @@ impl AudioOutput {
             .spawn(move || {
                 let mut last_drain = Instant::now();
                 let mut last_read = ring.read_pos();
+                // Full-period clients (Spatial Audio): the read position when last signalled.
+                let mut signalled_at = ring.read_pos();
                 let mut last_cb = ring.callbacks.load(Ordering::Acquire);
                 let mut last_cb_at = Instant::now();
                 while running.load(Ordering::Acquire) {
@@ -640,8 +642,17 @@ impl AudioOutput {
                     let ev = event.load(Ordering::Acquire);
                     if ev != 0 {
                         let cur_read = ring.read_pos();
+                        // Full-period clients: once per period the output consumed (the
+                        // hardware's quantum clock), not every 2 ms while there is room
+                        // (that woke the title's mixer up to 500 times a second under load:
+                        // choppy, distorted sound).
                         let should_signal = if require_full_period {
-                            ring.free_frames() >= period_frames
+                            let consumed = cur_read.wrapping_sub(signalled_at) >= u64::from(period_frames);
+                            let fill = ring.free_frames() >= period_frames;
+                            if consumed && fill {
+                                signalled_at = cur_read;
+                            }
+                            consumed && fill
                         } else {
                             cur_read != last_read || ring.free_frames() >= period_frames
                         };
