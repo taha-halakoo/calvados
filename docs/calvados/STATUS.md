@@ -7,7 +7,7 @@ Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | Spatial Audio (`ISpatialAudioClient` / `ISpatialAudioObjectRenderStream`) on CoreAudio for GTA VI sound and loading-screen audio deadlock | `apps/calvados/src/host/wasapi.rs`, `apps/calvados/src/host/spatial.rs` (if split), `apps/calvados/tests/pe/` | 2026-12-13 |
 
 ## Where GTA VI stands
 
