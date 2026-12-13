@@ -615,3 +615,53 @@ document here; never suggest Just Cause 4; give the user the full run command.
   `audio: first sound reached CoreAudio output` (M7 100% once audio plays), and test whether
   the ported pre-run hooks resolve the loading stall (streaming index `0x2f73`) to reach
   stage 8 ("in game", M6 100%).
+
+## 2026-12-13 (night, 21:50), Antigravity (Gemini 4 Neon)
+- Done (`8618f0a`):
+  - Windows Spatial Audio on CoreAudio (`apps/calvados/src/host/spatial.rs`, wired into
+    `IMMDevice::Activate(IID_ISpatialAudioClient)` in `apps/calvados/src/host/wasapi.rs`):
+    implements `ISpatialAudioClient` (`GetStaticObjectPosition`,
+    `GetNativeStaticObjectTypeMask`, `GetMaxDynamicObjectCount`,
+    `GetSupportedAudioObjectFormatEnumerator`, `GetMaxFrameCount`,
+    `IsAudioObjectFormatSupported`, `IsSpatialAudioStreamAvailable`,
+    `ActivateSpatialAudioStream`), `IAudioFormatEnumerator` (mono 48 kHz IEEE float32),
+    `ISpatialAudioObjectRenderStream` (`GetAvailableDynamicObjectCount`, `GetService`,
+    `Start`, `Stop`, `Reset`, `BeginUpdatingAudioObjects`, `EndUpdatingAudioObjects`,
+    `ActivateSpatialAudioObject`), and `ISpatialAudioObject` (`GetBuffer`, `SetEndOfStream`,
+    `IsActive`, `GetAudioObjectType`, `SetPosition`, `SetVolume`).
+  - Backed by `wasapi::AudioOutput::new_quantum` (AudioToolbox `DefaultOutput` `AudioUnit` +
+    3-quantum / 1440-frame lock-free stereo ring) so `EventHandle` signals only when a full
+    10 ms quantum (480 frames at 48 kHz) fits in the ring. Static bed objects persist across
+    update cycles until `Release`/`Reset` (matching Windows and GTA VI's audio thread), and
+    all static beds (stereo through 7.1.4) plus dynamic 3D objects downmix to stereo float32
+    on `EndUpdatingAudioObjects`.
+  - Added `PKEY_AudioEndpoint_FormFactor` (`VT_UI4 = 1`, Speakers) to WASAPI
+    `IPropertyStore`.
+  - Added PE test `apps/calvados/tests/pe/spatial.c` and Rust unit test
+    `host::spatial::tests::static_and_dynamic_panning_and_mixing`; updated
+    `docs/calvados.md`.
+- Why: in the user's GTA VI run, the game drew the animated loading screen at 30 fps with
+  no sound and frozen card memory (`Streamed 1146, Textures 756`). Read-only `lldb` and
+  `objdump` inspection proved both zero sound and the loading-screen hang came from the
+  same missing COM interface: GTA VI's RAGE audio driver activates `IID_ISpatialAudioClient`
+  (`{BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F}`) rather than `IAudioRenderClient`. Because
+  `IMMDevice::Activate` returned `E_NOINTERFACE`, the spatial audio stream never started,
+  leaving both the audio mixer (`T#93`) and `title-main` (`T#7`) deadlocked in
+  `WaitForSingleObject(audio_sync_event, INFINITE)`, which stopped `strStreamingEngine`
+  from pumping streaming index `0x2f73`.
+- Checked:
+  - `cargo build --release -p calvados --target x86_64-apple-darwin`: ok.
+  - `scripts/calvados-tests.sh`: 21/21 passed (all 19 PE tests including `spatial`,
+    `wasapi`, `xaudio2`, `mf`, plus `metalconvert` and `convertguard`).
+  - Live CoreAudio run of `spatial.exe`: passed and printed `calvados: spatial: activated
+    stream (48000 Hz, quantum 480 frames, static_mask=0xe, max_dyn=4)`, `calvados: audio:
+    CoreAudio DefaultOutput started`, and `audio: first sound reached CoreAudio output`.
+  - `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed.
+  - `cargo test --release -p calvados --target x86_64-apple-darwin -- host::spatial::tests
+    host::wasapi::tests`: 3/3 passed.
+  - `scripts/calvados-check-imports.sh`: ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound (M1–M7 imports 100%).
+- Open: user's next GTA VI run should print `calvados: spatial: activated stream`,
+  `calvados: audio: CoreAudio DefaultOutput started`, and `audio: first sound reached
+  CoreAudio output` (M7 100%), play real sound, and unblock `title-main` /
+  `strStreamingEngine` past the loading screen toward stage 8 ("in game", M6 100%).

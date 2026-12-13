@@ -7,7 +7,7 @@ Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Spatial Audio (`ISpatialAudioClient` / `ISpatialAudioObjectRenderStream`) on CoreAudio for GTA VI sound and loading-screen audio deadlock | `apps/calvados/src/host/wasapi.rs`, `apps/calvados/src/host/spatial.rs` (if split), `apps/calvados/tests/pe/` | 2026-12-13 |
+| | | | |
 
 ## Where GTA VI stands
 
@@ -171,12 +171,18 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   and Crypt32 (network, kept off on purpose). Every counted milestone's imports (M1–M7)
   are now 100% bound (`1152/1186` total; M2 999/999, M3 71/71, M4 16/16, M5 13/13, M7
   28/28).
-- Sound (2026-12-13, `host/wasapi.rs`, `host/xaudio2.rs`, not yet run in the game): WASAPI
-  (`CLSID_MMDeviceEnumerator` -> `IMMDevice` -> `IAudioClient`/`IAudioClient2`/`IAudioClient3`
-  -> `IAudioRenderClient`, `IAudioClock`, `ISimpleAudioVolume`) and `XAudio2Create`
-  (`XAudio2_9.dll` ordinal #1) are backed by AudioToolbox `DefaultOutput` (`AudioUnit`,
-  interleaved stereo float32 with a lock-free ring buffer and multichannel downmix). M7's
-  second half in `progress.rs` flips to 100% once audible frames reach CoreAudio.
+- Sound (2026-12-13, `host/wasapi.rs`, `host/spatial.rs`, `host/xaudio2.rs`, not yet run
+  with Spatial Audio in the game): WASAPI (`CLSID_MMDeviceEnumerator` -> `IMMDevice` ->
+  `IAudioClient`/`IAudioClient2`/`IAudioClient3` -> `IAudioRenderClient`, `IAudioClock`,
+  `ISimpleAudioVolume`), **Windows Spatial Audio** (`IMMDevice::Activate(IID_ISpatialAudioClient)`
+  -> `IAudioFormatEnumerator` -> `ISpatialAudioObjectRenderStream` -> `ISpatialAudioObject`,
+  which GTA VI's RAGE audio driver uses), and `XAudio2Create` (`XAudio2_9.dll` ordinal #1)
+  are backed by AudioToolbox `DefaultOutput` (`AudioUnit`, interleaved stereo float32 with
+  a lock-free ring buffer, multichannel/spatial downmix, and quantum-paced `EventHandle`
+  signaling). Live inspection of GTA VI stuck on the loading screen with no sound showed
+  that the failed `ISpatialAudioClient` activation left both the audio mixer and
+  `title-main` deadlocked on the audio sync event, freezing `strStreamingEngine` at index
+  `0x2f73`. M7's second half in `progress.rs` flips to 100% once audible frames reach CoreAudio.
 - Media Foundation (2026-12-13, `host/mf.rs`): all 7 imported functions (`MFStartup`,
   `MFShutdown`, `MFGetSystemTime`, `MFCreateAttributes`, `MFCreateMediaType`,
   `MFCreateSourceResolver` with local-file-only URL enforcement, and
@@ -223,11 +229,18 @@ Separate areas, for separate agents (claim one above):
 Two of these touching the same file (most often `host/mod.rs`, a one-line addition
 each) is fine if both pull and rebase before pushing.
 
-## Handoff (2026-12-13 21:00)
+## Handoff (2026-12-13 21:50)
 
-All counted milestone imports (M1–M7) are now 100% (`28/28` in M7; only the 34 sandboxed
-WinHTTP/Crypt32 network stubs remain). WASAPI on CoreAudio (`host/wasapi.rs`),
-`XAudio2Create` (`host/xaudio2.rs`), Media Foundation (`host/mf.rs`), and
-`__C_specific_handler` (`host/unwind.rs`) are implemented and verified. Next: the user
-runs GTA VI to test both the ported pre-run hooks (loading stall at streaming index
-`0x2f73`) and live WASAPI audio through CoreAudio (`sound heard` -> M7 100%).
+Live inspection of GTA VI stuck on the animated loading screen (30 fps, card memory frozen
+at Streamed 1146 / Textures 756, no sound) traced both zero sound and the loading-screen
+deadlock to a single missing COM interface: GTA VI outputs audio via Windows Spatial Audio
+(`ISpatialAudioClient` -> `ISpatialAudioObjectRenderStream` -> `ISpatialAudioObject`), not
+`IAudioRenderClient`. Because `IMMDevice::Activate(IID_ISpatialAudioClient)` returned
+`E_NOINTERFACE`, the audio output stream never started, leaving both the audio mixer thread
+and `title-main` deadlocked waiting on the audio sync event and preventing
+`strStreamingEngine` from pumping streaming index `0x2f73`. Spatial Audio is now
+implemented on CoreAudio (`apps/calvados/src/host/spatial.rs`, `8618f0a`) and verified
+end-to-end with `apps/calvados/tests/pe/spatial.c` against live CoreAudio (`21/21` tests).
+Next: the user runs GTA VI to verify `calvados: spatial: activated stream`, live CoreAudio
+sound (`audio: first sound reached CoreAudio output` -> M7 100%), and progression past the
+loading screen into the world (stage 8 / M6 100%).
