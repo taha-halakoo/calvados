@@ -5881,6 +5881,79 @@ impl State {
         ran
     }
 
+    /// An indirect mesh dispatch (one record at `src`, `count` bounding it) of a pipeline
+    /// run as the mesh fallback (`crate::meshfallback`): its group count read on the card into
+    /// a dispatch record of the mesh program's compute form and a draw record
+    /// (`crate::indirect::mesh_fallback_args`, at most the groups the fallback's 512 MiB
+    /// buffer holds), the dispatch executed with the title's graphics roots, a UAV barrier,
+    /// then the draw. False if nothing was drawn.
+    fn indirect_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        fb: &crate::pipeline::host::MeshFallback,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        max: u32,
+    ) -> bool {
+        if max != 1 {
+            once!("mesh fallback: an indirect mesh execution of more than one record is dropped");
+            return false;
+        }
+        let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
+        let most = ((512u64 << 20) / group_bytes).clamp(1, 65_535) as u32;
+        let Some(gpu) = crate::meshfallback::buffer(list, u64::from(most) * group_bytes) else {
+            return false;
+        };
+        let Some((records, at)) =
+            crate::indirect::mesh_fallback_args(list, src, count, most, fb.layout.max_primitives * 3)
+        else {
+            once!("mesh fallback: an indirect mesh execution's arguments could not be rewritten; dropped");
+            return false;
+        };
+        // (The argument pass bound its own compute pipeline and root.)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, 12), host_signature_cloned(0, 16)) else {
+            return false;
+        };
+        self.mesh_out = Some(gpu);
+        crate::meshfallback::barrier(list);
+        self.roots_from_graphics = true;
+        let bound = self.bind(list, &fb.compute, true);
+        self.roots_from_graphics = false;
+        self.host_roots[1] = 0;
+        if !bound {
+            self.mesh_out = None;
+            return false;
+        }
+        list.note_gpu_work();
+        // SAFETY: an open list with the compute state set; the records just written.
+        unsafe { list.list.ExecuteIndirect(&dispatch, 1, &records, at, None, 0) };
+        crate::meshfallback::barrier(list);
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            let was = self.host_topology;
+            if was != Some(4) {
+                // SAFETY: an open list.
+                unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+            }
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
+            // SAFETY: an open list with everything set; the draw record 12 bytes on.
+            unsafe { list.list.ExecuteIndirect(&draw, 1, &records, at + 12, None, 0) };
+            if was != Some(4) {
+                if let Some(t) = was {
+                    // SAFETY: an open list.
+                    unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(t as i32)) };
+                }
+                self.host_topology = was;
+            }
+            crate::meshfallback::dispatched();
+        }
+        self.mesh_out = None;
+        ran
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute && !self.roots_from_graphics {
             &self.compute
@@ -7927,6 +8000,18 @@ impl State {
             None => None,
         };
         let offset = args.offset(arguments);
+        // An indirect mesh dispatch of a pipeline run as the mesh fallback: its own path.
+        if kind == MESH
+            && let Some(fb) = p.mesh_fallback.clone()
+        {
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            }
+            let src = args.buffer.clone();
+            let count_arg = counter.as_ref().map(|(s, at)| (s.buffer.clone(), s.offset(*at)));
+            return self.indirect_mesh_fallback(list, &fb, (&src, offset), count_arg.as_ref().map(|(b, o)| (b, *o)), max);
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that

@@ -59,6 +59,9 @@ cbuffer Record : register(b0) {
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
+    // Bit 6 (the mesh fallback's arguments): the most groups, and vertices a group.
+    uint most_groups;
+    uint group_vertices;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -104,6 +107,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedMax(budget[8], given.x, was);
         }
         eff_count = 0;
+    }
+    // Bit 6: one indirect mesh dispatch of a pipeline run as the mesh fallback
+    // (`crate::meshfallback`): its groups (x * y * z, its count bounding it, at most
+    // most_groups: the fallback's buffer) as a dispatch record of the mesh program's compute
+    // form at dst 0, and a draw record of groups * group_vertices vertices at dst 12.
+    if ((has_count & 64u) != 0) {
+        if (id.x == 0) {
+            uint at = args_offset / 4u;
+            uint g = src_args[at] * src_args[at + 1u] * src_args[at + 2u];
+            if ((has_count & 1u) != 0 && count_buf[count_offset / 4u] == 0u) {
+                g = 0u;
+            }
+            g = min(g, most_groups);
+            dst_args[0] = g;
+            dst_args[1] = g > 0u ? 1u : 0u;
+            dst_args[2] = g > 0u ? 1u : 0u;
+            dst_args[3] = g * group_vertices;
+            dst_args[4] = 1u;
+            dst_args[5] = 0u;
+            dst_args[6] = 0u;
+        }
+        return;
     }
     // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
     // rectangle-list indirect argument expansion (3 vertices/rect -> 6
@@ -442,7 +467,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_constants(0, 8),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -501,7 +526,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0, 0]).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -547,7 +572,29 @@ pub(crate) fn expand_rect_draw(
     let (c, budget) = (clamp()?, list.budget()?);
     let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [0, 0]).then_some((dst, at, dst_stride))
+}
+
+/// Bit of the clamp's `has_count`: the mesh fallback's arguments ([`mesh_fallback_args`]).
+const MESH_FALLBACK_ARGS: u32 = 64;
+
+/// Records, in `list`, the arguments of one indirect mesh dispatch (the record at `src`,
+/// `count` bounding it) of a pipeline run as the mesh fallback (`crate::meshfallback`): a
+/// dispatch record of its groups, at most `most_groups`, at the returned offset, and a draw
+/// record of `groups * group_vertices` vertices 12 bytes after it.
+pub(crate) fn mesh_fallback_args(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    most_groups: u32,
+    group_vertices: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, 12, 1);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(28)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, MESH_FALLBACK_ARGS, [most_groups, group_vertices])
+        .then_some((dst, at))
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -710,7 +757,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0];
     list.note_gpu_work();
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
@@ -720,7 +767,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
@@ -753,8 +800,9 @@ fn clamp_into_at(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
+    extra: [u32; 2],
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, extra);
     if recorded {
         list.note_gpu_work();
         crate::barriers::clamp_after(list, dst);
@@ -777,6 +825,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
+    extra: [u32; 2],
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -821,14 +870,14 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset, extra[0], extra[1]];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
 /// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+type Pass = (u64, u64, u64, [u32; 8], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
@@ -852,7 +901,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);

@@ -778,3 +778,16 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   and the pieces' range (`memory::guard_range` from the pager hook); `all` (froze), `off`.
 - The first world frame also showed 765 draws dropped without a host pipeline and 322
   indirect executions; the picture had haze and no solid bodies. Next run tells more.
+- (later) Without a run (the user's wish), from the 00:33 run's log:
+  - **Ray tracing**: larp's `bvh_builder`/`bvh_memory` ported (`apps/calvados/src/hooks/bvh.rs`,
+    `modules::hook_import`): the title's four `XboxBvhBuilder.dll` calls go to
+    `larp_gpu::bvh`, its structure memory to card buffers. Was: "ray-tracing structure
+    builder: a stage of the console's is dispatched (its calls are not hooked)" and every
+    ray-query program dropped. Installs on b99f876b (load-only).
+  - **Indirect mesh dispatches** (signature `[10]`, the GPU-driven world geometry): a
+    fallback pipeline has no mesh program, so `execute_indirect` issued DispatchMesh against
+    a vertex pipeline (lost). Now `State::indirect_mesh_fallback`: the clamp pass's new mode
+    (bit 64, `indirect::mesh_fallback_args`; its constants 6 -> 8) turns the record into a
+    compute dispatch record and a draw record (groups capped by a 512 MiB buffer), then
+    ExecuteIndirect(dispatch), barrier, ExecuteIndirect(draw). Clamp pipeline compiles
+    (`--gpu-selftest`); tests 21/21. Not seen running.
