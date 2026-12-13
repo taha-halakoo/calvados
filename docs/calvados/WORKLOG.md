@@ -200,3 +200,23 @@ from `cd89dd6` on).
 - Done (`main.rs`): stdout line-buffered (`setvbuf(__stdoutp, _IOLBF)`) for the run (not
   for the convert-check helper); the progress panel is printed when the window closes.
 - Checked: build, full suite 17 passed, import check, `--convert-check-test`, load-only.
+
+## 2026-12-13 (early morning), Claude Code (Opus)
+
+- Run of 04:00 (log `~/Games/calvados/last-run.log`): the table hooks work, 21 draws a
+  frame run and 0 are dropped; still no picture; the progress panel printed on close.
+- Investigated D3DMetal's ~1,450 link errors. New offline tool
+  `crates/larp-shader/tests/link_check.rs` (ignored test; `LARP_LINK_CHECK_DIR=
+  ~/Games/calvados/cache/pipelines cargo test --release -p larp-shader --test link_check
+  -- --ignored --nocapture`; `LARP_LINK_CHECK_DUMP`/`LARP_LINK_CHECK_INPUTS` dump pairs):
+  all 3,835 title pairs link by name, type, width, written components and placement,
+  translated or not. A canonical interface in larp-shader was tried and reverted (no
+  effect; broke 21 pairs' placement).
+- larp-shader's library tests now build on macOS (stubs of the validator's loader under
+  `cfg(all(test, target_os = "macos"))` in `lib.rs`): 146 passed.
+- Convert check (`gpu/convert_check.rs`): the helper flushes C's stdio after each
+  pipeline; the guard reads what each pipeline added to the helper's log and keeps the
+  ones D3DMetal makes no-ops in `rejected/<kind>/` (40 a kind a run); version bumped to
+  "convert check 4" so the next run asks again for every pipeline.
+- Checked: build, full suite 17 passed, import check, detour test, a saved `.msg` replayed.
+- Open: the user's next run fills `rejected/`; then replay offline and fix.

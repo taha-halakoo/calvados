@@ -111,3 +111,17 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
+
+// On macOS the validator's loader (`LoadLibraryW`, `GetProcAddress`) is Calvados's
+// (`apps/calvados/src/gpu/platform.rs`); the library's own tests find no validator.
+#[cfg(all(test, target_os = "macos"))]
+#[unsafe(no_mangle)]
+extern "win64" fn LoadLibraryW(_name: *const u16) -> usize {
+    0
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[unsafe(no_mangle)]
+extern "win64" fn GetProcAddress(_module: usize, _name: *const u8) -> usize {
+    0
+}

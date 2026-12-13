@@ -27,14 +27,27 @@ no-ops (the log is full of "Failed to compile a pipeline, marking PSO(n) as no-o
 - Metal's compiler service dropping out under the load ("XPC_ERROR_CONNECTION_INTERRUPTED");
 - five compute shaders that do not translate ("a descriptor read only as data").
 
-**The 21-22 dropped draws (found 2026-12-13, run of 03:46):** not the D3DMetal failures.
-Those pipelines exist; the draws were dropped because larp-gpu could not read their
-descriptor tables ("descriptor table: a draw or dispatch reads one nothing described").
-larp-gpu learns what a table holds only from larp's `descriptor_tables` and
-`global_tables` title hooks, and Calvados did not apply them. **Now applied**
-(`apps/calvados/src/hooks/tables.rs`, with a new `patch::detour` that can call the
-original; checked placed on the real image with `CALVADOS_LOAD_ONLY=1`). Not yet run.
-(The frame line's "without a host pipeline" counts every dropped draw, these included.)
+**The 21-22 dropped draws (fixed 2026-12-13):** they were dropped at their descriptor
+tables, not for want of pipelines. larp's `descriptor_tables` and `global_tables` hooks are
+now applied (`apps/calvados/src/hooks/tables.rs`). Run of 04:00: **21 draws a frame run,
+0 dropped**; still a black window (the stage "first frame on screen" is not marked yet).
+
+**D3DMetal's no-op pipelines (open):** ~5,500 of 60,628 (log of 04:00): ~1,450 "Fragment
+input(s) user(...) mismatching vertex shader output type(s) or not written", ~1,900
+"Failed to compile fragment function", ~1,400 vertex, ~300 mesh, 12 over Metal's mesh
+size, 16 XPC drop-outs. What is known:
+- `crates/larp-shader/tests/link_check.rs` (offline, no game run) translates every
+  vertex/mesh + pixel pair the title creates (3,835, from larp-gpu's
+  `created-pipelines.bin`) and compares the signatures by Metal's rule: **all agree** in
+  name, type, width, components written and register placement, as do the title's own.
+  So the link errors come from inside D3DMetal's conversion, not from the signatures. (A
+  canonical interface, every element 4 x f32 in its own row, was tried and reverted: it
+  changed nothing and broke the placement of 21 pairs.)
+- The convert-check helpers reproduce the errors. From 2026-12-13 they keep every pipeline
+  D3DMetal makes a no-op, up to 40 per kind a run, in
+  `~/Games/calvados/cache/convert-check/<key>/rejected/<kind>/` (`<hex>.msg` replays
+  with `calvados --convert-check <D3DMetal> < <hex>.msg`; `<hex>-<i>.dxil`; `<hex>.txt`
+  the log lines). Next: replay those offline, find what D3DMetal refuses, fix it.
 
 ## Known issues
 

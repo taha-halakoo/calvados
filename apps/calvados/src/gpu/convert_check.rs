@@ -375,6 +375,11 @@ pub fn serve(d3dmetal: &str) -> ! {
             std::process::exit(0);
         }
         let answer = make(d, device, two, &m, &mut roots);
+        // D3DMetal's messages about this pipeline into the log before the answer: the
+        // guard reads what each pipeline added (stdout is a file here, which C's stdio
+        // holds in blocks).
+        // SAFETY: flushing every C stream of this process.
+        unsafe { libc::fflush(std::ptr::null_mut()) };
         if answers.write_all(&[answer]).and_then(|()| answers.flush()).is_err() {
             std::process::exit(0);
         }
@@ -527,7 +532,7 @@ fn start(d3dmetal: &Path) -> Option<Guard> {
     }
     // And the check's own version: answers from helpers that shared the title's
     // executable name were made without converting (see [`HELPERS`]) and do not count.
-    h.update(b"convert check 3: helpers under executable names of their own");
+    h.update(b"convert check 4: the pipelines D3DMetal makes no-ops kept");
     let build = h.finalize().to_hex();
     let root = match std::env::var_os("CALVADOS_CONVERT_CHECK_DIR") {
         Some(d) => PathBuf::from(d),
@@ -645,6 +650,7 @@ impl Guard {
 
     fn ask(&self, m: &[u8], p: &Pack, ok_mark: &Path, bad_mark: &Path, hex: &str) -> Option<bool> {
         let mut h = self.take()?;
+        let log_start = std::fs::metadata(&h.log).map_or(0, |m| m.len());
         let sent = h
             .stdin
             .write_all(&(m.len() as u32).to_le_bytes())
@@ -656,8 +662,12 @@ impl Guard {
             && h.stdout.read_exact(&mut byte).is_ok()
             && matches!(byte[0], MADE | REFUSED);
         if got {
+            let added = read_from(&h.log, log_start);
             self.give_back(h);
             let _ = std::fs::File::create(ok_mark);
+            if let Some(why) = rejection(&added) {
+                self.keep_rejected(m, p, hex, why, &added);
+            }
             return Some(true);
         }
         if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
@@ -676,15 +686,7 @@ impl Guard {
         self.free(h.slot);
         // The whole pipeline as the helper read it (`calvados --convert-check <D3DMetal>
         // < <hash>.msg` makes it again, root signature and all).
-        let mut framed = (m.len() as u32).to_le_bytes().to_vec();
-        framed.extend_from_slice(m);
-        let _ = std::fs::write(bad_mark.with_extension("msg"), framed);
-        for (i, &(off, len)) in p.shaders.iter().enumerate() {
-            let (off, len) = (off as usize, len as usize);
-            if let Some(bytes) = p.data.get(off..off + len) {
-                let _ = std::fs::write(self.dir.join("aborts").join(format!("{hex}-{i}.dxil")), bytes);
-            }
-        }
+        save_pipeline(&self.dir.join("aborts"), hex, m, p);
         let _ = std::fs::write(bad_mark, format!("{status}\n{message}\n"));
         eprintln!(
             "calvados: D3DMetal aborts making a pipeline ({message}); it is refused instead of the process ending. \
@@ -692,6 +694,83 @@ impl Guard {
             self.dir.join("aborts").display()
         );
         Some(false)
+    }
+}
+
+/// The pipeline of message `m` in folder `dir`: `<hex>.msg` (framed: `calvados
+/// --convert-check <D3DMetal> < <hex>.msg` makes it again, root signature and all) and
+/// each shader as `<hex>-<i>.dxil`.
+fn save_pipeline(dir: &Path, hex: &str, m: &[u8], p: &Pack) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut framed = (m.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(m);
+    let _ = std::fs::write(dir.join(format!("{hex}.msg")), framed);
+    for (i, &(off, len)) in p.shaders.iter().enumerate() {
+        let (off, len) = (off as usize, len as usize);
+        if let Some(bytes) = p.data.get(off..off + len) {
+            let _ = std::fs::write(dir.join(format!("{hex}-{i}.dxil")), bytes);
+        }
+    }
+}
+
+/// What the helper's log gained from byte `start` on.
+fn read_from(log: &Path, start: u64) -> String {
+    use std::io::{Seek, SeekFrom};
+    let mut text = String::new();
+    if let Ok(mut f) = std::fs::File::open(log)
+        && f.seek(SeekFrom::Start(start)).is_ok()
+    {
+        let _ = f.read_to_string(&mut text);
+    }
+    text
+}
+
+/// The kind of D3DMetal's refusal in a pipeline's log lines (it makes such a pipeline a
+/// no-op and says so only in its log), if any.
+fn rejection(log: &str) -> Option<&'static str> {
+    const KINDS: [(&str, &str); 6] = [
+        ("mismatching vertex shader output", "link"),
+        ("exceeds the maximum mesh size", "mesh-size"),
+        ("does not match expected stage", "stage"),
+        ("XPC_ERROR_CONNECTION_INTERRUPTED", "xpc"),
+        ("Failed to compile", "compile"),
+        ("marking PSO", "other"),
+    ];
+    KINDS.iter().find(|(text, _)| log.contains(text)).map(|&(_, kind)| kind)
+}
+
+/// Pipelines kept in `rejected/` so far this run, and the most kept per kind.
+static KEPT: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+const KEEP_PER_KIND: usize = 40;
+
+impl Guard {
+    /// Keeps a pipeline D3DMetal made a no-op in `rejected/<kind>/` (up to
+    /// [`KEEP_PER_KIND`] of each kind a run), with its log lines as `<hex>.txt`.
+    fn keep_rejected(&self, m: &[u8], p: &Pack, hex: &str, kind: &'static str, log: &str) {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let first = kept.is_empty();
+        let n = match kept.iter_mut().find(|k| k.0 == kind) {
+            Some(k) => {
+                k.1 += 1;
+                k.1
+            }
+            None => {
+                kept.push((kind, 1));
+                1
+            }
+        };
+        drop(kept);
+        let dir = self.dir.join("rejected").join(kind);
+        if first {
+            eprintln!(
+                "calvados: convert check: D3DMetal makes some pipelines no-ops; up to {KEEP_PER_KIND} of each kind kept in {}",
+                self.dir.join("rejected").display()
+            );
+        }
+        if n <= KEEP_PER_KIND {
+            save_pipeline(&dir, hex, m, p);
+            let _ = std::fs::write(dir.join(format!("{hex}.txt")), log);
+        }
     }
 }
 
