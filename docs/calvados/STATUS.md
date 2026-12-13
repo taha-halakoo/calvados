@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-12, by Antigravity (Gemini).
+Last updated: 2026-12-13, by Claude Code.
 
 ## In progress (claim before you start; remove when done)
 
@@ -11,26 +11,29 @@ Last updated: 2026-12-12, by Antigravity (Gemini).
 
 ## Where GTA VI stands
 
-**Reached** (run of 2026-12-12, about 2.9 s in): every module loads and binds (1120 of
-1186 imports to host functions or shipped DLLs), the C runtime and the static
-constructors run, the Xbox system layer answers, larp-gpu's D3D12 device runs on
-D3DMetal, the swap chain presents to the window (3840x2160, titled "Calvados"),
-pipelines compile, the audio libraries start, streaming memory starts. The game is in
-its "Game Init" state, frame 0. **No first frame yet.**
+**Reached** (run of 2026-12-12 23:34, from Antigravity's build, about 4.75 s in): past the
+Breakpad stop of the run before. No game runtime area is missing any more (XSystem,
+XGame, XSpeechSynthesizer ported). Every module loads, the Xbox system layer answers,
+larp-gpu's D3D12 device runs on D3DMetal, the swap chain presents to the window, the
+audio libraries and streaming start. **No first frame yet.**
 
-**The current stop:** GTA VI's own crash reporter (Breakpad) ran during Game Init,
-right after it asked for its console ID (`XSystemGetConsoleId`, then unimplemented),
-wrote `T:\game-<time>.crash.log` (which holds no cause), then breakpointed. Two changes
-are ready for the next run:
-- Calvados now prints any exception that reaches the title's unhandled-exception filter
-  (Breakpad), with its place and stack, and breakpoint reports have stacks too.
-- The `XSystem` (including `b884675d-b738-4a9c-815d-9a9a1e0c6c9b` analytics and the OEM
-  `ConsoleMode` registry key for `XSystemGetDeviceType`), `XGame`, and
-  `XSpeechSynthesizer` runtime areas are now implemented.
+**The current stop:** D3DMetal's converter to Metal aborts the process making a
+pipeline (`patchBinaryWith2Outs: need to add support for opcode: 42`, on a larp-gpu
+pipeline thread), with the convert check on. The check did not catch it because its
+helpers never converted anything: a second process of the same executable name as one
+holding a D3DMetal device does not convert a pipeline when it makes it (D3DMetal's disk
+shader cache, `<user cache dir>/d3dm/<executable name>/shaders.cache`, is held by the
+first). **Fixed on 2026-12-13**: each helper runs as a hard link with a name of its own
+(`calvados-convert-check-<n>`) and converts like the title; the answers from before are
+not used. Checked with GTA VI's three compute shaders that abort (all refused, 4 threads,
+the process lives).
 
-**The next run** will either move past the `XSystemGetConsoleId` stop or print the fault
-reaching Breakpad (`went past every vectored handler to the title's unhandled-exception
-filter`).
+**The next run** checks each new pipeline again (slower first run). A pipeline D3DMetal
+would abort on is refused and its shaders kept in
+`~/Games/calvados/cache/convert-check/<build>/aborts` with the message: those are the
+shaders to fix in larp-shader. Which one aborted in the game is not known yet: the three
+found in the translation cache are translations from before the multiply fix of
+2026-12-12, which are no longer served.
 
 ## Known issues
 
@@ -54,6 +57,8 @@ filter`).
 - No sound reaches the speakers (the console's audio pipeline runs; no CoreAudio output
   yet). No input yet.
 - D3DMetal logs `Unsupported: ID3D12Device3::EnqueueMakeResident` (harmless).
+- A crash on one of D3DMetal's own threads while the main thread is exiting (seen only in
+  the convert check's self-test) leaves the process spinning instead of ending.
 
 ## Next steps
 

@@ -148,5 +148,6 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_HOST_FRAME=1` | A diagnostic frame of Calvados' own in the window (amber) |
 | `CALVADOS_CONVERT_CHECK=0` | Turn off the convert check (each new pipeline made first by a helper) |
 | `CALVADOS_CONVERT_CHECK_DIR=<dir>` | Where the convert check keeps its answers |
+| `CALVADOS_CONVERT_CHECK_DEBUG=1` | Helpers log each pipeline they make (result, time) |
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_*` | larp-gpu's own switches (see its log lines and `crates/larp-gpu`) |

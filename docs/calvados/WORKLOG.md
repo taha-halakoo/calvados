@@ -91,3 +91,31 @@ from `cd89dd6` on).
   (with 0 missing runtime areas unless the title reaches `XGameSave`, `XStore`, or
   `XGameUI` further in), and GTA VI should either advance past the `XSystemGetConsoleId`
   stop or report the underlying exception reaching Breakpad.
+
+## 2026-12-13, Claude Code (Opus)
+
+- Done: the convert check's helpers now really convert (`apps/calvados/src/gpu/convert_check.rs`).
+  Each runs as a hard link (or copy) of the executable named `calvados-convert-check-<n>`,
+  at most six at a time, so it has a D3DMetal disk shader cache of its own. The answers
+  folder's key has a version, so the answers from before are not used. The helper's
+  experiments that did not help were removed (waiting for the pipeline's cached blob,
+  recording it into a command list, waiting for the process to go idle).
+  `CALVADOS_CONVERT_CHECK_DEBUG=1` logs each pipeline a helper makes (result, time).
+- Why: the user's run from Antigravity's build stopped on the converter abort again
+  with the check on (1488 pipelines answered "made", none refused). Found by reducing
+  it to one of GTA VI's compute shaders (`7c79...`): its making aborts in a process alone,
+  but returns at once and converts nothing in a process started beside one that holds a
+  D3DMetal device with the same executable name. Not the environment, standard I/O,
+  argv[0] or the path used: the executable's file name, which D3DMetal names its
+  `d3dm/<name>/shaders.cache` folder after (open for the process's life).
+- Checked: the three GTA VI compute shaders that abort, through `--convert-check-test`
+  with the guard on: all refused as descriptions and streams, from 4 threads (36 refused,
+  12 made), the fixed shader made, the process lives. Full suite 17/17 (convertguard also
+  checks the helpers' names), import check.
+- Note on Antigravity's lead (`mul64_7_stage7.dxil`): it is one of the three translations
+  that abort in the shader cache, written at 21:41 on 2026-12-12, before the multiply fix.
+  The cache key covers larp-shader's sources, so they are not served any more; the
+  shader GTA VI aborted on in the 23:34 run is not known yet.
+- Open: the next GTA VI run should either go on (the pipeline refused, its shaders in
+  `convert-check/<build>/aborts`) or stop somewhere new. Fix the kept shaders in
+  larp-shader.

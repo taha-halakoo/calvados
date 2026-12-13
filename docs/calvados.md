@@ -224,7 +224,11 @@ kept, with the converter's message, in
 `~/Games/calvados/cache/convert-check/<D3DMetal build>/aborts`, for a proper fix. Answers
 are kept there too, so each pipeline is checked once. Catching the abort inside the title's
 process was tried and does not work: the converter holds a lock when it aborts, and the
-next pipeline waits on it for good. `CALVADOS_CONVERT_CHECK=0` turns the check off;
+next pipeline waits on it for good. Each helper runs as a hard link of the executable with a name of its
+own (`calvados-convert-check-<n>`, at most six): D3DMetal keeps its disk shader cache in
+`<user cache dir>/d3dm/<executable name>/shaders.cache`, open for a process's life, and a
+second process of the same name defers converting a pipeline past its making, so a helper
+named like the title converted nothing. `CALVADOS_CONVERT_CHECK=0` turns the check off;
 `CALVADOS_CONVERT_CHECK_DIR` moves the folder. `calvados --convert-check-test <shader.dxil>...`
 tries it on files.
 
