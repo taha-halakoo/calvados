@@ -129,6 +129,25 @@ pub fn next_drawable(layer: usize) -> *mut c_void {
     unsafe { calvados_layer_next_drawable(layer as *mut c_void) }
 }
 
+/// The output size the title is given (`larp_gpu::set_display_size`): `CALVADOS_RESOLUTION`
+/// (`WxH`, one of the sizes the title lists: 3840x2160, 2560x1440, 1920x1080, 1664x936,
+/// 1280x720), else the largest of those that fits the main display (2560x1440 on a
+/// 3440x1440 ultrawide: 44% of 4K's pixels). The window shows it fullscreen, scaled to the
+/// display at its aspect ratio (`appkit.m`). Sizes the title does not list (21:9) need
+/// larp's ultrawide patches, not ported yet.
+pub fn output_size() -> (u32, u32) {
+    let sizes = larp_game::settings::TITLE_SIZES;
+    if let Ok(v) = std::env::var("CALVADOS_RESOLUTION") {
+        let asked = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+        match asked {
+            Some(s) if sizes.contains(&s) => return s,
+            _ => eprintln!("calvados: CALVADOS_RESOLUTION={v}: not one of the title's sizes {sizes:?}; the display's is used"),
+        }
+    }
+    let (w, h, _) = main_display();
+    sizes.iter().copied().find(|&(sw, sh)| (w == 0 || sw <= w) && (h == 0 || sh <= h)).unwrap_or((1920, 1080))
+}
+
 /// The main display's mode: (width, height, refresh rate in Hz).
 pub fn main_display() -> (u32, u32, u32) {
     let (mut w, mut h, mut hz) = (0, 0, 0);

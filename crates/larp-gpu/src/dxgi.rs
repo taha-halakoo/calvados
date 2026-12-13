@@ -219,15 +219,22 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+/// The display size a platform gives the title ([`set_display_size`]).
+static PLATFORM_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Sets the size of the display the console reports (the title renders its output at it),
+/// in place of 3840x2160. Before the title asks.
+pub fn set_display_size(width: u32, height: u32) {
+    let _ = PLATFORM_SIZE.set((width, height));
+}
+
+/// The size of the display the console reports: the platform's ([`set_display_size`]),
+/// else 3840x2160 (a console reports the television it is plugged into: a Series X on a
+/// 1080p set lists a 1080p mode).
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let size = PLATFORM_SIZE.get().copied().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

@@ -743,3 +743,26 @@ document here; never suggest Just Cause 4; give the user the full run command.
 - Checked: no code modified since `cd96fd4`; standalone `apps/calvados/spikes/d3dmetal_d3dcompile.c`
   compiled and passed (`D3DCompile cs_5_1: hr=0x00000000, 2896 bytes of bytecode`).
 - Open: implement fixes 1 -> 2 -> 3 above in priority order.
+
+## 2026-12-13 (night, 23:59), Claude Code (Opus)
+
+Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
+- **0.4 fps copies** (beb3aa5): `larp_gpu::set_view_test`; Calvados answers with its XMem
+  reservations (`host/memory.rs` `is_xmem`), which larp-gpu now guards as views instead of
+  copying whole each frame (no GetWriteWatch on macOS). Kernel reads into title memory
+  (ReadFile, _read, DirectStorage) go through `memory::kernel_write` (pages touched first,
+  EFAULT retried), since a guarded page fails a syscall instead of faulting.
+- **Dropped draws / blocky depth** (4066199): in Calvados' process D3DMetal's D3DCompile
+  answers S_FALSE with no bytecode (Gemini's root-signature theory was wrong: serialization
+  works with or without an error pointer, `spikes/d3dmetal_rootsig.c`). `gpu/platform.rs`
+  `D3DCompile` now compiles through DXC when D3DMetal gives nothing. `calvados
+  --gpu-selftest`: in-process compile, argument clamp and mip detile pipelines all made.
+- **Resolution**: `larp_gpu::set_display_size`; Calvados gives the title the largest size
+  it lists that fits the display (`CALVADOS_RESOLUTION=WxH` to choose): 2560x1440 on the
+  user's 3440x1440 (was 3840x2160). The window opens fullscreen (`CALVADOS_WINDOWED=1` for
+  a window), the picture scaled to fit at its aspect (CALayer resizeAspect).
+- Next (user's asks): true 21:9 (port larp's settings layer and larp-ultrawide's
+  any-resolution patches), the stats overlay, upscaling/frame generation. DLSS cannot run
+  on Apple GPUs (NVIDIA only); the Apple path is MetalFX (temporal upscaler, frame
+  interpolation), which needs the title's motion vectors and depth out of D3DMetal.
+- Antigravity's item 3 (choppy spatial audio pacing) not touched.

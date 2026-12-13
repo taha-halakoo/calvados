@@ -214,10 +214,19 @@ void *calvados_window_create(const char *title, int width, int height) {
         CGFloat scale = win.backingScaleFactor;
         layer.drawableSize = CGSizeMake(width > 0 ? width : w * scale, height > 0 ? height : h * scale);
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        // The title's frames scaled to the window at their own aspect (bars where the
+        // display's differs: a 16:9 picture on a 21:9 display).
+        layer.contentsGravity = kCAGravityResizeAspect;
         view.layer = layer;
         title_window = win;
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
+        // Fullscreen on the display (CALVADOS_WINDOWED=1: a window).
+        if (!getenv("CALVADOS_WINDOWED")) {
+            win.contentAspectRatio = NSMakeSize(0, 0);
+            win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+            [win toggleFullScreen:nil];
+        }
         cw->window = win;
         cw->view = [view retain];
         cw->layer = [layer retain];
