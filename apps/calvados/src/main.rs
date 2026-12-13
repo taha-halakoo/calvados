@@ -166,7 +166,18 @@ fn gpu_caches() {
         eprintln!("calvados: replacement shaders: {e}");
     }
     let cache = data.join("cache");
-    let _ = std::fs::create_dir_all(&cache);
+    // Made here: larp-gpu's first save of the pipelines the title made (the list for the
+    // next start) came before the folder existed.
+    let _ = std::fs::create_dir_all(cache.join("pipelines"));
+    // All of larp-gpu's pipeline workers in the world too, not (cores / 6) of them: GTA VI
+    // makes some 60,000 pipelines at its start, and with 2 workers they came at about 3 a
+    // second while nothing could be drawn without them. LARP_IN_WORLD_PIPELINE_WORKERS
+    // still decides when set.
+    if std::env::var_os("LARP_IN_WORLD_PIPELINE_WORKERS").is_none() {
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        // SAFETY: set before any other thread of ours starts.
+        unsafe { std::env::set_var("LARP_IN_WORLD_PIPELINE_WORKERS", all.to_string()) };
+    }
     larp_gpu::pipeline::use_pipeline_cache(cache.join("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(cache.join("shaders"));
 }
