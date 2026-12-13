@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (02:07), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | Fix D3DMetal RT crash (`GetAccelerationStructure` null `this`), port ultrawide/custom resolution + Apple Silicon upscaling/frame gen + full MnK & keyboard prompt glyphs | `crates/larp-gpu/src/rt.rs`, `apps/calvados/src/gpu/`, `apps/calvados/src/host/gameinput.rs`, `apps/calvados/src/hooks/`, `crates/larp-ultrawide/` | 2026-12-14 |
 
 ## Where GTA VI stands
 
