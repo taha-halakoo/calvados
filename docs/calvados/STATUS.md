@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-13, by Claude Code.
+Last updated: 2026-12-13 (later), by Claude Code.
 
 ## In progress (claim before you start; remove when done)
 
@@ -11,29 +11,33 @@ Last updated: 2026-12-13, by Claude Code.
 
 ## Where GTA VI stands
 
-**Reached** (run of 2026-12-12 23:34, from Antigravity's build, about 4.75 s in): past the
-Breakpad stop of the run before. No game runtime area is missing any more (XSystem,
-XGame, XSpeechSynthesizer ported). Every module loads, the Xbox system layer answers,
-larp-gpu's D3D12 device runs on D3DMetal, the swap chain presents to the window, the
-audio libraries and streaming start. **No first frame yet.**
+**Reached** (run of 2026-12-13 03:04, about 20 s in): the game reaches its "Game Running"
+state and presents frames, at a steady 30 fps once warm (1 draw a frame so far; tens of
+thousands of pipelines still being made, the first run checking each). The convert check
+caught the pipeline D3DMetal aborts on and refused it; the game went on. **No picture of
+the game yet** (most draws wait for their pipelines).
 
-**The current stop:** D3DMetal's converter to Metal aborts the process making a
-pipeline (`patchBinaryWith2Outs: need to add support for opcode: 42`, on a larp-gpu
-pipeline thread), with the convert check on. The check did not catch it because its
-helpers never converted anything: a second process of the same executable name as one
-holding a D3DMetal device does not convert a pipeline when it makes it (D3DMetal's disk
-shader cache, `<user cache dir>/d3dm/<executable name>/shaders.cache`, is held by the
-first). **Fixed on 2026-12-13**: each helper runs as a hard link with a name of its own
-(`calvados-convert-check-<n>`) and converts like the title; the answers from before are
-not used. Checked with GTA VI's three compute shaders that abort (all refused, 4 threads,
-the process lives).
+**The stop of that run:** a soft assert in the game (`int3` at title+0x4dcbc9d, with the
+code going on after it), on its main thread, went to its crash reporter (Breakpad), which
+ended the game. The asserting function appends a block of data to a buffer (data at +8,
+capacity +0x10, used +0x18) and asserts when the block does not fit; the function before
+pads the buffer to 16 bytes with a no-op packet: very likely a GPU command buffer of the
+title's. On the console this assert does not fire, so a buffer size here differs from the
+console's: **open question**. Calvados now steps over breakpoints nothing takes, as an
+attached debugger would, and logs each place with its stack (then counts it).
 
-**The next run** checks each new pipeline again (slower first run). A pipeline D3DMetal
-would abort on is refused and its shaders kept in
-`~/Games/calvados/cache/convert-check/<build>/aborts` with the message: those are the
-shaders to fix in larp-shader. Which one aborted in the game is not known yet: the three
-found in the translation cache are translations from before the multiply fix of
-2026-12-12, which are no longer served.
+**Fixed for the next run (2026-12-13):**
+- The shader D3DMetal aborted on (GTA VI's compute shader 070a5e1b3f1bd670) had five 64-bit
+  multiplies, from the multiply fix of 2026-12-12: D3DMetal turns `zext; mul i64; lshr 32`
+  back into `UMul`. larp-shader on macOS now makes no 64-bit multiply at all (the high
+  word from 16-bit partial products, `v_mad_u64_u32` from 32-bit words).
+- XGameSave (saves) is ported from larp-hle (saves in `~/Games/calvados/drives/saves`).
+- The convert check's abort message is kept, with the whole pipeline (`<hash>.msg`) to
+  replay by hand.
+
+**The next run** translates every shader again (the translator changed) and checks each
+new pipeline again: slower to start. Watch for `the title's breakpoint at ... stepped
+over` (how often the command-buffer assert fires) and for pipelines refused.
 
 ## Known issues
 

@@ -119,3 +119,32 @@ from `cd89dd6` on).
 - Open: the next GTA VI run should either go on (the pipeline refused, its shaders in
   `convert-check/<build>/aborts`) or stop somewhere new. Fix the kept shaders in
   larp-shader.
+
+## 2026-12-13 (later), Claude Code (Opus)
+
+- Done:
+  - larp-shader: on macOS no 64-bit multiply at all. `mul_hi` from four 16 × 16-bit
+    partial products (signed: less b where a < 0, less a where b < 0), `v_mad_u64_u32`
+    from 32-bit words with the carries made from compares. `tests/mul_hi.rs` gains
+    `v_mad_u64_u32` in its shader and a model of the arithmetic checked against 64-bit
+    arithmetic.
+  - Breakpoints nothing takes are stepped over (as an attached debugger would), each
+    place logged with its stack and then counted; `CALVADOS_BREAKPOINTS=stop` gives them
+    to the title's unhandled-exception filter as before. `tests/pe/breakpoint.c` updated.
+  - The convert check reads a dead helper's log before freeing its slot (the message was
+    empty) and keeps the whole pipeline, `<hash>.msg`, to replay with
+    `calvados --convert-check <D3DMetal> < <hash>.msg`.
+  - XGameSave ported from larp-hle (`host/xgamesave.rs`, `Title::saves`);
+    `tests/pe/runtime.c` checks the game's request for it.
+  - `apps/calvados/spikes/dxil_disassemble.c`: DXIL to text with D3DMetal's DXC.
+- Why: the user's run of 03:04 got to 20 s ("Game Running", 30 fps presents), the convert
+  check refusing compute shader 070a5e1b3f1bd670. Disassembled: the translation of
+  2026-12-12 had five `zext; mul i64; lshr 32` where the older one had five `UMul`, and
+  D3DMetal aborts on it (opcode 42) even without a root signature, while the bare converter
+  takes it. The run then ended on the title's soft assert at title+0x4dcbc9d (a buffer
+  append that does not fit, likely a GPU command buffer), sent to Breakpad.
+- Checked: full suite 17/17, also traced; import check; the arithmetic model; the new
+  translation has 0 `mul i64` (9 `mul i32`). Not checked: the game's shader itself under
+  the new translator (it needs the title's original shader, which the next run translates).
+- Open: why the title's command buffer overflows here (the assert). The next run shows
+  how often it fires and what comes after.
