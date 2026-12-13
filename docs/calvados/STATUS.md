@@ -159,6 +159,9 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   program reads it back (`mesh_fetch_vs`). Offline every failing sample program compiles
   as compute (90/90, the 7 crashers too) and every sample pair as fetch + pixel (183/183).
   Log lines: "mesh fallback: first mesh pipeline made", "mesh fallback: drawn".
+  **Result (16:45 run): 0 XPC failures in the whole compile** (118,247 pipelines). Left:
+  one pipeline whose pixel program uses a 64-bit atomic the converter refuses. Whether the
+  fallback draws look right is not yet seen (not drawn before the loading screen).
   The log: D3DMetal's no-op lines go to `~/Games/calvados/d3dmetal-noops.log`
   (`apps/calvados/src/noops.rs`), a summary line every 10 s takes their place
   (`CALVADOS_D3DMETAL_LOG=all` for the old stream).

@@ -459,3 +459,12 @@ from `cd89dd6` on).
   keeps up to 2,000 rejected pipelines of each kind (was 40), to see whether the vertex
   and compute ones are the title's or the fallback's own programs (fetch: an `SV_VertexID`
   input and `u247`).
+
+## 2026-12-13 (night, run 16:45), Claude Code (Opus)
+
+- With the mesh fallback for every mesh pipeline: **0 XPC failures** in the whole compile
+  (118,247 pipelines; 5,414 XPC no-ops before the fallback, 401 with the 9-row threshold).
+- One no-op left: a title vertex + pixel pipeline whose pixel program uses a 64-bit atomic
+  (`dx.op.atomicBinOp.i64`), which D3DMetal's converter does not take ("Failed to compile
+  fragment function"). Kept in convert-check `rejected/compile/b3bc03d1…`.
+- No "mesh fallback: drawn" line yet in this run (the loading screen draws 13 a frame).
