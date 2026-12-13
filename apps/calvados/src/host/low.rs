@@ -63,6 +63,24 @@ fn task() -> MachPort {
     unsafe { mach_task_self() }
 }
 
+/// Queries the Mach VM region at or above `addr`: returns `(start, end, cur_prot, shared)`.
+pub(crate) fn vm_region(addr: usize) -> Option<(usize, usize, i32, bool)> {
+    let (mut region, mut size) = (addr as u64, 0u64);
+    let mut info = [0i32; 16];
+    let mut count = 9u32;
+    let mut object = 0;
+    // SAFETY: queries our own task's VM map into a buffer of its stated size.
+    let r = unsafe {
+        mach_vm_region(task(), &mut region, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object)
+    };
+    if r != 0 {
+        return None;
+    }
+    let start = region as usize;
+    let end = start.saturating_add(size as usize);
+    Some((start, end, info[0], info[3] != 0))
+}
+
 /// Fresh no-access pages over `[at, at+len)`, ours from now on.
 fn reserve_at(at: usize, len: usize, overwrite: bool) -> bool {
     let mut a = at as u64;

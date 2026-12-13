@@ -21,9 +21,22 @@ const MEM_RELEASE: u32 = 0x8000;
 const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
 const MEM_FREE: u32 = 0x10000;
 const MEM_PRIVATE: u32 = 0x20000;
+const MEM_MAPPED: u32 = 0x40000;
 const MEM_IMAGE: u32 = 0x100_0000;
 const GRANULARITY: usize = 0x10000;
 const PAGE: usize = 0x1000;
+
+/// Mach `vm_prot_t` (R=1, W=2, X=4) to Windows `PAGE_*` protection.
+fn win_prot(p: i32) -> u32 {
+    match p & 7 {
+        0 => 0x01,     // PAGE_NOACCESS
+        1 => 0x02,     // PAGE_READONLY
+        2 | 3 => 0x04, // PAGE_READWRITE
+        4 => 0x10,     // PAGE_EXECUTE
+        5 => 0x20,     // PAGE_EXECUTE_READ
+        _ => 0x40,     // PAGE_EXECUTE_READWRITE
+    }
+}
 
 struct Region {
     size: usize,
@@ -156,11 +169,18 @@ fn split(regions: &mut BTreeMap<usize, Region>, addr: usize, size: usize) -> boo
 extern "win64" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *mut u32) -> Bool {
     let start = addr & !(PAGE - 1);
     let len = round_up(addr + size, PAGE) - start;
-    let previous = REGIONS
-        .lock()
-        .ok()
-        .and_then(|r| r.range(..=start).next_back().map(|(_, r)| r.protect))
-        .unwrap_or(0x04);
+    // Query the live Mach VM protection so `old` reflects prior `VirtualProtect` calls
+    // (larp-gpu's guard-page watch saves and restores `old`).
+    let previous = super::low::vm_region(start)
+        .filter(|&(s, e, _, _)| s <= start && start < e)
+        .map(|(_, _, p, _)| win_prot(p))
+        .unwrap_or_else(|| {
+            REGIONS
+                .lock()
+                .ok()
+                .and_then(|r| r.range(..=start).next_back().map(|(_, r)| r.protect))
+                .unwrap_or(0x04)
+        });
     if !old.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { old.write_unaligned(previous) };
@@ -184,43 +204,102 @@ struct Mbi {
 }
 
 fn query(addr: usize, out: *mut Mbi) -> usize {
+    if out.is_null() {
+        return 0;
+    }
     let page = addr & !(PAGE - 1);
+    let vm = super::low::vm_region(page);
     let mbi = if let Some(m) = crate::modules::module_at(addr) {
+        let mod_end = m.m.base + m.m.size;
+        let (region_size, protect) = match vm {
+            Some((s, e, p, _)) if s <= page && page < e => (e.min(mod_end).saturating_sub(page).max(PAGE), win_prot(p)),
+            _ => (mod_end.saturating_sub(page).max(PAGE), 0x20),
+        };
         Mbi {
             base: page,
             allocation_base: m.m.base,
             allocation_protect: 0x80,
             partition: 0,
-            region_size: m.m.base + m.m.size - page,
+            region_size,
             state: MEM_COMMIT,
-            protect: 0x20,
+            protect,
             kind: MEM_IMAGE,
             pad: 0,
         }
     } else {
-        let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-        match regions.range(..=page).next_back() {
-            Some((&b, r)) if page < b + r.size => Mbi {
-                base: page,
-                allocation_base: b,
-                allocation_protect: r.protect,
-                partition: 0,
-                region_size: b + r.size - page,
-                state: if r.committed { MEM_COMMIT } else { MEM_RESERVE },
-                protect: if r.committed { r.protect } else { 0 },
-                kind: MEM_PRIVATE,
-                pad: 0,
-            },
-            _ => Mbi {
-                base: page,
-                allocation_base: 0,
-                allocation_protect: 0,
-                partition: 0,
-                region_size: PAGE,
-                state: MEM_FREE,
-                protect: 1,
-                kind: 0,
-                pad: 0,
+        let reg = {
+            let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+            regions.range(..=page).next_back().and_then(|(&b, r)| {
+                (page < b + r.size).then_some((b, r.size, r.protect, r.committed))
+            })
+        };
+        match reg {
+            Some((b, size, alloc_prot, committed)) => {
+                let reg_end = b + size;
+                // Report live Mach VM protection and extent so `VirtualProtect` (guard pages)
+                // and `XMemMapPhysicalPages` / `MEM_DECOMMIT` are accurately reflected.
+                match vm {
+                    Some((s, e, cur_prot, shared)) if s <= page && page < e => {
+                        let region_size = e.min(reg_end).saturating_sub(page).max(PAGE);
+                        let (state, protect) = if cur_prot != 0 {
+                            (MEM_COMMIT, win_prot(cur_prot))
+                        } else if committed && alloc_prot == 0x01 {
+                            (MEM_COMMIT, 0x01)
+                        } else {
+                            (MEM_RESERVE, 0)
+                        };
+                        Mbi {
+                            base: page,
+                            allocation_base: b,
+                            allocation_protect: alloc_prot,
+                            partition: 0,
+                            region_size,
+                            state,
+                            protect,
+                            kind: if shared { MEM_MAPPED } else { MEM_PRIVATE },
+                            pad: 0,
+                        }
+                    }
+                    _ => Mbi {
+                        base: page,
+                        allocation_base: b,
+                        allocation_protect: alloc_prot,
+                        partition: 0,
+                        region_size: reg_end.saturating_sub(page).max(PAGE),
+                        state: if committed { MEM_COMMIT } else { MEM_RESERVE },
+                        protect: if committed { alloc_prot } else { 0 },
+                        kind: MEM_PRIVATE,
+                        pad: 0,
+                    },
+                }
+            }
+            None => match vm {
+                Some((s, e, cur_prot, shared)) if s <= page && page < e && cur_prot != 0 => Mbi {
+                    base: page,
+                    allocation_base: s,
+                    allocation_protect: win_prot(cur_prot),
+                    partition: 0,
+                    region_size: e.saturating_sub(page).max(PAGE),
+                    state: MEM_COMMIT,
+                    protect: win_prot(cur_prot),
+                    kind: if shared { MEM_MAPPED } else { MEM_PRIVATE },
+                    pad: 0,
+                },
+                Some((s, e, _, _)) => {
+                    let gap_end = if s > page { s } else { e };
+                    Mbi {
+                        base: page,
+                        allocation_base: 0,
+                        allocation_protect: 0,
+                        partition: 0,
+                        region_size: gap_end.saturating_sub(page).max(PAGE),
+                        state: MEM_FREE,
+                        protect: 1,
+                        kind: 0,
+                        pad: 0,
+                    }
+                }
+                None => return 0,
             },
         }
     };

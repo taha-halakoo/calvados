@@ -13,6 +13,7 @@
 //! is also how macOS saves the float state), `EXCEPTION_RECORD` (0x98).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const CONTEXT_SIZE: usize = 0x4d0;
 const RECORD_SIZE: usize = 0x98;
@@ -52,10 +53,45 @@ pub fn redirect_breakpoint(ss: &mut libc::__darwin_x86_thread_state64, fs: &libc
 /// STATUS_ACCESS_VIOLATION.
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 
+/// Lock-free, TLS-free table of `pthread_self()` values currently inside [`dispatch`],
+/// so [`redirect_access_violation`] (called from the `SIGBUS`/`SIGSEGV` signal handler)
+/// never acquires a mutex, allocates, or triggers lazy macOS TLS (`__tlv_bootstrap`).
+const MAX_DISPATCHING: usize = 256;
+static DISPATCH_COUNT: AtomicU32 = AtomicU32::new(0);
+static DISPATCH_TIDS: [AtomicU64; MAX_DISPATCHING] = [const { AtomicU64::new(0) }; MAX_DISPATCHING];
+
+fn current_pthread_id() -> u64 {
+    // SAFETY: `pthread_self` reads the current thread pointer (`gs:[0]`), async-signal-safe.
+    unsafe { libc::pthread_self() as u64 }
+}
+
+fn is_dispatching_current() -> bool {
+    if DISPATCH_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let me = current_pthread_id();
+    DISPATCH_TIDS.iter().any(|slot| slot.load(Ordering::Acquire) == me)
+}
+
+fn enter_dispatch() -> Option<usize> {
+    let me = current_pthread_id();
+    DISPATCH_COUNT.fetch_add(1, Ordering::AcqRel);
+    for (i, slot) in DISPATCH_TIDS.iter().enumerate() {
+        if slot.compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn leave_dispatch(slot: Option<usize>) {
+    if let Some(i) = slot {
+        DISPATCH_TIDS[i].store(0, Ordering::Release);
+    }
+    DISPATCH_COUNT.fetch_sub(1, Ordering::AcqRel);
+}
+
 thread_local! {
-    /// Exceptions being dispatched on this thread (a fault inside the dispatch is not
-    /// dispatched again).
-    static DISPATCHING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Whether this thread is in the title's unhandled-exception filter: an exception
     /// raised there (Breakpad breakpoints after its report) does not go to it again, as
     /// on Windows, where it ends the process.
@@ -66,16 +102,18 @@ thread_local! {
 /// Windows does (larp-gpu's guard pages, its guarded copies and the title's own handlers
 /// take theirs): false when it is not to be dispatched (none would take it, a fault in a
 /// dispatch, a stack overflow), and the caller reports it.
+///
+/// Runs inside the POSIX signal handler: must stay lock-free and allocation-free.
 pub fn redirect_access_violation(
     ss: &mut libc::__darwin_x86_thread_state64,
     fs: &libc::__darwin_x86_float_state64,
     err: u32,
     fault: usize,
 ) -> bool {
-    if DISPATCHING.with(std::cell::Cell::get) > 0 {
+    if is_dispatching_current() {
         return false;
     }
-    if crate::host::misc::vectored_handlers().is_empty() && crate::host::kernel::unhandled_filter() == 0 {
+    if !crate::host::misc::has_vectored_handlers() && crate::host::kernel::unhandled_filter() == 0 {
         return false;
     }
     let rsp = ss.__rsp as usize;
@@ -146,7 +184,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
             ((record as usize + 0x28) as *const usize).read(),
         )
     };
-    DISPATCHING.with(|d| d.set(d.get() + 1));
+    let dispatch_slot = enter_dispatch();
     let mut handlers = crate::host::misc::vectored_handlers();
     let filter = crate::host::kernel::unhandled_filter();
     // A breakpoint no vectored handler takes is stepped over, as an attached debugger
@@ -168,7 +206,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
         if h == filter && !frames_done {
             frames_done = true;
             if crate::host::unwind::dispatch_fault(record, ctx) {
-                DISPATCHING.with(|d| d.set(d.get() - 1));
+                leave_dispatch(dispatch_slot);
                 // SAFETY: the context `build` made: a whole context for this thread.
                 unsafe { resume(ctx) }
             }
@@ -194,7 +232,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
             IN_FILTER.with(|c| c.set(false));
         }
         if verdict == EXCEPTION_CONTINUE_EXECUTION {
-            DISPATCHING.with(|d| d.set(d.get() - 1));
+            leave_dispatch(dispatch_slot);
             // SAFETY: the context, as the handler left it.
             let rip = unsafe { ((ctx as usize + at::RIP) as *const usize).read() };
             if code == STATUS_BREAKPOINT && rip == address {
@@ -217,7 +255,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
         }
     }
     if !frames_done && crate::host::unwind::dispatch_fault(record, ctx) {
-        DISPATCHING.with(|d| d.set(d.get() - 1));
+        leave_dispatch(dispatch_slot);
         // SAFETY: as above.
         unsafe { resume(ctx) }
     }
@@ -225,7 +263,7 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
         // SAFETY: the context `build` made.
         let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
         if step {
-            DISPATCHING.with(|d| d.set(d.get() - 1));
+            leave_dispatch(dispatch_slot);
             step_over(address, rsp);
             // SAFETY: the context, past the int3; a whole context for this thread.
             unsafe {
@@ -326,6 +364,16 @@ fn report_to_filter(code: u32, address: usize, kind: usize, param: usize, rsp: u
 /// # Safety
 /// `ctx` is a whole Windows `CONTEXT` this thread can run on.
 pub(crate) unsafe fn resume_context(ctx: *mut u8) -> ! {
+    // Unwinding via `RtlUnwindEx` can jump out of `dispatch` directly into a
+    // catch/`__except` target; clear this thread's dispatch entry first so future
+    // guard-page faults on this thread continue to be dispatched.
+    let me = current_pthread_id();
+    for slot in &DISPATCH_TIDS {
+        if slot.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            DISPATCH_COUNT.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+    }
     // SAFETY: the caller's contract.
     unsafe { resume(ctx) }
 }

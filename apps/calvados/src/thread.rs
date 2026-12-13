@@ -116,6 +116,7 @@ pub fn enter() -> usize {
         core::arch::asm!("mov gs:[0x58], {0}", in(reg) array as u64, options(nostack, preserves_flags));
     }
     crate::crash::alt_stack();
+    crate::crash::unblock_fault_signals();
     teb
 }
 

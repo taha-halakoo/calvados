@@ -5,7 +5,7 @@
 #![allow(non_snake_case)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::{Bool, FALSE, Handle, TRUE, cstr, wstr};
 use crate::exports;
@@ -319,7 +319,13 @@ extern "win64" fn WaitNamedPipeW(_name: *const u16, _ms: u32) -> Bool {
 // ---- exceptions: handlers are recorded for milestone 3's dispatcher ----
 
 static VECTORED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static HAS_VECTORED: AtomicBool = AtomicBool::new(false);
 static NEXT_VEH: AtomicUsize = AtomicUsize::new(0x7e00_0000);
+
+/// Async-signal-safe check for whether any vectored exception handler is registered.
+pub fn has_vectored_handlers() -> bool {
+    HAS_VECTORED.load(Ordering::Acquire)
+}
 
 /// The vectored exception handlers, first to run first.
 pub fn vectored_handlers() -> Vec<usize> {
@@ -330,6 +336,7 @@ extern "win64" fn AddVectoredExceptionHandler(first: u32, handler: usize) -> usi
     let id = NEXT_VEH.fetch_add(16, Ordering::Relaxed);
     let mut v = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
     if first != 0 { v.insert(0, (id, handler)) } else { v.push((id, handler)) }
+    HAS_VECTORED.store(true, Ordering::Release);
     id
 }
 
@@ -337,6 +344,7 @@ extern "win64" fn RemoveVectoredExceptionHandler(id: usize) -> u32 {
     let mut v = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
     let before = v.len();
     v.retain(|&(i, _)| i != id);
+    HAS_VECTORED.store(!v.is_empty(), Ordering::Release);
     u32::from(v.len() != before)
 }
 

@@ -196,18 +196,37 @@ pub fn fatal_breakpoint(address: usize, rsp: usize) -> ! {
     std::process::exit(4)
 }
 
+/// Unblocks synchronous hardware-fault signals on the calling thread so a thread can
+/// never inherit a masked `SIGBUS`/`SIGSEGV` (which would make XNU terminate the process
+/// instead of calling `on_fault`).
+pub fn unblock_fault_signals() {
+    // SAFETY: plain POSIX signal-mask unblock for synchronous trap signals.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 /// Installs the reporter for the title's faults.
 pub fn install() {
     for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGABRT] {
         // SAFETY: a plain SA_SIGINFO handler installation.
+        // SA_NODEFER keeps synchronous trap signals unmasked during delivery (re-entry is
+        // already guarded by `seh`'s lock-free `DISPATCH_TIDS` and `REPORTING`).
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = on_fault as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            let defer = if sig == libc::SIGABRT { 0 } else { libc::SA_NODEFER };
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | defer;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
+    unblock_fault_signals();
 }
 
 /// Gives the current thread an alternate signal stack, so a stack overflow is reported too.
