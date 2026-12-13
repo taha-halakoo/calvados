@@ -20,7 +20,7 @@ pub fn exports() -> Vec<super::Export> {
         GetDateFormatEx, GetTimeFormatEx, CallbackMayRunLong, DisassociateCurrentThreadFromCallback,
         CreateThreadpoolTimer, SetThreadpoolTimer, CloseThreadpoolTimer, WaitForThreadpoolTimerCallbacks,
         WaitForThreadpoolWorkCallbacks, SetNamedPipeHandleState, WaitNamedPipeW,
-        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, RaiseException,
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
         RegisterClassExA, CreateWindowExA, DefWindowProcA, ShowWindow, PeekMessageA, DispatchMessageA,
         TranslateMessage,
     ]
@@ -329,7 +329,7 @@ extern "win64" fn RaiseException(code: u32, flags: u32, n: u32, args: *const usi
 }
 
 /// Any other exception: frame-based dispatch (SEH unwinding) is milestone 3, so it stops.
-fn raise_fatal(code: u32, _flags: u32, n: u32, args: *const usize) -> ! {
+pub(crate) fn raise_fatal(code: u32, _flags: u32, n: u32, args: *const usize) -> ! {
     super::ucrt::flush_all();
     eprintln!();
     if code == 0xE06D_7363 && n >= 3 && !args.is_null() {

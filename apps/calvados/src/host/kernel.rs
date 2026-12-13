@@ -20,7 +20,7 @@ pub fn exports() -> Vec<super::Export> {
         TerminateProcess, EncodePointer, DecodePointer, GetNativeSystemInfo, GlobalMemoryStatusEx,
         SetProcessPriorityBoost, FlsAlloc, FlsFree, FlsGetValue, FlsSetValue, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
         InitializeSListHead, InterlockedPushEntrySList, InterlockedFlushSList,
-        RtlPcToFileHeader, RtlCaptureStackBackTrace,
+        RtlPcToFileHeader,
         GetModuleHandleW, GetModuleHandleA, GetModuleHandleExW, GetModuleFileNameW, GetModuleFileNameA,
         GetProcAddress, LoadLibraryExW, LoadLibraryExA, LoadLibraryW, FreeLibrary,
         CoInitializeEx, CoUninitialize, CoCreateGuid, CoTaskMemFree,
@@ -229,8 +229,19 @@ extern "win64" fn SetUnhandledExceptionFilter(f: usize) -> usize {
     UNHANDLED_FILTER.swap(f, Ordering::AcqRel)
 }
 
-extern "win64" fn UnhandledExceptionFilter(_info: usize) -> i32 {
-    0 // EXCEPTION_CONTINUE_SEARCH
+/// The top-level filter the title set (`SetUnhandledExceptionFilter`), as Windows calls it
+/// for an exception no handler took: its answer if it continues execution (-1), else
+/// `EXCEPTION_EXECUTE_HANDLER` (the caller ends the process).
+extern "win64" fn UnhandledExceptionFilter(info: usize) -> i32 {
+    let f = unhandled_filter();
+    if f != 0 {
+        // SAFETY: the title's filter (Microsoft x64) with the caller's EXCEPTION_POINTERS.
+        let filter: extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(f) };
+        if filter(info) == -1 {
+            return -1;
+        }
+    }
+    1
 }
 
 extern "win64" fn GetStartupInfoW(si: *mut u8) {
@@ -411,13 +422,6 @@ extern "win64" fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize {
     b
 }
 
-extern "win64" fn RtlCaptureStackBackTrace(_skip: u32, _n: u32, _out: *mut usize, hash: *mut u32) -> u16 {
-    if !hash.is_null() {
-        // SAFETY: the caller's optional hash out pointer.
-        unsafe { hash.write_unaligned(0) };
-    }
-    0
-}
 
 // ---- the loader API ----
 

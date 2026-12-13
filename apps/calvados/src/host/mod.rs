@@ -23,6 +23,7 @@ pub mod strings;
 pub mod sync;
 pub mod title;
 pub mod ucrt;
+pub mod unwind;
 pub mod xasync;
 pub mod xbox;
 pub mod acphal;
@@ -74,6 +75,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(printf::exports())
             .chain(files::exports())
             .chain(misc::exports())
+            .chain(unwind::exports())
             .chain(xbox::exports())
             .chain(xsystem::exports())
             .chain(runtime::exports())

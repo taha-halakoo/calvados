@@ -159,7 +159,20 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
     if crate::thread::teb() == 0 {
         handlers.retain(|&h| crate::modules::module_at(h).is_none());
     }
+    // Frame-based handlers (the title's `__try`/`__except`, C++ catch) after the vectored
+    // ones and before the filter, as Windows; breakpoints keep going to the filter or are
+    // stepped over (a title's soft asserts), and only title threads have title frames.
+    let frames = code != STATUS_BREAKPOINT && crate::thread::teb() != 0;
+    let mut frames_done = !frames;
     for h in handlers {
+        if h == filter && !frames_done {
+            frames_done = true;
+            if crate::host::unwind::dispatch_fault(record, ctx) {
+                DISPATCHING.with(|d| d.set(d.get() - 1));
+                // SAFETY: the context `build` made: a whole context for this thread.
+                unsafe { resume(ctx) }
+            }
+        }
         if h == filter {
             // Past every vectored handler: the title's unhandled-exception filter is its
             // crash reporter, which may end the process its own way (a report, then a
@@ -202,6 +215,11 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
             // SAFETY: a whole context for this thread (it was this thread's own state).
             unsafe { resume(ctx) }
         }
+    }
+    if !frames_done && crate::host::unwind::dispatch_fault(record, ctx) {
+        DISPATCHING.with(|d| d.set(d.get() - 1));
+        // SAFETY: as above.
+        unsafe { resume(ctx) }
     }
     if code == STATUS_BREAKPOINT {
         // SAFETY: the context `build` made.
@@ -301,6 +319,15 @@ fn report_to_filter(code: u32, address: usize, kind: usize, param: usize, rsp: u
     };
     eprintln!("           thread \"{name}\", rsp {rsp:#x}");
     crate::crash::print_stack(rsp, 512, 24);
+}
+
+/// [`resume`], for the exception dispatcher (`crate::host::unwind`).
+///
+/// # Safety
+/// `ctx` is a whole Windows `CONTEXT` this thread can run on.
+pub(crate) unsafe fn resume_context(ctx: *mut u8) -> ! {
+    // SAFETY: the caller's contract.
+    unsafe { resume(ctx) }
 }
 
 /// Resumes this thread from the Windows `CONTEXT` at `ctx`: every general register, the

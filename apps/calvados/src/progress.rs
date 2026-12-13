@@ -82,8 +82,7 @@ const NETWORK: usize = usize::MAX;
 
 /// Imports that are bound to host code which only stands in for now.
 const PLACEHOLDERS: &[&str] = &[
-    "RaiseException",
-    "UnhandledExceptionFilter", "RtlCaptureStackBackTrace", "signal", "RegisterClassExA",
+    "signal", "RegisterClassExA",
     "DefWindowProcA", "ShowWindow", "PeekMessageA", "DispatchMessageA", "TranslateMessage",
 ];
 
@@ -195,6 +194,22 @@ pub fn panel(stopped_by: &str) {
         eprintln!("   {:<40} {}  {:3}%  {}", m.name, bar(comp[i]), (comp[i] * 100.0).round() as u32, detail);
     }
     eprintln!("   network: {}/{} imports (sandboxed off, like MiniXS; not counted)", net.0, net.1);
+    // `CALVADOS_PROGRESS_LIST=1`: the imports not done yet, by milestone.
+    if std::env::var("CALVADOS_PROGRESS_LIST").is_ok_and(|v| v == "1") {
+        for (dll, name, b) in BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let done = match b {
+                Binding::Stub => false,
+                Binding::Shipped => true,
+                Binding::Host => !PLACEHOLDERS.contains(&name.as_str()),
+            };
+            if !done {
+                let m = milestone_of(dll, name);
+                let which = if m == NETWORK { "net".to_owned() } else { format!("M{}", m + 1) };
+                let kind = if matches!(b, Binding::Stub) { "stub" } else { "placeholder" };
+                eprintln!("     not done: {which} {dll}!{name} ({kind})");
+            }
+        }
+    }
     let missing = crate::host::runtime::MISSING.lock().map(|m| m.clone()).unwrap_or_default();
     if !missing.is_empty() {
         eprintln!("   game runtime areas asked for, not implemented yet: {}", missing.len());
