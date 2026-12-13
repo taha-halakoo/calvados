@@ -27,6 +27,8 @@ pub const CRT: usize = 2;
 pub const GAME: usize = 3;
 pub const XBOX: usize = 4;
 pub const GPU: usize = 5;
+pub const FRAME: usize = 6;
+pub const IN_GAME: usize = 7;
 
 static REACHED: AtomicUsize = AtomicUsize::new(usize::MAX);
 static START: Mutex<Option<Instant>> = Mutex::new(None);
@@ -82,8 +84,7 @@ const NETWORK: usize = usize::MAX;
 
 /// Imports that are bound to host code which only stands in for now.
 const PLACEHOLDERS: &[&str] = &[
-    "signal", "RegisterClassExA",
-    "DefWindowProcA", "ShowWindow", "PeekMessageA", "DispatchMessageA", "TranslateMessage",
+    "signal",
 ];
 
 const EXCEPTIONS: &[&str] = &[
@@ -134,29 +135,43 @@ fn ratio((done, total): (usize, usize)) -> f64 {
     if total == 0 { 0.0 } else { done as f64 / total as f64 }
 }
 
-/// The renderer's steps (milestone 5), and whether each is done.
-const RENDERER: [(&str, bool); 6] = [
-    ("D3DMetal in calvados' process", true),
-    ("window, display and event host for D3DMetal", true),
-    ("larp-gpu compiles for macOS", true),
-    ("larp-gpu linked into calvados (76 platform symbols)", true),
-    ("the title's Xbox D3D12 device drawing on D3DMetal", false),
-    ("the title's first frame", false),
-];
+/// The renderer's steps (milestone 5), and whether each is done: the last two by the stages
+/// this run reached (a frame presented through the title's device).
+fn renderer() -> [(&'static str, bool); 6] {
+    let framed = reached().is_some_and(|s| s >= FRAME);
+    [
+        ("D3DMetal in calvados' process", true),
+        ("window, display and event host for D3DMetal", true),
+        ("larp-gpu compiles for macOS", true),
+        ("larp-gpu linked into calvados (76 platform symbols)", true),
+        ("the title's Xbox D3D12 device drawing on D3DMetal", framed),
+        ("the title's first frame", framed),
+    ]
+}
+
+/// Marks the stages larp-gpu sees: a present (the first frame), the first draw of the
+/// world's mesh geometry (in game). Before the title runs.
+pub fn watch_gpu() {
+    larp_gpu::queue::on_present(|| stage(FRAME));
+    larp_gpu::meshfallback::on_first_draw(|| stage(IN_GAME));
+}
 
 /// Completion of each milestone, 0..1.
 fn completion() -> [f64; 7] {
     let (c, _) = counts();
     // Renderer milestones also need the renderer itself: their imports are only a small
     // part of that work.
-    let renderer_ready = RENDERER.iter().filter(|s| s.1).count() as f64 / RENDERER.len() as f64;
+    let r = renderer();
+    let renderer_ready = r.iter().filter(|s| s.1).count() as f64 / r.len() as f64;
+    // The world: drawn (its mesh geometry) once the title is in game.
+    let world = if reached().is_some_and(|s| s >= IN_GAME) { 1.0 } else { 0.0 };
     [
         1.0,
         ratio(c[1]),
         ratio(c[2]),
         ratio(c[3]),
         0.2 * ratio(c[4]) + 0.8 * renderer_ready,
-        0.0,
+        world,
         0.5 * ratio(c[6]),
     ]
 }
@@ -183,11 +198,12 @@ pub fn panel(stopped_by: &str) {
     for (i, m) in MILESTONES.iter().enumerate() {
         let detail = match i {
             0 => "loader works".to_owned(),
-            5 => "starts after M5".to_owned(),
+            5 => if comp[5] >= 1.0 { "the world drawn".to_owned() } else { "next: the world drawn (in game)".to_owned() },
             4 => {
-                let done = RENDERER.iter().filter(|s| s.1).count();
-                let next = RENDERER.iter().find(|s| !s.1).map_or("done", |s| s.0);
-                format!("{}/{} imports; renderer {done}/{}, next: {next}", c[i].0, c[i].1, RENDERER.len())
+                let r = renderer();
+                let done = r.iter().filter(|s| s.1).count();
+                let next = r.iter().find(|s| !s.1).map_or("done", |s| s.0);
+                format!("{}/{} imports; renderer {done}/{}, next: {next}", c[i].0, c[i].1, r.len())
             }
             _ => format!("{}/{} imports", c[i].0, c[i].1),
         };

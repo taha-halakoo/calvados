@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn calvados_app_run();
     fn calvados_window_create(title: *const c_char, width: i32, height: i32) -> *mut c_void;
     fn calvados_window_view(w: *mut c_void) -> *mut c_void;
+    fn calvados_window_show(w: *mut c_void, show: i32) -> i32;
     fn calvados_window_layer(w: *mut c_void) -> *mut c_void;
     fn calvados_layer_configure(layer: *mut c_void, format: usize, width: f64, height: f64);
     fn calvados_layer_size(layer: *mut c_void, width: *mut f64, height: *mut f64);
@@ -30,17 +31,49 @@ pub struct Window {
     pub hwnd: usize,
     pub view: usize,
     pub layer: usize,
+    /// The AppKit window (`calvados_window_create`'s).
+    pub native: usize,
 }
 
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
 static CLOSE_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 
-extern "C" fn window_closed() {
+/// Asks the title to close its window (`WM_CLOSE` to its window procedure): true if one
+/// will hear it (`crate::host::misc::close_requested`).
+static CLOSE_REQUEST: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+
+/// Sets what a close of the title's window asks of the title first.
+pub fn on_close_request(f: fn() -> bool) {
+    *CLOSE_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+fn close_now() -> ! {
     let hook = *CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = hook {
         f();
     }
     std::process::exit(0);
+}
+
+extern "C" fn window_closed() {
+    let request = *CLOSE_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if request.is_some_and(|f| f()) {
+        // As on Windows: the title hears `WM_CLOSE`; a title that does not end the process
+        // itself (a console title often does not) is ended after three seconds.
+        let _ = std::thread::Builder::new().name("calvados: close".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            close_now()
+        });
+        return;
+    }
+    close_now()
+}
+
+/// Shows or hides the window for `hwnd`; whether it was visible.
+pub fn show_window(hwnd: usize, show: bool) -> bool {
+    let Some(w) = window(hwnd) else { return false };
+    // SAFETY: a window `create_window` made.
+    unsafe { calvados_window_show(w.native as *mut c_void, i32::from(show)) != 0 }
 }
 
 /// Main thread, before the title starts. `on_close` runs when the user closes a title window.
@@ -64,7 +97,7 @@ pub fn create_window(hwnd: usize, width: i32, height: i32) -> Window {
     let w = unsafe { calvados_window_create(title.as_ptr(), width, height) };
     // SAFETY: `w` is the window just made.
     let win = unsafe {
-        Window { hwnd, view: calvados_window_view(w) as usize, layer: calvados_window_layer(w) as usize }
+        Window { hwnd, view: calvados_window_view(w) as usize, layer: calvados_window_layer(w) as usize, native: w as usize }
     };
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push(win);
     win

@@ -226,6 +226,18 @@ void *calvados_window_create(const char *title, int width, int height) {
     return cw;
 }
 
+// Any thread: shows (`show` != 0) or hides a title window; whether it was visible.
+int calvados_window_show(void *w, int show) {
+    __block int was = 0;
+    CalvadosWindow *cw = w;
+    on_main(^{
+        was = cw->window.visible ? 1 : 0;
+        if (show) [cw->window makeKeyAndOrderFront:nil];
+        else [cw->window orderOut:nil];
+    });
+    return was;
+}
+
 void *calvados_window_view(void *w) { return ((CalvadosWindow *)w)->view; }
 void *calvados_window_layer(void *w) { return ((CalvadosWindow *)w)->layer; }
 

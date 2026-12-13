@@ -58,6 +58,7 @@ extern "win64" fn D3D12XboxCreateDevice(adapter: usize, params: usize, iid: usiz
         stop(&format!("larp-gpu's device creation failed (hr {:#010x})", hr as u32), 8);
     }
     progress::stage(progress::GPU);
+    progress::watch_gpu();
     eprintln!("calvados: the title's Xbox D3D12 device is up (larp-gpu on D3DMetal)");
     hr
 }

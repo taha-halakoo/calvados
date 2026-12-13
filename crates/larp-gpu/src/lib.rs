@@ -39,7 +39,7 @@ mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
-mod meshfallback;
+pub mod meshfallback;
 mod heaps;
 mod sparse;
 pub mod cardmem;

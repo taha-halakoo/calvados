@@ -502,3 +502,21 @@ from `cd89dd6` on).
 - Not ported: `recording_threads` (larp's code relocation), `settings` and the gameplay
   options (larp-hle settings), upscaler/Reflex, diagnostics-only `mip_counts`/`speech`.
 - Not yet run in the game.
+
+## 2026-12-13 (night, 19:40), Claude Code (Opus)
+
+- The user: "make all imports 100%". The 66 not-done imports are 25 functions.
+- M3 done (71/71): `host/unwind.rs`, a Windows x64 exception dispatcher: .pdata lookup,
+  UNWIND_INFO interpreter (all 299,257 of the title's entries are v1 with ops 0-4/8),
+  RaiseException with vectored, frame-based and unhandled-filter dispatch, RtlUnwindEx with
+  termination handlers and STATUS_UNWIND_CONSOLIDATE (C++ catch), RtlCaptureStackBackTrace.
+  Hardware faults (not breakpoints) reach frame handlers too. Before this every C++ throw
+  ended the process. Not yet seen running (no throw in the runs so far).
+- M5 imports done (13/13): window classes keep their procedure, a real message queue
+  (PeekMessageA/DispatchMessageA/TranslateMessage/DefWindowProcA), ShowWindow shows/hides;
+  closing the window sends WM_CLOSE and ends the process 3 s later if the title does not.
+- The panel: stage 7 "first frame" at larp-gpu's first present, stage 8 "in game" at the
+  first world mesh draw (`larp_gpu::meshfallback::on_first_draw`); M5's last two renderer
+  steps and M6 follow them (they were hard-coded not done). `CALVADOS_PROGRESS_LIST=1`.
+- Found: no sound at all. fmod outputs through WASAPI (COM), and `CoCreateInstance` answers
+  REGDB_E_CLASSNOTREG. XAudio2Create and Media Foundation are never called by the title.

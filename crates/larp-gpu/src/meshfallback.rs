@@ -78,9 +78,22 @@ pub(crate) fn not_made(shaders: &[std::sync::Arc<Shader>], why: &str) {
     tracing::warn!(?shaders, why, "mesh fallback: not made, the mesh pipeline is used");
 }
 
+static FIRST_DRAW: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what runs at the first mesh draw recorded with the fallback (the world's geometry:
+/// the title's mesh programs draw it), once.
+pub fn on_first_draw(hook: fn()) {
+    let _ = FIRST_DRAW.set(hook);
+}
+
 /// A dispatch recorded with the fallback: said at 1, 10, 100, ...
 pub(crate) fn dispatched() {
     let n = DISPATCHED.fetch_add(1, Relaxed) + 1;
+    if n == 1
+        && let Some(f) = FIRST_DRAW.get()
+    {
+        f();
+    }
     if [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000].contains(&n) {
         tracing::info!(dispatches = n, pipelines = MADE.load(Relaxed), "mesh fallback: drawn");
     }

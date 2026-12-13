@@ -343,17 +343,94 @@ pub(crate) fn raise_fatal(code: u32, _flags: u32, n: u32, args: *const usize) ->
     std::process::exit(6)
 }
 
-// ---- window: a placeholder until the Metal window (milestone 5) ----
+// ---- window: the title's window classes, its window and its message queue ----
+//
+// The title's window is a Calvados window (`crate::gpu`). Its class's window procedure is
+// kept; the queue holds what the system tells the window (its close, `WM_CLOSE`), and what
+// `TranslateMessage` adds; `DispatchMessageA` calls the procedure. Keyboard and pads reach
+// the title through GameInput, as on the console, not as window messages.
 
-extern "win64" fn RegisterClassExA(_wc: usize) -> u16 {
-    0xc001
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const PM_REMOVE: u32 = 1;
+
+#[derive(Clone, Copy)]
+struct Msg {
+    hwnd: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+}
+
+/// Registered classes: (atom, name, window procedure).
+static CLASSES: Mutex<Vec<(u16, String, usize)>> = Mutex::new(Vec::new());
+/// Windows made: (window, its procedure).
+static PROCS: Mutex<Vec<(Handle, usize)>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<std::collections::VecDeque<Msg>> = Mutex::new(std::collections::VecDeque::new());
+static NEXT_ATOM: AtomicUsize = AtomicUsize::new(0xc001);
+/// Whether the title reads its queue (it has called `PeekMessageA`).
+static PUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn tick() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
+
+fn post(hwnd: Handle, message: u32, wparam: usize, lparam: isize) {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(Msg { hwnd, message, wparam, lparam, time: tick() });
+}
+
+fn procedure(hwnd: Handle) -> usize {
+    PROCS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == hwnd).map_or(0, |p| p.1)
+}
+
+fn call_procedure(hwnd: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
+    match procedure(hwnd) {
+        0 => DefWindowProcA(hwnd, message, wparam, lparam),
+        f => {
+            // SAFETY: the title's WNDPROC (Microsoft x64).
+            let f: extern "win64" fn(Handle, u32, usize, isize) -> isize = unsafe { std::mem::transmute(f) };
+            f(hwnd, message, wparam, lparam)
+        }
+    }
+}
+
+/// The user closed the title's window: `WM_CLOSE` queued for the title, if it reads its
+/// queue and its window has a procedure (`crate::gpu::on_close_request`).
+pub fn close_requested() -> bool {
+    if !PUMPED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(&(hwnd, _)) = PROCS.lock().unwrap_or_else(|e| e.into_inner()).first() else { return false };
+    post(hwnd, WM_CLOSE, 0, 0);
+    true
+}
+
+/// `RegisterClassExA(WNDCLASSEXA*)`: the class's atom.
+extern "win64" fn RegisterClassExA(wc: *const u8) -> u16 {
+    if wc.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's WNDCLASSEXA: lpfnWndProc at +8, lpszClassName at +0x40.
+    let (proc_, name) = unsafe { ((wc.add(8) as *const usize).read_unaligned(), (wc.add(0x40) as *const usize).read_unaligned()) };
+    // SAFETY: a NUL-terminated class name (or an atom).
+    let name = if name >= 0x10000 { unsafe { cstr(name as *const u8) } } else { format!("#{name}") };
+    let atom = NEXT_ATOM.fetch_add(1, Ordering::Relaxed) as u16;
+    CLASSES.lock().unwrap_or_else(|e| e.into_inner()).push((atom, name, proc_));
+    crate::gpu::on_close_request(close_requested);
+    atom
 }
 
 static WINDOW: AtomicUsize = AtomicUsize::new(0x0001_0000);
 
 extern "win64" fn CreateWindowExA(
     _ex: u32,
-    _class: usize,
+    class: usize,
     name: *const u8,
     _style: u32,
     _x: i32,
@@ -368,6 +445,19 @@ extern "win64" fn CreateWindowExA(
     // SAFETY: an optional NUL-terminated window name.
     let title = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
     let hwnd = WINDOW.fetch_add(0x10, Ordering::Relaxed);
+    // The class: by atom, or by name.
+    let proc_ = {
+        let classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+        let found = if class < 0x10000 {
+            classes.iter().find(|c| usize::from(c.0) == class)
+        } else {
+            // SAFETY: a NUL-terminated class name.
+            let n = unsafe { cstr(class as *const u8) };
+            classes.iter().find(|c| c.1.eq_ignore_ascii_case(&n))
+        };
+        found.map_or(0, |c| c.2)
+    };
+    PROCS.lock().unwrap_or_else(|e| e.into_inner()).push((hwnd, proc_));
     crate::gpu::create_window(hwnd, w, h);
     eprintln!(
         "calvados: the title made its window \"{title}\" ({w}x{h}): opened as \"{}\"",
@@ -376,22 +466,92 @@ extern "win64" fn CreateWindowExA(
     hwnd
 }
 
-extern "win64" fn DefWindowProcA(_h: Handle, _m: u32, _w: usize, _l: isize) -> isize {
-    0
+/// The default handling: a close destroys the window (`WM_DESTROY` to its procedure).
+extern "win64" fn DefWindowProcA(h: Handle, m: u32, _w: usize, _l: isize) -> isize {
+    match m {
+        WM_NCCREATE => 1,
+        WM_CLOSE => {
+            if procedure(h) != 0 {
+                call_procedure(h, WM_DESTROY, 0, 0);
+            }
+            0
+        }
+        _ => 0,
+    }
 }
 
-extern "win64" fn ShowWindow(_h: Handle, _cmd: i32) -> Bool {
+/// `ShowWindow(hwnd, cmd)`: SW_HIDE (0) hides the window, any other command shows it;
+/// whether it was visible.
+extern "win64" fn ShowWindow(h: Handle, cmd: i32) -> Bool {
+    if crate::gpu::show_window(h, cmd != 0) { TRUE } else { FALSE }
+}
+
+/// `PeekMessageA(msg, hwnd, min, max, remove)`: the first queued message for `hwnd` (0: any)
+/// in `[min, max]` (both 0: any), taken off the queue with PM_REMOVE.
+extern "win64" fn PeekMessageA(msg: *mut u8, h: Handle, min: u32, max: u32, remove: u32) -> Bool {
+    PUMPED.store(true, Ordering::Release);
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = |m: &Msg| (h == 0 || m.hwnd == h) && ((min == 0 && max == 0) || (min..=max).contains(&m.message));
+    let Some(i) = q.iter().position(fits) else { return FALSE };
+    let m = if remove & PM_REMOVE != 0 { q.remove(i).expect("found") } else { q[i] };
+    drop(q);
+    if !msg.is_null() {
+        // SAFETY: the caller's MSG (0x30 bytes): hwnd, message, wParam, lParam, time, pt.
+        unsafe {
+            std::ptr::write_bytes(msg, 0, 0x30);
+            (msg as *mut usize).write_unaligned(m.hwnd);
+            (msg.add(8) as *mut u32).write_unaligned(m.message);
+            (msg.add(0x10) as *mut usize).write_unaligned(m.wparam);
+            (msg.add(0x18) as *mut isize).write_unaligned(m.lparam);
+            (msg.add(0x20) as *mut u32).write_unaligned(m.time);
+        }
+    }
     TRUE
 }
 
-extern "win64" fn PeekMessageA(_msg: usize, _h: Handle, _min: u32, _max: u32, _remove: u32) -> Bool {
-    FALSE
+/// `DispatchMessageA(msg)`: the message to its window's procedure; what it returns.
+extern "win64" fn DispatchMessageA(msg: *const u8) -> isize {
+    if msg.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's MSG.
+    let (h, m, w, l) = unsafe {
+        (
+            (msg as *const usize).read_unaligned(),
+            (msg.add(8) as *const u32).read_unaligned(),
+            (msg.add(0x10) as *const usize).read_unaligned(),
+            (msg.add(0x18) as *const isize).read_unaligned(),
+        )
+    };
+    call_procedure(h, m, w, l)
 }
 
-extern "win64" fn DispatchMessageA(_msg: usize) -> isize {
-    0
-}
-
-extern "win64" fn TranslateMessage(_msg: usize) -> Bool {
-    FALSE
+/// `TranslateMessage(msg)`: a key-down of a character key queues its `WM_CHAR` (US layout);
+/// TRUE for any key-down.
+extern "win64" fn TranslateMessage(msg: *const u8) -> Bool {
+    if msg.is_null() {
+        return FALSE;
+    }
+    // SAFETY: the caller's MSG.
+    let (h, m, vk, l) = unsafe {
+        (
+            (msg as *const usize).read_unaligned(),
+            (msg.add(8) as *const u32).read_unaligned(),
+            (msg.add(0x10) as *const usize).read_unaligned(),
+            (msg.add(0x18) as *const isize).read_unaligned(),
+        )
+    };
+    if m != WM_KEYDOWN && m != WM_SYSKEYDOWN {
+        return FALSE;
+    }
+    let ch = match vk {
+        0x30..=0x39 => Some(vk),               // digits
+        0x41..=0x5a => Some(vk + 0x20),        // letters, lower case
+        0x20 | 0x0d | 0x08 | 0x09 | 0x1b => Some(vk), // space, enter, backspace, tab, escape
+        _ => None,
+    };
+    if let Some(c) = ch {
+        post(h, WM_CHAR, c, l);
+    }
+    TRUE
 }
