@@ -148,3 +148,15 @@ from `cd89dd6` on).
   the new translator (it needs the title's original shader, which the next run translates).
 - Open: why the title's command buffer overflows here (the assert). The next run shows
   how often it fires and what comes after.
+
+## 2026-12-13 (evening), Claude Code (Opus)
+
+- Done: `gpu_caches()` makes `cache/pipelines` before larp-gpu's first save, and sets
+  `LARP_IN_WORLD_PIPELINE_WORKERS` to the core count unless set (`apps/calvados/src/main.rs`).
+- Why: the user's run of 03:23 ran for minutes without a stop (no pipeline refused, the
+  assert stepped over 2000+ times) but showed no picture: ~60,000 pipelines queued, made
+  at ~3 a second. The game process used ~240% CPU and the six helpers almost none: the
+  limit was larp-gpu's in-world cap of 2 workers (`in_world_worker_cap`, cores / 6).
+- Checked: build, full suite 17/17, import check. Not checked: the speed in the game.
+- Open: the assert's buffer (telemetry cache guess), five compute shaders that do not
+  translate ("a descriptor read only as data"), D3DMetal's geometry-emulation refusals.

@@ -152,4 +152,5 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_CONVERT_CHECK_DEBUG=1` | Helpers log each pipeline they make (result, time) |
 | `CALVADOS_BREAKPOINTS=stop` | Give the title's unhandled breakpoints to its crash reporter instead of stepping over them |
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
+| `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
 | `LARP_*` | larp-gpu's own switches (see its log lines and `crates/larp-gpu`) |
