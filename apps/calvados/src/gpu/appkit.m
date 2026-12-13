@@ -221,8 +221,8 @@ void *calvados_window_create(const char *title, int width, int height) {
         title_window = win;
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
-        // Fullscreen on the display (CALVADOS_WINDOWED=1: a window).
-        if (!getenv("CALVADOS_WINDOWED")) {
+        // A window by default; fullscreen on the display with CALVADOS_FULLSCREEN=1.
+        if (getenv("CALVADOS_FULLSCREEN")) {
             win.contentAspectRatio = NSMakeSize(0, 0);
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             [win toggleFullScreen:nil];

@@ -132,8 +132,8 @@ pub fn next_drawable(layer: usize) -> *mut c_void {
 /// The output size the title is given (`larp_gpu::set_display_size`): `CALVADOS_RESOLUTION`
 /// (`WxH`, one of the sizes the title lists: 3840x2160, 2560x1440, 1920x1080, 1664x936,
 /// 1280x720), else the largest of those that fits the main display (2560x1440 on a
-/// 3440x1440 ultrawide: 44% of 4K's pixels). The window shows it fullscreen, scaled to the
-/// display at its aspect ratio (`appkit.m`). Sizes the title does not list (21:9) need
+/// 3440x1440 ultrawide: 44% of 4K's pixels). The window shows it scaled at its aspect
+/// ratio; `CALVADOS_FULLSCREEN=1` opens it fullscreen (`appkit.m`). Sizes the title does not list (21:9) need
 /// larp's ultrawide patches, not ported yet.
 pub fn output_size() -> (u32, u32) {
     let sizes = larp_game::settings::TITLE_SIZES;

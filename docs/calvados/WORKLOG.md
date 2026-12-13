@@ -759,7 +759,7 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   --gpu-selftest`: in-process compile, argument clamp and mip detile pipelines all made.
 - **Resolution**: `larp_gpu::set_display_size`; Calvados gives the title the largest size
   it lists that fits the display (`CALVADOS_RESOLUTION=WxH` to choose): 2560x1440 on the
-  user's 3440x1440 (was 3840x2160). The window opens fullscreen (`CALVADOS_WINDOWED=1` for
+  user's 3440x1440 (was 3840x2160). The window opens as a window (`CALVADOS_FULLSCREEN=1` for fullscreen; was fullscreen by default, the user wants
   a window), the picture scaled to fit at its aspect (CALayer resizeAspect).
 - Next (user's asks): true 21:9 (port larp's settings layer and larp-ultrawide's
   any-resolution patches), the stats overlay, upscaling/frame generation. DLSS cannot run
