@@ -50,6 +50,14 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   MD5 over the shader's parts (SFI0, signatures, PSV0, DXIL), like DXC's. Test
   `emit::shader::tests::every_shader_carries_its_own_hash`. Changing larp-shader changes
   the shader-cache key, so the next run translates every shader again.
+- **Confirmed** (run of 10:40): no link, stage or mesh-compile errors any more; the
+  **title's start screen shows** ("ACCOUNT PICKER / SCREEN NARRATION / PLAYER", waiting
+  for a controller button). Left in that run: 102 "Failed to compile fragment function",
+  all D3DMetal's converter refusing `dx.op.attributeAtVertex` (per-vertex reads of pixel
+  inputs); fixed the same day: on macOS larp-shader rebuilds P0, P1 - P0 and P2 - P0
+  from the interpolated element and SV_Barycentrics with fine derivatives
+  (`emit/lower.rs` `vertex_basis`, `rebuilds_vertices`). All 5,448 title shaders now
+  convert offline (`LARP_LINK_CHECK_DUMP_ALL=<dir>` in `link_check.rs` dumps them).
 - **Not this cause, still open:** 12 mesh shaders over Metal's mesh size ("Total mesh size
   (34816/38400) exceeds the maximum mesh size allowed (32768)") and ~15 pipelines where
   Metal's compiler service drops out (`XPC_ERROR_CONNECTION_INTERRUPTED`): both fail the

@@ -235,3 +235,21 @@ from `cd89dd6` on).
 - Still open: mesh size over 32768 (12) and XPC drop-outs (~15) fail with a unique hash too.
 - The old D3DMetal caches (`$(getconf DARWIN_USER_CACHE_DIR)d3dm/calvados*`, ~2.8 GB)
   hold the zero-hash conversions; new hashes never hit them, so they are only stale space.
+
+## 2026-12-13 (late morning), Claude Code (Opus)
+
+- Run of 10:40 with the HASH fix: **first picture**, the title's start screen (account
+  picker / screen narration / player prompts). No-ops down from ~5,500 to ~118: 102
+  fragment functions (all `attributeAtVertex`, which metal-shaderconverter refuses:
+  "IR contains unsupported instruction") and 16 XPC drop-outs.
+- Done: `emit/lower.rs` rebuilds per-vertex values on macOS (`vertex_basis`): the
+  element is interpolated (perspective) instead of constant, and P10/P20 come from fine
+  derivatives of it and of SV_Barycentrics (Cramer's rule), P0 from the value. Integer
+  elements are taken flat (shortcut). `link_check.rs` gained `LARP_LINK_CHECK_DUMP_ALL`.
+- Checked: 5,448 title shaders translated, all convert with D3DMetal's converter
+  (`/tmp` tool on `IRCompilerAllocCompileAndLink`), 94 use the rebuild and none
+  `attributeAtVertex`; link_check 0 bad pairs; larp-shader lib 147 passed; calvados
+  suite 17 passed; import check ok.
+- Next: input. The user notes vodka/larp has its own keyboard and mouse to controller
+  translation; Calvados does not wire it yet, so the start screen waits for a button.
+

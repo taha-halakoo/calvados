@@ -4697,6 +4697,12 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether input row `row`'s channel `channel` is a float element.
+    fn float_input(&self, row: u8, channel: u8) -> bool {
+        self.find_input(row, channel)
+            .is_some_and(|(id, _)| self.s.inputs[id].comp == 9)
+    }
+
     fn load_input(&mut self, id: usize, col: u8) -> Val {
         if self.s.inputs[id].half {
             // shortcut: 16-bit vertex inputs (the fetch routine's) are not
@@ -13441,7 +13447,11 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if self.per_vertex(attribute.row)
+                    && !(Self::rebuilds_vertices()
+                        && mode == 2
+                        && self.float_input(attribute.row, attribute.channel))
+                {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -13464,6 +13474,19 @@ impl<'a> Lower<'a> {
                 (attribute, eval)
             }
             // P0, the provoking vertex: a flat (nointerpolation) input.
+            // When rebuilt, an element read per vertex elsewhere is
+            // interpolated, so P0 too comes from `vertex_basis`.
+            Interp::Vertex {
+                attribute,
+                vertex: 2,
+            } if Self::rebuilds_vertices() && self.per_vertex(attribute.row) => (
+                attribute,
+                Eval::Weights {
+                    p0: true,
+                    i: None,
+                    j: None,
+                },
+            ),
             Interp::Vertex {
                 attribute,
                 vertex: 2,
@@ -13637,8 +13660,11 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        let rebuilt = Self::rebuilds_vertices() && self.s.inputs[id].comp == 9;
         let mode = match eval {
             Eval::Mode(mode) => mode,
+            // Rebuilt from the interpolated element (`vertex_basis`).
+            Eval::Weights { .. } if rebuilt => 2,
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -13652,13 +13678,11 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let (v0, d1, d2) = self.vertex_basis(id, col)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
-        for (k, w) in [(1, i), (2, j)] {
+        for (d, w) in [(d1, i), (d2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
-            let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
                 None => self.s.m.bin(c, Bin::Mul, w, d),
@@ -13666,6 +13690,93 @@ impl<'a> Lower<'a> {
         }
         let acc = acc.ok_or("an interpolation")?;
         Ok(self.as_int(acc))
+    }
+
+    /// Whether vertex values are rebuilt rather than read with
+    /// `attributeAtVertex`: on macOS, where D3DMetal's converter to Metal
+    /// (metal-shaderconverter) refuses that instruction ("IR contains
+    /// unsupported instruction") and D3DMetal makes the pipeline a no-op.
+    fn rebuilds_vertices() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// A per-vertex element's channel as P0, P1 - P0 and P2 - P0 (floats).
+    ///
+    /// Where `rebuilds_vertices`, from the element interpolated
+    /// (perspective, center) and the host's barycentrics (x, y, z) of the
+    /// same mode: the value is P0 + y (P1 - P0) + z (P2 - P0) in every lane,
+    /// helper lanes too, so its fine screen derivatives are those of y and z
+    /// weighing P1 - P0 and P2 - P0, two equations for the two differences;
+    /// then P0 is the value less both weighed. Exact but for rounding; on a
+    /// triangle seen edge-on (no change of y and z across the quad) the
+    /// differences are taken as zero.
+    /// shortcut: an integer element cannot be interpolated: its vertices
+    /// are all taken as the provoking one (flat).
+    fn vertex_basis(&mut self, id: usize, col: u8) -> Result<(V, V, V), Why> {
+        if !Self::rebuilds_vertices() {
+            let v0 = self.vertex_input(id, col, 0);
+            let v1 = self.vertex_input(id, col, 1);
+            let v2 = self.vertex_input(id, col, 2);
+            let c = self.cur;
+            let d1 = self.s.m.bin(c, Bin::Sub, v1, v0);
+            let d2 = self.s.m.bin(c, Bin::Sub, v2, v0);
+            return Ok((v0, d1, d2));
+        }
+        let entry = self.s.entry;
+        let float = |l: &mut Self, v: Val| -> Result<V, Why> {
+            match v {
+                Val::I32(x) => Ok(l.s.m.cast(entry, Cast::Bitcast, x, l.s.t.f32)),
+                Val::Missing(w) => Err(w),
+                Val::Bit(_) => Err("an input"),
+            }
+        };
+        let loaded = self.load_any_input(id, col);
+        let a = float(self, loaded)?;
+        let zero = self.s.m.f32(0);
+        if self.s.inputs[id].comp != 9 {
+            return Ok((a, zero, zero));
+        }
+        let y = self.barycentric(Barycentric::PerspectiveCenter, 0);
+        let y = float(self, y)?;
+        let z = self.barycentric(Barycentric::PerspectiveCenter, 1);
+        let z = float(self, z)?;
+        let f32t = self.s.t.f32;
+        let deriv = |l: &mut Self, op: u32, x: V| {
+            l.s.op(entry, "unary.f32", Attr::ReadNone, f32t, op, &[x])
+        };
+        // DerivFineX 85, DerivFineY 86.
+        let (ax, ay) = (deriv(self, 85, a), deriv(self, 86, a));
+        let (yx, yy) = (deriv(self, 85, y), deriv(self, 86, y));
+        let (zx, zy) = (deriv(self, 85, z), deriv(self, 86, z));
+        let m = &mut self.s.m;
+        let det = {
+            let p = m.bin(entry, Bin::Mul, yx, zy);
+            let q = m.bin(entry, Bin::Mul, zx, yy);
+            m.bin(entry, Bin::Sub, p, q)
+        };
+        // Cramer's rule: d1 = (ax zy - zx ay) / det, d2 = (yx ay - ax yy) / det.
+        let n1 = {
+            let p = m.bin(entry, Bin::Mul, ax, zy);
+            let q = m.bin(entry, Bin::Mul, zx, ay);
+            m.bin(entry, Bin::Sub, p, q)
+        };
+        let n2 = {
+            let p = m.bin(entry, Bin::Mul, yx, ay);
+            let q = m.bin(entry, Bin::Mul, ax, yy);
+            m.bin(entry, Bin::Sub, p, q)
+        };
+        let flat = m.cmp(entry, pred::OEQ, det, zero);
+        let d1 = m.bin(entry, Bin::SDiv, n1, det);
+        let d1 = m.select(entry, flat, zero, d1);
+        let d2 = m.bin(entry, Bin::SDiv, n2, det);
+        let d2 = m.select(entry, flat, zero, d2);
+        let p0 = {
+            let p = m.bin(entry, Bin::Mul, y, d1);
+            let q = m.bin(entry, Bin::Mul, z, d2);
+            let pq = m.bin(entry, Bin::Add, p, q);
+            m.bin(entry, Bin::Sub, a, pq)
+        };
+        Ok((p0, d1, d2))
     }
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)

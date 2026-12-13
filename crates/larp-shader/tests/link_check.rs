@@ -156,6 +156,15 @@ fn title_pairs_link() {
     });
     let translated = translated.into_inner().unwrap();
     eprintln!("{} translated", translated.len());
+    // `LARP_LINK_CHECK_DUMP_ALL=<folder>`: every translated shader, as `<hash>.dxil`
+    // (to put through D3DMetal's converter offline).
+    if let Ok(out) = std::env::var("LARP_LINK_CHECK_DUMP_ALL") {
+        std::fs::create_dir_all(&out).unwrap();
+        for (hash, dxil) in &translated {
+            std::fs::write(format!("{out}/{hash}.dxil"), dxil).unwrap();
+        }
+        eprintln!("dumped {} shaders to {out}", translated.len());
+    }
     let (mut title_why, mut host_why) = (BTreeMap::new(), BTreeMap::new());
     let (mut title_bad, mut host_bad, mut checked) = (0, 0, 0);
     let mut dumped = 0;
