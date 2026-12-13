@@ -279,3 +279,9 @@ working tree clean on `macos-port`):
      `read_pos / period_frames` advances or a full 10 ms tick passes after consumption), bump
      `spatial.rs`'s `AudioRing` capacity from `quantum * 3` (30 ms) to `quantum * 6` (60 ms),
      and verify downmix headroom when >2 static bed channels are active.
+
+### 2026-12-14: the world's geometry is not drawn
+Not one mesh-shader draw runs in game (the world is mesh shaders): the hazy, empty picture.
+The pipelines are made; the indirect mesh fallback drops every execution. 04cf4cd logs
+why, once per reason (`(said once)` in the log). Audio crackle and overlay placement fixed
+in 04cf4cd.

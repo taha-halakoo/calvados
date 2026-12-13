@@ -826,3 +826,18 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
 - Drops: on macOS each distinct reason a draw or indirect execution is dropped is said once
   (`draw::said_once`), the mesh fallback's too. The next run's log says why.
 - `CALVADOS_GUARD=most`: all XMem but the write-combined heap (untested; default `arena`).
+
+## 2026-12-14 (01:30), Claude Code (Opus): why the world is empty
+
+- The 01:07-01:14 run (built before 04cf4cd) ends "✘ in game", and its log never says
+  "mesh fallback: drawn": **not one mesh-shader draw ran**, direct or indirect, in 7
+  minutes. The world's geometry is mesh shaders, so only the sky, fog and full-screen
+  passes were drawn: the hazy, empty picture.
+- Mesh pipelines are made (the fallback's first pipeline is logged; the convert check
+  passed ~1M pipelines; `rejected/` only keeps examples and refuses nothing).
+- The indirect mesh path (kind 10) returns false after the pipeline and kind checks pass,
+  in `State::indirect_mesh_fallback`: no output buffer, no command signature, the compute
+  form not binding (`bind` with graphics roots; the log's once-only "descriptor table ...
+  slot=1 ... dropped" may be this), or the draw half's `prepare_with`. Those reasons were
+  silent before 04cf4cd; that build logs each one once. Next: one run into the world with
+  04cf4cd, then fix the reason it gives.
