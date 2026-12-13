@@ -252,6 +252,9 @@ pub(crate) struct AudioRing {
     muted: AtomicBool,
     coreaudio_live: AtomicBool,
     callbacks: AtomicU64,
+    last_l_bits: AtomicU32,
+    last_r_bits: AtomicU32,
+    underruns: AtomicU64,
     samples: UnsafeCell<Box<[f32]>>,
 }
 
@@ -275,6 +278,9 @@ impl AudioRing {
             muted: AtomicBool::new(false),
             coreaudio_live: AtomicBool::new(false),
             callbacks: AtomicU64::new(0),
+            last_l_bits: AtomicU32::new(0),
+            last_r_bits: AtomicU32::new(0),
+            underruns: AtomicU64::new(0),
             samples: UnsafeCell::new(vec![0.0f32; cap * 2].into_boxed_slice()),
         })
     }
@@ -322,6 +328,8 @@ impl AudioRing {
     pub(crate) fn reset(&self) {
         self.write_pos.store(0, Ordering::Release);
         self.read_pos.store(0, Ordering::Release);
+        self.last_l_bits.store(0, Ordering::Relaxed);
+        self.last_r_bits.store(0, Ordering::Relaxed);
         // SAFETY: only called while AudioUnit / pacer is stopped.
         let buf = unsafe { &mut *self.samples.get() };
         buf.fill(0.0);
@@ -375,7 +383,8 @@ impl AudioRing {
     }
 
     /// Consumer side: pulls up to `out_frames` stereo frames into `out`, applying volume/mute
-    /// and zero-filling any underrun tail. Returns `(frames_pulled, any_non_silent)`.
+    /// and smoothly decaying any underrun tail (avoiding hard step clicks). Returns
+    /// `(frames_pulled, any_non_silent)`.
     fn pull_stereo(&self, out: &mut [f32]) -> (usize, bool) {
         let want = out.len() / 2;
         let w = self.write_pos.load(Ordering::Acquire);
@@ -384,21 +393,45 @@ impl AudioRing {
         let n = want.min(avail);
         let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { self.volume() };
         let mut audible = false;
+        let mut last_l = f32::from_bits(self.last_l_bits.load(Ordering::Relaxed));
+        let mut last_r = f32::from_bits(self.last_r_bits.load(Ordering::Relaxed));
         // SAFETY: SPSC reader owns `[r..r+n)` disjoint from writer's `[w..w+...)`.
         let buf = unsafe { &*self.samples.get() };
         for i in 0..n {
             let slot = ((r as usize + i) & self.mask) * 2;
-            let l = buf[slot] * gain;
-            let rr = buf[slot + 1] * gain;
+            let raw_l = buf[slot];
+            let raw_r = buf[slot + 1];
+            let l = if raw_l.is_finite() { raw_l * gain } else { 0.0 };
+            let rr = if raw_r.is_finite() { raw_r * gain } else { 0.0 };
             if l.abs() > 1e-6 || rr.abs() > 1e-6 {
                 audible = true;
             }
             out[i * 2] = l;
             out[i * 2 + 1] = rr;
+            last_l = l;
+            last_r = rr;
         }
         if n < want {
-            out[n * 2..want * 2].fill(0.0);
+            if w > 0 {
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            // Exponential ~1.5 ms de-click decay to zero rather than a hard vertical step.
+            const DECAY: f32 = 0.95;
+            for i in n..want {
+                last_l *= DECAY;
+                last_r *= DECAY;
+                if last_l.abs() < 1e-6 {
+                    last_l = 0.0;
+                }
+                if last_r.abs() < 1e-6 {
+                    last_r = 0.0;
+                }
+                out[i * 2] = last_l;
+                out[i * 2 + 1] = last_r;
+            }
         }
+        self.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
+        self.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
         if n > 0 {
             self.read_pos.store(r + n as u64, Ordering::Release);
         }
@@ -448,6 +481,62 @@ unsafe extern "C" fn coreaudio_render(
         crate::progress::mark_sound_heard();
     }
     0
+}
+
+/// Phase-locked Bresenham pacer for full-period clients (Windows Spatial Audio, 480-frame
+/// 10 ms quanta vs CoreAudio's 512-frame ~10.67 ms pulls).
+///
+/// Advances `signalled_at` by `period_frames` (never discarding the `512 - 480 = 32` frame
+/// remainder, which previously drifted 6.7% slow and drained the ring), and rate-limits
+/// catch-up signals so the title's mixer is never woken at 500 Hz to push empty quanta.
+struct QuantumPacer {
+    period_frames: u32,
+    target_queued: u32,
+    signalled_at: u64,
+    last_signal_ms: u64,
+}
+
+impl QuantumPacer {
+    fn new(period_frames: u32, capacity_frames: u32, initial_read: u64) -> Self {
+        let target_queued = (period_frames * 4).min(capacity_frames.saturating_sub(period_frames));
+        Self {
+            period_frames: period_frames.max(64),
+            target_queued,
+            signalled_at: initial_read,
+            last_signal_ms: 0,
+        }
+    }
+
+    fn should_signal(&mut self, cur_read: u64, queued: u32, free: u32, now_ms: u64) -> bool {
+        if free < self.period_frames {
+            return false;
+        }
+        let period = u64::from(self.period_frames);
+        let since = now_ms.saturating_sub(self.last_signal_ms);
+        // 1. Exact hardware-clock phase accumulator (15 x 512 == 16 x 480 == 7680 frames).
+        let consumed = cur_read.wrapping_sub(self.signalled_at);
+        if consumed >= period && since >= 5 {
+            self.signalled_at = self.signalled_at.wrapping_add(period);
+            // If CoreAudio jumped far ahead after a stall, bound phase lag to 2 quanta so we
+            // recover smoothly instead of bursting.
+            let max_lag = period * 2;
+            if cur_read.wrapping_sub(self.signalled_at) > max_lag {
+                self.signalled_at = cur_read.wrapping_sub(max_lag);
+            }
+            self.last_signal_ms = now_ms;
+            return true;
+        }
+        // 2. Gentle pre-roll / low-water refill (~140 Hz max, never 500 Hz spam that starves
+        //    the title's internal mixer and interleaves silent quanta).
+        if queued < self.target_queued && since >= 7 {
+            if cur_read > self.signalled_at && cur_read.wrapping_sub(self.signalled_at) > period {
+                self.signalled_at = cur_read;
+            }
+            self.last_signal_ms = now_ms;
+            return true;
+        }
+        false
+    }
 }
 
 /// Live AudioToolbox `DefaultOutput` stream (shared by WASAPI, Spatial Audio, and XAudio2).
@@ -618,12 +707,13 @@ impl AudioOutput {
         self.pacer = std::thread::Builder::new()
             .name("calvados-audio-pacer".into())
             .spawn(move || {
-                let mut last_drain = Instant::now();
+                let started = Instant::now();
+                let mut last_drain = started;
                 let mut last_read = ring.read_pos();
-                // Full-period clients (Spatial Audio): the read position when last signalled.
-                let mut signalled_at = ring.read_pos();
+                let mut qp = QuantumPacer::new(period_frames, ring.capacity_frames(), last_read);
                 let mut last_cb = ring.callbacks.load(Ordering::Acquire);
-                let mut last_cb_at = Instant::now();
+                let mut last_cb_at = started;
+                let mut logged_underruns = 0u64;
                 while running.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(sleep_ms.max(1)));
                     if !running.load(Ordering::Acquire) {
@@ -644,25 +734,21 @@ impl AudioOutput {
                             ring.drain_fallback(frames);
                         }
                     }
+                    let u = ring.underruns.load(Ordering::Relaxed);
+                    if u != logged_underruns && (u == 1 || u == 10 || u == 100 || u % 500 == 0) {
+                        logged_underruns = u;
+                        eprintln!(
+                            "calvados: audio: CoreAudio ring underruns={u} (queued={} / {} frames)",
+                            ring.queued_frames(),
+                            ring.capacity_frames()
+                        );
+                    }
                     let ev = event.load(Ordering::Acquire);
                     if ev != 0 {
                         let cur_read = ring.read_pos();
-                        // Full-period clients: once per period the output consumed (the
-                        // hardware's quantum clock), not every 2 ms while there is room
-                        // (that woke the title's mixer up to 500 times a second under load:
-                        // choppy, distorted sound).
-                        // Below half full the title is asked at every look (the output pulls
-                        // 512-frame buffers against 480-frame periods: once per period alone
-                        // ran the ring dry, which crackled); above it, once per period consumed.
                         let should_signal = if require_full_period {
-                            let free = ring.free_frames();
-                            let low = free >= ring.capacity_frames() / 2;
-                            let consumed = cur_read.wrapping_sub(signalled_at) >= u64::from(period_frames);
-                            let go = free >= period_frames && (low || consumed);
-                            if go {
-                                signalled_at = cur_read;
-                            }
-                            go
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            qp.should_signal(cur_read, ring.queued_frames(), ring.free_frames(), now_ms)
                         } else {
                             cur_read != last_read || ring.free_frames() >= period_frames
                         };
@@ -2153,7 +2239,10 @@ mod tests {
         let (n, audible) = ring.pull_stereo(&mut out);
         assert_eq!(n, 2);
         assert!(audible);
-        assert_eq!(out, [0.25, -0.25, 0.125, -0.125, 0.0, 0.0]);
+        assert_eq!(&out[..4], &[0.25, -0.25, 0.125, -0.125]);
+        // Underrun tail decays smoothly instead of hard-stepping to zero.
+        assert!((out[4] - 0.125 * 0.95).abs() < 1e-6);
+        assert!((out[5] + 0.125 * 0.95).abs() < 1e-6);
         assert_eq!(ring.queued_frames(), 0);
         assert_eq!(ring.read_pos(), 2);
 
@@ -2164,6 +2253,33 @@ mod tests {
         assert_eq!(n2, 1);
         assert!(!audible2);
         assert_eq!(&out[..2], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn quantum_pacer_locks_512_to_480_without_drift() {
+        let cap = 480 * 10;
+        let mut p = QuantumPacer::new(480, cap, 0);
+        let mut read = 0u64;
+        let mut queued = 480 * 5u32; // pre-rolled above target_queued (4 quanta)
+        let mut signals = 0u32;
+        // Simulate 15 CoreAudio pulls of 512 frames (7680 frames = 160 ms) polled every 2 ms,
+        // plus 10 ms tail so the 16th accumulated quantum fires after pull #15.
+        for ms in (0u64..=170).step_by(2) {
+            let expected_pulls = ((ms as f64 / (512.0 / 48.0)).floor() as u64).min(15);
+            let target_read = expected_pulls * 512;
+            if target_read > read {
+                let delta = (target_read - read) as u32;
+                read = target_read;
+                queued = queued.saturating_sub(delta);
+            }
+            if p.should_signal(read, queued, cap - queued, ms + 10) {
+                signals += 1;
+                queued += 480;
+            }
+        }
+        // 15 pulls * 512 = 7680 frames -> must produce 16 quanta * 480 = 7680 frames (0 drift).
+        assert_eq!(signals, 16);
+        assert_eq!(queued, 480 * 5);
     }
 
     #[test]

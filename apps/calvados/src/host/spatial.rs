@@ -484,10 +484,9 @@ extern "win64" fn sc_activate_stream(
     }
     let max_dynamic = max_dyn.min(MAX_DYNAMIC_OBJECTS);
     let quantum = quantum_frames_for_rate(sample_rate);
-    // 6 quanta (~60 ms) logical buffer: absorbs CoreAudio IO-buffer jitter and a mixer
-    // late under load (3 quanta underran in game: choppy sound) while `EventHandle` stays
-    // paced to the hardware clock once pre-rolled.
-    let ring = AudioRing::new(quantum * 6);
+    // 10 quanta (~100 ms) logical buffer: absorbs CoreAudio IO-buffer jitter and Rosetta
+    // frame-prep spikes while `QuantumPacer` holds ~40 ms steady lead locked 1:1 to CoreAudio.
+    let ring = AudioRing::new(quantum * 10);
     let event = Arc::new(AtomicUsize::new(event_handle));
     let output = AudioOutput::new_quantum(Arc::clone(&ring), sample_rate, quantum, Arc::clone(&event));
 
@@ -621,6 +620,9 @@ impl StreamInner {
                     let n = count.min(src.len());
                     for i in 0..n {
                         let s = src[i];
+                        if !s.is_finite() {
+                            continue;
+                        }
                         self.mix_buf[i * 2] += s * gl;
                         self.mix_buf[i * 2 + 1] += s * gr;
                     }
