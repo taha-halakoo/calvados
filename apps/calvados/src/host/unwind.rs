@@ -38,7 +38,7 @@ use crate::exports;
 pub fn exports() -> Vec<super::Export> {
     exports![
         RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwind, RtlUnwindEx, RaiseException,
-        RtlCaptureStackBackTrace,
+        RtlCaptureStackBackTrace, __C_specific_handler,
     ]
 }
 
@@ -394,12 +394,100 @@ struct DispatcherContext {
 type Handler = extern "win64" fn(*mut u8, u64, *mut u8, *mut DispatcherContext) -> u32;
 
 const EXCEPTION_CONTINUE_EXECUTION: u32 = 0;
+const EXCEPTION_CONTINUE_SEARCH: u32 = 1;
 const EXCEPTION_NONCONTINUABLE: u32 = 1;
 const EXCEPTION_UNWINDING: u32 = 2;
 const EXCEPTION_EXIT_UNWIND: u32 = 4;
 const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
 const STATUS_UNWIND: u32 = 0xC000_0027;
 const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut u8,
+    context: *mut u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScopeRecord {
+    begin_addr: u32,
+    end_addr: u32,
+    handler_addr: u32,
+    jump_target: u32,
+}
+
+/// Windows x64 C structured exception handler (`__try`/`__except`/`__finally`): walks the
+/// function's `SCOPE_TABLE` in `dispatcher.handler_data` during dispatch and unwind passes.
+extern "win64" fn __C_specific_handler(
+    record: *mut u8,
+    establisher_frame: u64,
+    context: *mut u8,
+    dispatcher: *mut DispatcherContext,
+) -> u32 {
+    if record.is_null() || dispatcher.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: valid dispatcher context and exception record passed by `dispatch_frames`/`RtlUnwindEx`.
+    let dc = unsafe { &mut *dispatcher };
+    if dc.handler_data == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let table = dc.handler_data as *const u32;
+    // SAFETY: `SCOPE_TABLE` begins with `Count: u32` followed by `Count` `ScopeRecord` entries.
+    let count = unsafe { table.read_unaligned() };
+    let records = unsafe { table.add(1) as *const ScopeRecord };
+    let control_rva = dc.control_pc.wrapping_sub(dc.image_base) as u32;
+    let flags = unsafe { (record.add(4) as *const u32).read_unaligned() };
+    let code = unsafe { (record as *const u32).read_unaligned() };
+
+    if flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND) == 0 {
+        let mut ep = ExceptionPointers { record, context };
+        for i in dc.scope_index..count {
+            // SAFETY: `i < count`.
+            let rec = unsafe { records.add(i as usize).read_unaligned() };
+            if rec.jump_target != 0 && control_rva >= rec.begin_addr && control_rva < rec.end_addr {
+                let disp = if rec.handler_addr == 1 {
+                    1
+                } else {
+                    // SAFETY: filter function `(EXCEPTION_POINTERS*, u64 establisher_frame) -> i32`.
+                    let filter: extern "win64" fn(*mut ExceptionPointers, u64) -> i32 =
+                        unsafe { std::mem::transmute((dc.image_base + u64::from(rec.handler_addr)) as usize) };
+                    filter(&mut ep, establisher_frame)
+                };
+                if disp < 0 {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if disp > 0 {
+                    let target_ip = dc.image_base + u64::from(rec.jump_target);
+                    RtlUnwindEx(establisher_frame, target_ip, record, u64::from(code), context, dc.history_table as usize);
+                }
+            }
+        }
+    } else {
+        let target_rva = dc.target_ip.wrapping_sub(dc.image_base) as u32;
+        while dc.scope_index < count {
+            let i = dc.scope_index;
+            // SAFETY: `i < count`.
+            let rec = unsafe { records.add(i as usize).read_unaligned() };
+            if control_rva >= rec.begin_addr && control_rva < rec.end_addr {
+                if flags & EXCEPTION_TARGET_UNWIND != 0 && target_rva >= rec.begin_addr && target_rva < rec.end_addr {
+                    break;
+                }
+                dc.scope_index = i + 1;
+                if rec.jump_target == 0 && rec.handler_addr != 0 {
+                    // SAFETY: `__finally` termination handler `(abnormal: u8, establisher_frame: u64)`.
+                    let term: extern "win64" fn(u8, u64) =
+                        unsafe { std::mem::transmute((dc.image_base + u64::from(rec.handler_addr)) as usize) };
+                    term(1, establisher_frame);
+                }
+            } else {
+                dc.scope_index = i + 1;
+            }
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
 
 /// Runs the frame-based handlers from the frame of `ctx` up. True if one asked to continue
 /// execution (the caller resumes `ctx`).
