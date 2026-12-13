@@ -7,7 +7,7 @@ Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix live `VirtualQuery`/`VirtualProtect` Mach VM protections and async-signal-safe `on_fault` (`SA_NODEFER`) for GTA VI world-frame `SIGBUS` crash | `apps/calvados/src/host/memory.rs`, `apps/calvados/src/crash.rs`, `apps/calvados/src/seh.rs`, `apps/calvados/src/host/misc.rs`, `apps/calvados/src/thread.rs`, `apps/calvados/tests/pe/guardpages.c` | 2026-12-13 |
+| | | | |
 
 ## Where GTA VI stands
 
@@ -171,18 +171,17 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   and Crypt32 (network, kept off on purpose). Every counted milestone's imports (M1–M7)
   are now 100% bound (`1152/1186` total; M2 999/999, M3 71/71, M4 16/16, M5 13/13, M7
   28/28).
-- Sound (2026-12-13, `host/wasapi.rs`, `host/spatial.rs`, `host/xaudio2.rs`, not yet run
-  with Spatial Audio in the game): WASAPI (`CLSID_MMDeviceEnumerator` -> `IMMDevice` ->
+- Sound (2026-12-13, `host/wasapi.rs`, `host/spatial.rs`, `host/xaudio2.rs`, **confirmed
+  working in GTA VI!**): WASAPI (`CLSID_MMDeviceEnumerator` -> `IMMDevice` ->
   `IAudioClient`/`IAudioClient2`/`IAudioClient3` -> `IAudioRenderClient`, `IAudioClock`,
   `ISimpleAudioVolume`), **Windows Spatial Audio** (`IMMDevice::Activate(IID_ISpatialAudioClient)`
   -> `IAudioFormatEnumerator` -> `ISpatialAudioObjectRenderStream` -> `ISpatialAudioObject`,
   which GTA VI's RAGE audio driver uses), and `XAudio2Create` (`XAudio2_9.dll` ordinal #1)
   are backed by AudioToolbox `DefaultOutput` (`AudioUnit`, interleaved stereo float32 with
   a lock-free ring buffer, multichannel/spatial downmix, and quantum-paced `EventHandle`
-  signaling). Live inspection of GTA VI stuck on the loading screen with no sound showed
-  that the failed `ISpatialAudioClient` activation left both the audio mixer and
-  `title-main` deadlocked on the audio sync event, freezing `strStreamingEngine` at index
-  `0x2f73`. M7's second half in `progress.rs` flips to 100% once audible frames reach CoreAudio.
+  signaling). Confirmed in the 22:10 GTA VI run: audio plays cleanly through CoreAudio
+  (`audio: first sound reached CoreAudio output` -> **M7 100%, 80% overall**) and the
+  loading-screen deadlock cleared!
 - Media Foundation (2026-12-13, `host/mf.rs`): all 7 imported functions (`MFStartup`,
   `MFShutdown`, `MFGetSystemTime`, `MFCreateAttributes`, `MFCreateMediaType`,
   `MFCreateSourceResolver` with local-file-only URL enforcement, and
@@ -229,18 +228,19 @@ Separate areas, for separate agents (claim one above):
 Two of these touching the same file (most often `host/mod.rs`, a one-line addition
 each) is fine if both pull and rebase before pushing.
 
-## Handoff (2026-12-13 21:50)
+## Handoff (2026-12-13 23:20)
 
-Live inspection of GTA VI stuck on the animated loading screen (30 fps, card memory frozen
-at Streamed 1146 / Textures 756, no sound) traced both zero sound and the loading-screen
-deadlock to a single missing COM interface: GTA VI outputs audio via Windows Spatial Audio
-(`ISpatialAudioClient` -> `ISpatialAudioObjectRenderStream` -> `ISpatialAudioObject`), not
-`IAudioRenderClient`. Because `IMMDevice::Activate(IID_ISpatialAudioClient)` returned
-`E_NOINTERFACE`, the audio output stream never started, leaving both the audio mixer thread
-and `title-main` deadlocked waiting on the audio sync event and preventing
-`strStreamingEngine` from pumping streaming index `0x2f73`. Spatial Audio is now
-implemented on CoreAudio (`apps/calvados/src/host/spatial.rs`, `8618f0a`) and verified
-end-to-end with `apps/calvados/tests/pe/spatial.c` against live CoreAudio (`21/21` tests).
-Next: the user runs GTA VI to verify `calvados: spatial: activated stream`, live CoreAudio
-sound (`audio: first sound reached CoreAudio output` -> M7 100%), and progression past the
-loading screen into the world (stage 8 / M6 100%).
+**M7 hit 100% (80% overall) and GTA VI cleared the loading screen into the world!** In the
+22:10 run with Spatial Audio (`8618f0a`), GTA VI played sound cleanly through CoreAudio
+(`audio: first sound reached CoreAudio output` at 98.05s) and left the loading screen into
+the first world frame (frame 3454), where it hit an unhandled `SIGBUS` (`KERN_PROTECTION_FAILURE`
+at `0x414dffe8` in `0x40b00000-0x42600000 r--/rw- SM=SHM`, `title+0x2474afc`) while two
+worker threads (`T64`, `T66`) faulted concurrently on `larp-gpu`'s guard-page write watch.
+Root causes fixed in `a1c1970`: `VirtualQuery`/`VirtualProtect` (`host/memory.rs`, `host/low.rs`)
+now query live Mach VM protections via `mach_vm_region` (fixing stale `PAGE_READWRITE` on
+`PAGE_READONLY` pages and `MEM_RESERVE/0` on mapped XMem `SM=SHM` views), and `on_fault`
+(`crash.rs`, `seh.rs`, `host/misc.rs`, `thread.rs`) is now lock-free, allocation-free,
+TLS-free, uses `SA_NODEFER`, and unblocks synchronous trap signals on every title thread.
+Extended `guardpages.c` reproduced all 5 `VirtualQuery`/`VirtualProtect` failures before the
+fix and passed after (`21/21` tests normal and traced). Next: the user runs GTA VI again to
+verify frame 3454 completes and triggers `stage 8/8: in game` (**M6 100%, 100% overall**).

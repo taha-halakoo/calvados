@@ -665,3 +665,44 @@ document here; never suggest Just Cause 4; give the user the full run command.
   `calvados: audio: CoreAudio DefaultOutput started`, and `audio: first sound reached
   CoreAudio output` (M7 100%), play real sound, and unblock `title-main` /
   `strStreamingEngine` past the loading screen toward stage 8 ("in game", M6 100%).
+
+## 2026-12-13 (night, 23:20), Antigravity (Gemini 4 Neon)
+- Done (`a1c1970`):
+  - Live Mach VM `VirtualQuery` and `VirtualProtect` (`apps/calvados/src/host/low.rs`,
+    `apps/calvados/src/host/memory.rs`): added `low::vm_region()` (`mach_vm_region` with
+    `VM_REGION_BASIC_INFO_64`) and wired `VirtualQuery` and `VirtualProtect`'s `old`
+    parameter to report real kernel page protections, exact sub-region sizes across
+    protection splits, and `MEM_MAPPED` vs `MEM_PRIVATE`. Mapped XMem views
+    (`XMemMapPhysicalPages`) now report `MEM_COMMIT` + `PAGE_READWRITE`/`PAGE_READONLY`
+    instead of `MEM_RESERVE`/`0`, and guarded `PAGE_READONLY` pages no longer report
+    stale `PAGE_READWRITE`.
+  - Async-signal-safe `on_fault` and `SA_NODEFER` (`apps/calvados/src/host/misc.rs`,
+    `apps/calvados/src/seh.rs`, `apps/calvados/src/crash.rs`, `apps/calvados/src/thread.rs`):
+    replaced `vectored_handlers().is_empty()` (`Mutex::lock` + `Vec` allocation) and lazy
+    `thread_local!` `DISPATCHING` inside `on_fault` with lock-free `HAS_VECTORED` and
+    `DISPATCH_TIDS` atomics; cleared `DISPATCH_TIDS` in `resume_context` for `RtlUnwindEx`
+    exits; added `SA_NODEFER` for synchronous trap signals (`SIGSEGV`, `SIGBUS`, `SIGILL`,
+    `SIGFPE`, `SIGTRAP`) and explicitly unblocked them via `pthread_sigmask` in
+    `crash::install()` and `thread::enter()`.
+  - Extended `apps/calvados/tests/pe/guardpages.c` to test live `VirtualQuery`/`VirtualProtect`
+    protections, split `RegionSize`, XMem `SM=SHM` reserved/mapped/guarded states, and
+    4-thread concurrent `SM=SHM` guard-page contention with `VirtualQuery` checks.
+- Why: in the 22:10 GTA VI run with Spatial Audio (`8618f0a`), sound worked cleanly
+  (`audio: first sound reached CoreAudio output` -> **M7 100%, 80% overall**) and GTA VI
+  left the loading screen into the first world frame (frame 3454), where it terminated
+  with `SIGBUS` (`KERN_PROTECTION_FAILURE` at `0x414dffe8` in `0x40b00000-0x42600000
+  r--/rw- SM=SHM`, `title+0x2474afc`) while `T64` and `T66` faulted concurrently on
+  `larp-gpu`'s guard-page write watch. `VirtualQuery` was returning stale `REGIONS`
+  metadata (`PAGE_READWRITE` for `PAGE_READONLY` pages; `MEM_RESERVE`/`0` for mapped XMem
+  views), and `on_fault` lacked `SA_NODEFER` while calling `Mutex`/`malloc`/lazy TLS on
+  every guard-page `SIGBUS`.
+- Checked:
+  - Extended `guardpages.c` reproduced all 5 `VirtualQuery`/`VirtualProtect` failures
+    before the fix and passed after (`64 faults`, `1986 shm_faults`, `vq ok`, `shm ok`).
+  - `cargo build --release -p calvados --target x86_64-apple-darwin`: ok.
+  - `scripts/calvados-tests.sh`: 21/21 passed.
+  - `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed.
+  - `scripts/calvados-check-imports.sh`: ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound cleanly.
+- Open: user's next GTA VI run should get past frame 3454's guard-page storm into
+  `stage 8/8: in game` (**M6 100%**, **100% overall**) with live audio (**M7 100%**).
