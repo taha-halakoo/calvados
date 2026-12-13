@@ -1,4 +1,6 @@
-// Calvados check: int3 dispatched to the title's own exception handlers.
+// Calvados check: int3 dispatched to the title's own exception handlers. A breakpoint no
+// vectored handler takes is stepped over, as an attached debugger would, not given to the
+// unhandled-exception filter (seh.rs; CALVADOS_BREAKPOINTS=stop gives it to the filter).
 #include <windows.h>
 #include <stdio.h>
 static volatile int vectored_seen, filter_seen;
@@ -29,12 +31,12 @@ int main(void) {
     RemoveVectoredExceptionHandler(h);
     SetUnhandledExceptionFilter(filter);
     got = work(2.0, 3);
-    printf("filter: %d breakpoints handled, result %s\n", filter_seen, got == expect ? "intact" : "WRONG");
+    printf("filter: %d breakpoints given to it, result %s (stepped over)\n", filter_seen, got == expect ? "intact" : "WRONG");
     SetUnhandledExceptionFilter(0);
     h = AddVectoredExceptionHandler(1, stubborn);
     __debugbreak();
     printf("stubborn handler: stepped over\n");
-    int ok = vectored_seen == 3 && filter_seen == 3 && got == expect;
+    int ok = vectored_seen == 3 && filter_seen == 0 && got == expect;
     printf(ok ? "BREAKPOINT TEST PASSED\n" : "BREAKPOINT TEST FAILED\n");
     return !ok;
 }

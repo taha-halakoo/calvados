@@ -149,7 +149,10 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
     DISPATCHING.with(|d| d.set(d.get() + 1));
     let mut handlers = crate::host::misc::vectored_handlers();
     let filter = crate::host::kernel::unhandled_filter();
-    if filter != 0 && !IN_FILTER.with(std::cell::Cell::get) {
+    // A breakpoint no vectored handler takes is stepped over, as an attached debugger
+    // would ([`step_over`]), not given to the unhandled-exception filter.
+    let step = code == STATUS_BREAKPOINT && breakpoints_stepped_over();
+    if filter != 0 && !IN_FILTER.with(std::cell::Cell::get) && !step {
         handlers.push(filter);
     }
     // The title's handlers expect a title thread (its TEB through gs); ours do not.
@@ -203,11 +206,64 @@ extern "win64" fn dispatch(record: *mut u8, ctx: *mut u8) -> ! {
     if code == STATUS_BREAKPOINT {
         // SAFETY: the context `build` made.
         let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
+        if step {
+            DISPATCHING.with(|d| d.set(d.get() - 1));
+            step_over(address, rsp);
+            // SAFETY: the context, past the int3; a whole context for this thread.
+            unsafe {
+                ((ctx as usize + at::RIP) as *mut usize).write(address + 1);
+                resume(ctx)
+            }
+        }
         crate::crash::fatal_breakpoint(address, rsp)
     }
     // SAFETY: the context `build` made.
     let rsp = unsafe { ((ctx as usize + at::RSP) as *const usize).read() };
     crate::crash::fatal_access(address, param, rsp)
+}
+
+/// Whether breakpoints no vectored handler takes are stepped over (the default) or go to
+/// the title's unhandled-exception filter as on Windows (`CALVADOS_BREAKPOINTS=stop`).
+///
+/// A title's breakpoint without a debugger goes, on the console too, to its handlers and
+/// its crash reporter (GTA VI's Breakpad, which writes its report and ends the game). Its
+/// soft asserts (`int3` with the code going on after it) do not fire on the console, so
+/// one firing here marks something Calvados does differently. Stepping over it, as a
+/// debugger attached to a development kit does, lets the title go on; each place is said
+/// with its stack the first time, then counted.
+fn breakpoints_stepped_over() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CALVADOS_BREAKPOINTS").map_or(true, |v| v.trim() != "stop"))
+}
+
+/// Says a stepped-over breakpoint: its place and stack the first time, then its count at
+/// powers of ten.
+fn step_over(address: usize, rsp: usize) {
+    static SEEN: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+    let n = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter_mut().find(|e| e.0 == address) {
+            Some(e) => {
+                e.1 += 1;
+                e.1
+            }
+            None => {
+                seen.push((address, 1));
+                1
+            }
+        }
+    };
+    if n == 1 {
+        eprintln!();
+        eprintln!(
+            "calvados: the title's breakpoint at {} (an assert: nothing took it); stepped over, as a debugger would \
+             (CALVADOS_BREAKPOINTS=stop gives it to the title's crash reporter instead)",
+            crate::modules::describe(address)
+        );
+        crate::crash::print_stack(rsp, 512, 16);
+    } else if n.is_power_of_two() && n >= 8 || n % 1000 == 0 {
+        eprintln!("calvados: the title's breakpoint at {} stepped over {n} times", crate::modules::describe(address));
+    }
 }
 
 /// Says what goes to the title's unhandled-exception filter (once for each code and place).
