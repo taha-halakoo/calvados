@@ -7,7 +7,7 @@ Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | Fix live `VirtualQuery`/`VirtualProtect` Mach VM protections and async-signal-safe `on_fault` (`SA_NODEFER`) for GTA VI world-frame `SIGBUS` crash | `apps/calvados/src/host/memory.rs`, `apps/calvados/src/crash.rs`, `apps/calvados/src/seh.rs`, `apps/calvados/src/host/misc.rs`, `apps/calvados/src/thread.rs`, `apps/calvados/tests/pe/guardpages.c` | 2026-12-13 |
 
 ## Where GTA VI stands
 
