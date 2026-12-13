@@ -3615,7 +3615,7 @@ impl Shadow {
         };
         let mut copied_bytes = 0usize;
         let mut run: Option<(usize, usize)> = None;
-        let mut flush = |run: &mut Option<(usize, usize)>, bytes: &mut usize| {
+        let flush = |run: &mut Option<(usize, usize)>, bytes: &mut usize| {
             if let Some((a, b)) = run.take() {
                 // SAFETY: `[a, b)` lies within committed readable title memory (`in_heap` or
                 // `shown` under `_reading`) and within `[start, end)` of `self.data`.

@@ -247,4 +247,5 @@ pub fn selftest() {
     }
     eprintln!("argument clamp pipeline: {}", indirect::selftest());
     eprintln!("mip detile pipeline: {}", detile_gpu::selftest());
+    eprintln!("ray tracing structure build: {}", rt::selftest());
 }

@@ -257,6 +257,18 @@ impl Sparse {
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
+        // D3DMetal's `CreateReservedResourceCore` always builds a plain `D3D12Buffer`
+        // (never a `D3D12AccelerationStructure`, even when `initialState` is
+        // `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`), so
+        // `BuildRaytracingAccelerationStructure`'s virtual-memory lookup (Type=2)
+        // returns null and crashes at `os_unfair_lock_lock_with_options(0x1e0)`.
+        // `CreatePlacedResourceCore` and `CreateCommittedResourceCore` do create a
+        // proper `D3D12AccelerationStructure`, so return `None` here on macOS and
+        // let `rt::structure_buffer` fall back to whole placed/committed buffers.
+        #[cfg(target_os = "macos")]
+        if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+            return None;
+        }
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;

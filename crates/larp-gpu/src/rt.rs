@@ -5903,6 +5903,139 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
     h.finish()
 }
 
+/// Exercises `structure_buffer(..., true)` + `BuildRaytracingAccelerationStructure` (at offset 0
+/// and a non-zero sub-offset) on the host device. Used by `calvados --gpu-selftest`.
+pub(crate) fn selftest() -> String {
+    let Some(host) = host() else {
+        return "no host device".into();
+    };
+    let Ok(device5) = host.device.cast::<ID3D12Device5>() else {
+        return "no ID3D12Device5".into();
+    };
+    let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let ok = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut opts5).cast(),
+            size_of_val(&opts5) as u32,
+        )
+    };
+    if ok.is_err() || opts5.RaytracingTier == D3D12_RAYTRACING_TIER_NOT_SUPPORTED {
+        return format!("ray tracing unsupported (tier {})", opts5.RaytracingTier.0);
+    }
+
+    // Upload a single triangle (3 x float3).
+    let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let vbuf_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let vbuf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut vbuf: Option<ID3D12Resource> = None;
+    if let Err(e) = unsafe {
+        host.device.CreateCommittedResource(
+            &vbuf_props,
+            D3D12_HEAP_FLAG_NONE,
+            &vbuf_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut vbuf,
+        )
+    } {
+        return format!("vertex buffer failed: {e}");
+    }
+    let vbuf = vbuf.unwrap();
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        if vbuf.Map(0, None, Some(&mut ptr)).is_ok() {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), ptr.cast::<u8>(), size_of_val(&verts));
+            vbuf.Unmap(0, None);
+        }
+    }
+
+    let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: unsafe { vbuf.GetGPUVirtualAddress() },
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let stride = info.ResultDataMaxSizeInBytes.max(256).next_multiple_of(256);
+    let block_size = (stride * 2).max(64 * 1024);
+
+    let Some((structure, sparse)) = structure_buffer(block_size, "selftest rt structure", true) else {
+        return "structure_buffer failed".into();
+    };
+    let _span = sparse.as_ref().and_then(|s| s.span(0, block_size));
+    let Some(scratch) =
+        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "selftest rt scratch")
+    else {
+        return "scratch buffer failed".into();
+    };
+    let Ok(list) = host.new_list() else {
+        return "new_list failed".into();
+    };
+    let Ok(l4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+        return "no ID3D12GraphicsCommandList4".into();
+    };
+    let base_gpu = unsafe { structure.GetGPUVirtualAddress() };
+    let scratch_gpu = unsafe { scratch.GetGPUVirtualAddress() };
+    for offset in [0u64, stride] {
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: base_gpu + offset,
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch_gpu,
+        };
+        unsafe {
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(structure.clone())),
+                    }),
+                },
+            };
+            l4.ResourceBarrier(&[barrier]);
+        }
+    }
+    list.note_gpu_work();
+    list.keep(&vbuf);
+    list.keep(&structure);
+    list.keep(&scratch);
+    list.close();
+    host.execute(&[&list]);
+    format!("ok (tier {}, sparse={}, stride={stride})", opts5.RaytracingTier.0, sparse.is_some())
+}
+
 #[cfg(test)]
 mod meshlet_bounds_tests {
     #[test]
