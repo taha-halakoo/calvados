@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (01:45), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| | | | |
+| Antigravity (Gemini 4 Neon) | Wire `larp_gpu::regions::reserved` + `title_memory_view` & unwatched diff-copy; fix Spatial Audio noise/pacing; overhaul gaming overlay HUD | `apps/calvados/src/host/xbox.rs`, `crates/larp-gpu/src/shadow.rs`, `apps/calvados/src/host/wasapi.rs`, `spatial.rs`, `apps/calvados/src/gpu/overlay.rs`, `overlay.m` | 2026-12-14 01:58 |
 
 ## Where GTA VI stands
 
