@@ -17,6 +17,16 @@ int main(void) {
         NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 800, 450)
             styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         [w makeKeyAndOrderFront:nil];
+        // As the title's window: a container with a Metal view (16:9 frames in a wider window).
+        NSView *container = [[NSView alloc] initWithFrame:w.contentView.bounds];
+        container.wantsLayer = YES;
+        w.contentView = container;
+        NSView *mv = [[NSView alloc] initWithFrame:container.bounds];
+        mv.wantsLayer = YES;
+        CAMetalLayer *ml = [CAMetalLayer layer];
+        ml.drawableSize = CGSizeMake(2560, 1440);
+        mv.layer = ml;
+        [container addSubview:mv];
         calvados_overlay_attach(w);
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.2]];
         // A picture of the HUD over a dark game-like background (the frosted glass does not
@@ -34,6 +44,7 @@ int main(void) {
             NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             [png writeToFile:full ? @"overlay.png" : @"overlay-compact.png" atomically:YES];
         }
+        printf("HUD at %.0f,%.0f in a %.0fx%.0f window\n", hud.frame.origin.x, hud.frame.origin.y, container.bounds.size.width, container.bounds.size.height);
         printf("cpu %.0f%% gpu %.0f%% mem %.1f/%.0f GB temps %.0f/%.0f fans %d disk %.1f\n", S.cpu, S.g_load, S.used, S.total, S.t_cpu, S.t_gpu, S.n_fans, S.rd);
     }
     return 0;

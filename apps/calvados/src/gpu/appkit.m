@@ -226,7 +226,14 @@ void *calvados_window_create(const char *title, int width, int height) {
         win.delegate = delegate;
         win.contentAspectRatio = NSMakeSize(aspect, 1.0);
         [win center];
-        NSView *view = win.contentView;
+        // The content: a container holding the Metal view and, above it, the overlay's HUD.
+        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        container.wantsLayer = YES;
+        win.contentView = container;
+        [container release];
+        NSView *view = [[[NSView alloc] initWithFrame:container.bounds] autorelease];
+        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [container addSubview:view];
         view.wantsLayer = YES;
         CAMetalLayer *layer = [CAMetalLayer layer];
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

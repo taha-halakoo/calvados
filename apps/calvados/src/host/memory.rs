@@ -334,7 +334,9 @@ pub fn release(base: usize) {
 ///
 /// Which XMem memory (`CALVADOS_GUARD`): `arena` (the default) only the streaming arena and
 /// the pieces' range ([`guard_range`]: streamed geometry and textures, filled by file reads
-/// and decompression; the 8.5-30 GB a frame came from there); `all` every XMem reservation;
+/// and decompression; the 8.5-30 GB a frame came from there); `most` every XMem reservation
+/// but the write-combined heap (untested; 6 GB a frame were still copied with `arena`);
+/// `all` every XMem reservation;
 /// `off` none. `all` froze GTA VI in the world: the title's CPU code rewrites some XMem
 /// memory every frame with AVX half-float stores (`vcvtps2ph [rsi]` at title+0x638afb), and
 /// Rosetta cannot recover from a write fault in that instruction ("rosetta error:
@@ -343,6 +345,7 @@ pub fn is_xmem(start: usize, end: usize) -> bool {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("CALVADOS_GUARD").ok().as_deref() {
         Some("all") => 2,
+        Some("most") => 3,
         Some("off") => 0,
         _ => 1,
     });
@@ -352,7 +355,11 @@ pub fn is_xmem(start: usize, end: usize) -> bool {
         _ => &XMEM,
     };
     let x = set.read().unwrap_or_else(|e| e.into_inner());
-    x.range(..=start).next_back().is_some_and(|(&b, &n)| end <= b + n)
+    // `most`: every XMem reservation but the write-combined heap (the 3840 MiB one the
+    // `capacities` hook sizes), where the title's CPU writes the frame's data.
+    x.range(..=start)
+        .next_back()
+        .is_some_and(|(&b, &n)| end <= b + n && !(mode == 3 && n == 0xF000_0000))
 }
 
 /// The XMem ranges guarded by default ([`is_xmem`]): the streaming arena and the pieces.

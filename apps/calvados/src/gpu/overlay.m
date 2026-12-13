@@ -11,6 +11,7 @@
 // CALVADOS_OVERLAY=0 starts it hidden.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
 #include <sys/sysctl.h>
@@ -259,8 +260,8 @@ static struct {
     Series cpu_s, gpu_s, mem_s, disk_s;
 } S;
 
-static NSPanel *panel;
-static NSView *hud;
+static NSView *hud;          // the HUD, above the Metal view in the title's window
+static CAMetalLayer *picture; // the title's picture (its drawable size and aspect)
 static int corner;   // 0 top left, 1 top right, 2 bottom left, 3 bottom right
 static BOOL compact;
 static unsigned ticks;
@@ -341,7 +342,13 @@ static CGFloat section(CGFloat y, NSString *title, NSString *figure, NSColor *co
 }
 
 static void draw_hud(NSRect bounds) {
-    (void)bounds;
+    // The card: dark, rounded, a hairline edge (readable over bright and dark scenes alike).
+    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:14 yRadius:14];
+    [rgb(0.06, 0.07, 0.09, 0.78) setFill];
+    [card fill];
+    [rgb(1, 1, 1, 0.12) setStroke];
+    card.lineWidth = 1;
+    [card stroke];
     CalvadosFrames *f = &S.f;
     NSColor *fc = fps_color(f->fps);
     // Frames.
@@ -445,55 +452,45 @@ static void gather(BOOL system) {
 }
 
 static void place(void) {
-    NSWindow *parent = panel.parentWindow;
-    CGFloat h = compact ? COMPACT_H : FULL_H;
-    [panel setContentSize:NSMakeSize(W, h)];
-    hud.frame = NSMakeRect(0, 0, W, h);
+    NSView *parent = hud.superview;
     if (!parent) return;
-    NSRect c = [parent contentRectForFrameRect:parent.frame];
-    CGFloat m = 14;
-    CGFloat x = (corner & 1) ? NSMaxX(c) - W - m : NSMinX(c) + m;
-    CGFloat top = (corner & 2) ? NSMinY(c) + m + h : NSMaxY(c) - m;
-    [panel setFrameTopLeftPoint:NSMakePoint(x, top)];
+    CGFloat h = compact ? COMPACT_H : FULL_H;
+    // The picture's rectangle in the window (the layer keeps the frames' aspect: bars where
+    // the window's differs), the HUD at its corner.
+    NSRect b = parent.bounds, pic = b;
+    CGSize d = picture ? picture.drawableSize : CGSizeZero;
+    if (d.width > 0 && d.height > 0 && b.size.width > 0 && b.size.height > 0) {
+        CGFloat k = MIN(b.size.width / d.width, b.size.height / d.height);
+        pic.size = NSMakeSize(d.width * k, d.height * k);
+        pic.origin = NSMakePoint(NSMidX(b) - pic.size.width / 2, NSMidY(b) - pic.size.height / 2);
+    }
+    CGFloat m = 12;
+    CGFloat x = (corner & 1) ? NSMaxX(pic) - W - m : NSMinX(pic) + m;
+    CGFloat y = (corner & 2) ? NSMinY(pic) + m : NSMaxY(pic) - m - h;
+    hud.frame = NSMakeRect(x, y, W, h);
 }
 
 static void tick(void) {
-    if (!panel || !panel.visible) return;
+    if (!hud || hud.hidden) return;
     gather(ticks++ % 2 == 0);
     place();
     [hud setNeedsDisplay:YES];
 }
 
-// Main thread, once the title's window exists: the HUD as its child window.
+// Main thread, once the title's window exists: the HUD above its Metal view.
 void calvados_overlay_attach(NSWindow *window) {
-    if (panel) return;
+    if (hud) return;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     corner = (int)[d integerForKey:@"CalvadosOverlayCorner"] & 3;
     compact = [d boolForKey:@"CalvadosOverlayCompact"];
-    panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, W, FULL_H)
-                                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                         backing:NSBackingStoreBuffered
-                                           defer:NO];
-    panel.opaque = NO;
-    panel.backgroundColor = [NSColor clearColor];
-    panel.ignoresMouseEvents = YES;
-    panel.hasShadow = YES;
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, FULL_H)];
-    glass.material = NSVisualEffectMaterialHUDWindow;
-    glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    glass.state = NSVisualEffectStateActive;
-    glass.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 14;
-    glass.layer.masksToBounds = YES;
-    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    panel.contentView = glass;
-    hud = [[CalvadosHUD alloc] initWithFrame:glass.bounds];
-    hud.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [glass addSubview:hud];
-    [window addChildWindow:panel ordered:NSWindowAbove];
+    NSView *container = window.contentView;
+    for (NSView *v in container.subviews)
+        if ([v.layer isKindOfClass:[CAMetalLayer class]]) picture = (CAMetalLayer *)v.layer;
+    hud = [[CalvadosHUD alloc] initWithFrame:NSMakeRect(0, 0, W, FULL_H)];
+    hud.wantsLayer = YES;
+    [container addSubview:hud positioned:NSWindowAbove relativeTo:nil];
     const char *on = getenv("CALVADOS_OVERLAY");
-    if (on && on[0] == '0') [panel orderOut:nil];
+    if (on && on[0] == '0') hud.hidden = YES;
     gather(YES);
     place();
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) { (void)t; tick(); }];
@@ -501,36 +498,35 @@ void calvados_overlay_attach(NSWindow *window) {
 
 // Main thread: shows or hides the HUD, with a fade.
 void calvados_overlay_toggle(void) {
-    if (!panel) return;
-    if (panel.visible) {
+    if (!hud) return;
+    if (!hud.hidden) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
             c.duration = 0.15;
-            panel.animator.alphaValue = 0;
-        } completionHandler:^{ [panel orderOut:nil]; panel.alphaValue = 1; }];
+            hud.animator.alphaValue = 0;
+        } completionHandler:^{ hud.hidden = YES; hud.alphaValue = 1; }];
     } else {
-        panel.alphaValue = 0;
-        [panel.parentWindow addChildWindow:panel ordered:NSWindowAbove];
-        [panel orderFront:nil];
+        hud.alphaValue = 0;
+        hud.hidden = NO;
         gather(YES);
         place();
         [hud setNeedsDisplay:YES];
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
             c.duration = 0.15;
-            panel.animator.alphaValue = 1;
+            hud.animator.alphaValue = 1;
         } completionHandler:nil];
     }
 }
 
-// Main thread: the HUD to the next corner (remembered).
+// Main thread: the HUD to the next corner of the picture (remembered).
 void calvados_overlay_next_corner(void) {
     corner = (corner + 1) & 3;
     [[NSUserDefaults standardUserDefaults] setInteger:corner forKey:@"CalvadosOverlayCorner"];
-    if (panel) place();
+    if (hud) place();
 }
 
 // Main thread: compact (frames and graph) or full (remembered).
 void calvados_overlay_toggle_compact(void) {
     compact = !compact;
     [[NSUserDefaults standardUserDefaults] setBool:compact forKey:@"CalvadosOverlayCompact"];
-    if (panel) { place(); [hud setNeedsDisplay:YES]; }
+    if (hud) { place(); [hud setNeedsDisplay:YES]; }
 }

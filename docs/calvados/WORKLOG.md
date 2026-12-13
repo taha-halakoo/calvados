@@ -808,3 +808,21 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
     monitor): F12 or ctrl-option-O show/hide (fade), shift-F12 or ctrl-option-P next corner,
     option-F12 or ctrl-option-M compact/full; corner and size kept in user defaults.
     Previews: `docs/calvados/overlay-full.png`, `overlay-compact.png` (`spikes/overlay_test.m`).
+
+## 2026-12-14 (01:20), Claude Code (Opus)
+
+- In-game run (01:11, with 19de550/475c2e3/e33a6ca): 0.2-0.3 fps; per frame 6 GB copied
+  (900 ms), 3,000 ms on the GPU, 150-500 draws and 1,200-1,750 indirect executions dropped;
+  the picture hazy and empty; the user: "bad noise on the voice", overlay badly placed.
+- D3DMetal does not implement `OpenExistingHeapFromAddress` (logs "Unsupported"): no
+  zero-copy heaps over title memory that way.
+- Sound: the output pulls 512-frame buffers against 480-frame periods; signalling once per
+  consumed period (475c2e3) ran the ring dry: crackle. The pacer now asks at every look while
+  the ring is under half full, once per period above it. Spatial mix: soft knee over 0.9
+  instead of a hard clip. Audio tests pass.
+- Overlay: now a view in the title's window (a container: Metal view, HUD above), placed at a
+  corner of the picture (inside the bars), its own dark card (was a child window over the
+  frosted glass, misplaced and unreadable on bright scenes).
+- Drops: on macOS each distinct reason a draw or indirect execution is dropped is said once
+  (`draw::said_once`), the mesh fallback's too. The next run's log says why.
+- `CALVADOS_GUARD=most`: all XMem but the write-combined heap (untested; default `arena`).

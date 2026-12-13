@@ -3708,9 +3708,13 @@ impl State {
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(target_os = "macos")]
+            said_once(format!("draw dropped: its pipeline is skipped (mesh {mesh})"));
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            #[cfg(target_os = "macos")]
+            said_once(format!("draw dropped: no host pipeline (mesh {mesh})"));
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3730,9 +3734,13 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
+            #[cfg(target_os = "macos")]
+            said_once(format!("draw dropped: its pipeline did not bind ({})", p.name));
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
+            #[cfg(target_os = "macos")]
+            said_once(format!("draw dropped: its vertex or index buffers have no host copy ({})", p.name));
             return false;
         }
         self.targets_used(list);
@@ -5902,6 +5910,7 @@ impl State {
         let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
         let most = ((512u64 << 20) / group_bytes).clamp(1, 65_535) as u32;
         let Some(gpu) = crate::meshfallback::buffer(list, u64::from(most) * group_bytes) else {
+            said_once("mesh fallback: indirect dropped: no output buffer".into());
             return false;
         };
         let Some((records, at)) =
@@ -5914,6 +5923,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, 12), host_signature_cloned(0, 16)) else {
+            said_once("mesh fallback: indirect dropped: no command signature".into());
             return false;
         };
         self.mesh_out = Some(gpu);
@@ -5923,6 +5933,7 @@ impl State {
         self.roots_from_graphics = false;
         self.host_roots[1] = 0;
         if !bound {
+            said_once("mesh fallback: indirect dropped: the compute form did not bind".into());
             self.mesh_out = None;
             return false;
         }
@@ -7924,11 +7935,15 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(target_os = "macos")]
+            said_once(format!("indirect execution (kind {kind}) dropped: its pipeline is skipped"));
             #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            #[cfg(target_os = "macos")]
+            said_once(format!("indirect execution (kind {kind}) dropped: the console's ray-tracing builder"));
             return false;
         }
         const DRAW: u32 = 0;
@@ -7941,9 +7956,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(all(not(feature = "diagnostics"), target_os = "macos"))]
+        let why = |what: &str| said_once(format!("indirect execution (kind {kind}) dropped: {what}"));
+        #[cfg(all(not(feature = "diagnostics"), not(target_os = "macos")))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            #[cfg(target_os = "macos")]
+            said_once(format!("indirect execution (kind {kind}) dropped: no host pipeline"));
             #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -9386,5 +9405,16 @@ mod lasts_tests {
         }
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
+    }
+}
+
+/// Says `what` once (macOS, without the diagnostics build): why draws and indirect executions
+/// are dropped, at most 60 reasons a run.
+pub(crate) fn said_once(what: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 60 && !seen.contains(&what) {
+        tracing::warn!("{what} (said once)");
+        seen.push(what);
     }
 }

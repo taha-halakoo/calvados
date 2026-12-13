@@ -289,6 +289,11 @@ impl AudioRing {
         w.saturating_sub(r).min(u64::from(self.logical_capacity)) as u32
     }
 
+    /// The ring's size the client sees, in frames.
+    pub(crate) fn capacity_frames(&self) -> u32 {
+        self.logical_capacity
+    }
+
     pub(crate) fn free_frames(&self) -> u32 {
         self.logical_capacity.saturating_sub(self.queued_frames())
     }
@@ -646,13 +651,18 @@ impl AudioOutput {
                         // hardware's quantum clock), not every 2 ms while there is room
                         // (that woke the title's mixer up to 500 times a second under load:
                         // choppy, distorted sound).
+                        // Below half full the title is asked at every look (the output pulls
+                        // 512-frame buffers against 480-frame periods: once per period alone
+                        // ran the ring dry, which crackled); above it, once per period consumed.
                         let should_signal = if require_full_period {
+                            let free = ring.free_frames();
+                            let low = free >= ring.capacity_frames() / 2;
                             let consumed = cur_read.wrapping_sub(signalled_at) >= u64::from(period_frames);
-                            let fill = ring.free_frames() >= period_frames;
-                            if consumed && fill {
+                            let go = free >= period_frames && (low || consumed);
+                            if go {
                                 signalled_at = cur_read;
                             }
-                            consumed && fill
+                            go
                         } else {
                             cur_read != last_read || ring.free_frames() >= period_frames
                         };

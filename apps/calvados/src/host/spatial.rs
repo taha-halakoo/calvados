@@ -631,8 +631,13 @@ impl StreamInner {
             }
         }
 
+        // A soft knee above 0.9 instead of a hard clip: summed objects that peak past full
+        // scale round off rather than crack.
         for s in &mut self.mix_buf {
-            *s = s.clamp(-1.0, 1.0);
+            let a = s.abs();
+            if a > 0.9 {
+                *s = s.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh());
+            }
         }
         self.objects.retain(|o| o.active.load(Ordering::Acquire));
     }
