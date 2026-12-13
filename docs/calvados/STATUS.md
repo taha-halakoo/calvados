@@ -1,13 +1,13 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-13 (later), by Claude Code.
+Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | WASAPI sound on CoreAudio + M7 imports (`XAudio2Create`, Media Foundation) | `apps/calvados/build.rs`, `src/host/{wasapi,xaudio2,mf,misc,mod}.rs`, `src/modules.rs`, `src/progress.rs`, `tests/pe/` | 2026-12-13 |
+| | | | |
 
 ## Where GTA VI stands
 
@@ -167,12 +167,20 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   (`CALVADOS_D3DMETAL_LOG=all` for the old stream).
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
-- 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
-  (`RtlVirtualUnwind`, `RtlLookupFunctionEntry`, `RtlCaptureContext`, `RtlUnwindEx`),
-  Media Foundation (7, video), WinHTTP and Crypt32 (network, kept off on purpose),
-  `XAudio2Create`.
-- No sound reaches the speakers (the console's audio pipeline runs; no CoreAudio output
-  yet).
+- 34 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): only WinHTTP
+  and Crypt32 (network, kept off on purpose). Every counted milestone's imports (M1–M7)
+  are now 100% bound (`1152/1186` total; M2 999/999, M3 71/71, M4 16/16, M5 13/13, M7
+  28/28).
+- Sound (2026-12-13, `host/wasapi.rs`, `host/xaudio2.rs`, not yet run in the game): WASAPI
+  (`CLSID_MMDeviceEnumerator` -> `IMMDevice` -> `IAudioClient`/`IAudioClient2`/`IAudioClient3`
+  -> `IAudioRenderClient`, `IAudioClock`, `ISimpleAudioVolume`) and `XAudio2Create`
+  (`XAudio2_9.dll` ordinal #1) are backed by AudioToolbox `DefaultOutput` (`AudioUnit`,
+  interleaved stereo float32 with a lock-free ring buffer and multichannel downmix). M7's
+  second half in `progress.rs` flips to 100% once audible frames reach CoreAudio.
+- Media Foundation (2026-12-13, `host/mf.rs`): all 7 imported functions (`MFStartup`,
+  `MFShutdown`, `MFGetSystemTime`, `MFCreateAttributes`, `MFCreateMediaType`,
+  `MFCreateSourceResolver` with local-file-only URL enforcement, and
+  `MFCreateSourceReaderFromMediaSource`) implemented with real COM property bags.
 - Input (2026-12-13, `host/gameinput.rs`, `gpu/appkit.m`): larp's GameInput core is
   ported (one pad, one keyboard); the pad is every GameController.framework controller
   joined, plus larp's default keyboard stand-ins until a controller is used (Return A,
@@ -215,8 +223,11 @@ Separate areas, for separate agents (claim one above):
 Two of these touching the same file (most often `host/mod.rs`, a one-line addition
 each) is fine if both pull and rebase before pushing.
 
-## Handoff (2026-12-13 19:50)
+## Handoff (2026-12-13 21:00)
 
-See the last WORKLOG entry: XPC fixed; larp's pre-run hooks ported (not yet run in the
-game: does the loading stall end?); M3 and M5 imports done; next: sound through a WASAPI on
-CoreAudio (none today), then the M7 imports.
+All counted milestone imports (M1–M7) are now 100% (`28/28` in M7; only the 34 sandboxed
+WinHTTP/Crypt32 network stubs remain). WASAPI on CoreAudio (`host/wasapi.rs`),
+`XAudio2Create` (`host/xaudio2.rs`), Media Foundation (`host/mf.rs`), and
+`__C_specific_handler` (`host/unwind.rs`) are implemented and verified. Next: the user
+runs GTA VI to test both the ported pre-run hooks (loading stall at streaming index
+`0x2f73`) and live WASAPI audio through CoreAudio (`sound heard` -> M7 100%).

@@ -564,3 +564,54 @@ Next, in this order:
    gameplay options, upscaler/Reflex.
 Rules: never run the title yourself (CALVADOS_LOAD_ONLY=1 is fine); commit+push each step;
 document here; never suggest Just Cause 4; give the user the full run command.
+
+## 2026-12-13 (night, 21:00), Antigravity (Gemini 4 Neon)
+- Done (`77080d9`, `d917c12`):
+  - WASAPI on CoreAudio (`apps/calvados/src/host/wasapi.rs`, wired into `CoCreateInstance`
+    and `PropVariantClear` in `host/misc.rs`, linked `AudioToolbox` in `apps/calvados/build.rs`,
+    allowed `AudioToolbox` in `scripts/calvados-check-imports.sh`): implements
+    `CLSID_MMDeviceEnumerator` -> `IMMDeviceEnumerator` (`EnumAudioEndpoints`,
+    `GetDefaultAudioEndpoint`, `GetDevice`, notification callbacks) -> `IMMDeviceCollection`
+    -> `IMMDevice` (`Activate` for `IAudioClient`/`IAudioClient2`/`IAudioClient3`,
+    `OpenPropertyStore` with `PKEY_Device_FriendlyName` & `PKEY_AudioEngine_DeviceFormat`,
+    `GetId`, `GetState`) -> `IAudioClient`/`2`/`3` (`GetMixFormat` 48 kHz stereo float32
+    `WAVEFORMATEXTENSIBLE`, `IsFormatSupported`, `Initialize`, `GetBufferSize`,
+    `GetCurrentPadding`, `GetDevicePeriod` 10 ms, `SetEventHandle` paced via host
+    `sync::signal_event`, `Start`/`Stop`/`Reset`, `GetService`) -> `IAudioRenderClient`
+    (PCM16/24/32 & float32 conversion, 1–8 channel downmix to stereo, `SILENT` flag),
+    `IAudioClock`, and `ISimpleAudioVolume`. Backed by an AudioToolbox `DefaultOutput`
+    `AudioUnit` pulling from a lock-free SPSC stereo f32 ring buffer (zero locks on the
+    CoreAudio RT thread; automatic silent pacer fallback if no audio hardware pulls).
+  - Progress panel (`apps/calvados/src/progress.rs`): M7's second half (`0.5 * sound`) now
+    flips when audible samples reach the live CoreAudio render callback (`mark_sound_heard`).
+  - `XAudio2Create` (`apps/calvados/src/host/xaudio2.rs`, mapped `XAudio2_9.dll` ordinal #1
+    in `apps/calvados/src/modules.rs`): `IXAudio2`, `IXAudio2MasteringVoice`,
+    `IXAudio2SubmixVoice`, and `IXAudio2SourceVoice` with software mixing, linear
+    resampling, and `IXAudio2VoiceCallback` delivery on the shared CoreAudio output backend.
+  - Media Foundation (`apps/calvados/src/host/mf.rs`): `MFStartup`, `MFShutdown`,
+    `MFGetSystemTime`, `MFCreateAttributes`, `MFCreateMediaType` (full 7-type COM property
+    bags), `MFCreateSourceResolver` (local-file-only URL policy + `IMFMediaSource`), and
+    `MFCreateSourceReaderFromMediaSource` (`IMFSourceReader`).
+  - `__C_specific_handler` (`apps/calvados/src/host/unwind.rs`): Windows x64 `SCOPE_TABLE`
+    dispatch/unwind handler, fixing `crashfilter.exe` after M3 enabled frame dispatch for
+    hardware faults.
+  - New PE tests (`apps/calvados/tests/pe/{wasapi,xaudio2,mf}.c` + `.def` files) and Rust
+    unit tests (`host::wasapi::tests`); documented in `docs/calvados.md`.
+- Why: FMOD outputs through WASAPI (previously returning `REGDB_E_CLASSNOTREG`, so no sound
+  reached the speakers), and 8 M7 imports (`XAudio2_9.dll!#1` and 7 Media Foundation
+  functions) were the last remaining non-network stubs across M1–M7.
+- Checked:
+  - `CALVADOS_LOAD_ONLY=1 CALVADOS_PROGRESS_LIST=1` on GTA VI: `1152/1186` bound (`535` host
+    functions), 0 non-network stubs left (M1 100%, M2 999/999, M3 71/71, M4 16/16, M5 13/13
+    imports, M7 28/28 imports; only the 34 sandboxed WinHTTP/Crypt32 stubs remain).
+  - `scripts/calvados-tests.sh` 20/20 passed (all 18 PE tests including `wasapi`, `xaudio2`,
+    `mf`, and `crashfilter`, plus `metalconvert` and `convertguard`; `wasapi` and `xaudio2`
+    also verified against live macOS CoreAudio hardware).
+  - `CALVADOS_TRACE=1 scripts/calvados-tests.sh` 20/20 passed.
+  - `cargo test --release -p calvados --target x86_64-apple-darwin host::wasapi::tests` 2/2 passed.
+  - `scripts/calvados-check-imports.sh` ok (only `AudioComponent*`/`AudioUnit*`/`AudioOutputUnit*`
+    symbols from `AudioToolbox`).
+- Open: user's next GTA VI run should show `calvados: audio: CoreAudio DefaultOutput started`,
+  `audio: first sound reached CoreAudio output` (M7 100% once audio plays), and test whether
+  the ported pre-run hooks resolve the loading stall (streaming index `0x2f73`) to reach
+  stage 8 ("in game", M6 100%).
