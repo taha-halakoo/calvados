@@ -307,3 +307,16 @@ from `cd89dd6` on).
 - Checked: build; load-only shows "stream pager, mip streaming, global tables, descriptor
   tables"; mips row tests 3 passed; suite 17 passed; imports ok. Not yet in a run.
 
+## 2026-12-13 (afternoon, 14:25), Claude Code (Opus)
+
+- Run of 14:20 with the mips hook: past the start screen into the **menus and the
+  first-time setup**, all with the controller (user's screenshots). After the setup:
+  textures and draws grow (22 -> 58 a frame), then "stall: no frame begun for 20 s" and an
+  access violation writing 0 at title+0x2215c35: the title's watchdog (larp-loader's
+  notes: heartbeat at title+0x71B6338, 30 looks, then a write to address 0).
+- Done (`hooks/watchdog.rs`): `larp_gpu::pipeline::feed_watchdog_at(base + 0x71B6338)`
+  as larp's run.rs; the `frame_render_phases_create` detour with
+  `larp_gpu::pipeline::wait_until_all_made`, as larp's hooks.rs; `CALVADOS_WATCHDOG=fed`.
+- Checked: build; load-only lists all six; suite 17 passed; imports ok.
+- Open: why the title's frame loop stopped for 20+ s while loading the world.
+

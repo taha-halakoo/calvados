@@ -10,6 +10,7 @@
 mod mips;
 mod pager;
 mod tables;
+mod watchdog;
 
 /// Applies the hooks for the executable at `path`, mapped at `base`, if it is a build
 /// `larp-game` has tables for. Call before the title runs.
@@ -42,6 +43,14 @@ pub fn install(path: &std::path::Path, base: usize) {
     match tables::descriptor_tables(&hash, base) {
         Ok(()) => applied.push("descriptor tables"),
         Err(e) => eprintln!("calvados: hooks: descriptor tables not applied ({e}): every draw that reads a descriptor table is dropped"),
+    }
+    match watchdog::render_phases_create(&hash, base) {
+        Ok(()) => applied.push("render phases held for their pipelines"),
+        Err(e) => eprintln!("calvados: hooks: render phases not held ({e}): the world may start with pipelines unmade"),
+    }
+    match watchdog::heartbeat(&hash, base) {
+        Ok(what) => applied.push(what),
+        Err(e) => eprintln!("calvados: hooks: the title's watchdog is never fed ({e})"),
     }
     eprintln!("calvados: hooks for this build (BLAKE3 {}…): {}", &hash[..16], applied.join(", "));
 }

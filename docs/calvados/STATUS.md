@@ -90,6 +90,15 @@ shader output type(s) or not written", ~1,900 "Failed to compile fragment functi
   `tex_mip_residency_update_q` (0x140122CE0) -> 0x145204D60 -> 0x14034BC70 ->
   0x1443C4830 -> 0x14221B9E0 -> 0x145238780. larp replaces mip streaming's functions
   (`apps/larp/src/mips.rs`); ported the same day (`hooks/mips.rs`), to confirm in a run.
+- **Run of 14:20 (mips hook): the title's menus and first-time setup work** (controller:
+  start screen, setup pages such as "Navigation Experience"). After the setup the world
+  loads: draws climb to ~58 a frame, then no frame for 20 s and the title's **watchdog**
+  ends it (a deliberate write to address 0 at title+0x2215c35, its heartbeat at
+  title+0x71B6338 unchanged for 30 s). Fixed the same day as larp does: the heartbeat is
+  given to larp-gpu (fed while pipelines are made; draws then wait for their pipelines),
+  and `frame_render_phases_create` is held until its pipelines are made
+  (`hooks/watchdog.rs`). `CALVADOS_WATCHDOG=fed` feeds it all the time, to see whether the
+  20 s stall is a slow load or a hang. Open: the stall itself.
 - Game runtime areas not ported yet: `XGameUI` (not asked for by GTA VI so far). `XStore`
   (asked for after the start screen) was ported 2026-12-13; `XGameSave` earlier.
 - 66 imports still stubbed (`CALVADOS_LIST_STUBS=1 CALVADOS_LOAD_ONLY=1`): Rtl unwinding
