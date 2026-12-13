@@ -841,3 +841,11 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   slot=1 ... dropped" may be this), or the draw half's `prepare_with`. Those reasons were
   silent before 04cf4cd; that build logs each one once. Next: one run into the world with
   04cf4cd, then fix the reason it gives.
+
+## 2026-12-14 (01:45), Claude Code (Opus): handoff to Antigravity
+
+- Claude's usage ran out. Everything it did, the open problems in order and where to
+  start are in `docs/calvados/HANDOFF.md`. The user's rules are now in `AGENTS.md`.
+- Not verified by a run: 04cf4cd (audio crackle fix, overlay in the window, drop reasons).
+- First step for the next agent: have the user run 04cf4cd into the world, then
+  `grep "said once" ~/Games/calvados/last-run.log` and fix the mesh-draw drop it names.

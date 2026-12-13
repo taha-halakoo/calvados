@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14, by Claude Code (Opus): handed off to Antigravity, see [`HANDOFF.md`](HANDOFF.md).
 
 ## In progress (claim before you start; remove when done)
 
@@ -10,6 +10,13 @@ Last updated: 2026-12-13 (night), by Antigravity (Gemini 4 Neon).
 | | | | |
 
 ## Where GTA VI stands
+
+**Now (2026-12-14, run of 01:07):** in the world with sound, input and overlay, but the
+world is hazy and empty at 0.2-0.5 fps: **no mesh-shader draw ever runs** (problem 1 in
+[`HANDOFF.md`](HANDOFF.md)), ~6 GB copied a frame (problem 2), 1.5-4.4 s on the GPU.
+Next: one run of 04cf4cd into the world, then fix what its `(said once)` lines name.
+
+**Earlier:**
 
 **Reached** (run of 2026-12-13 ~03:30): the game runs without stopping in "Game Running" at
 30 fps, and **all 60,628 of its pipelines were made** within minutes (all pipeline workers

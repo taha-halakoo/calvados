@@ -25,6 +25,22 @@ parallel) can pick it up without asking:
 
 If it is not written down and pushed, the other agents do not know it happened.
 
+## The user's rules (every agent, always)
+
+- **Never suggest or mention Just Cause 4.** The target is GTA VI only.
+- **Always give the full, absolute-path run command** (binary and game path), ready to paste.
+- **Agents never run the game.** Only the user does. Allowed: `CALVADOS_LOAD_ONLY=1`,
+  `calvados --gpu-selftest`, `scripts/calvados-tests.sh`, spikes.
+- **No downloads without the user's OK; networking stays off.**
+- **Windowed by default**: the user must be able to reach the rest of the desktop
+  (`CALVADOS_FULLSCREEN=1` only on request).
+- **Fix real causes; never hide a problem** (no silencing warnings or skipping work to
+  make numbers look good), and say plainly what is not fixed or not verified.
+- Don't waste the user's runs: add the logging a run needs *before* asking for it, and
+  read `~/Games/calvados/last-run.log` yourself instead of asking for pastes.
+- Commit and push every step; Claude's commits end with its Co-Authored-By line.
+- Handoffs between agents go in [`docs/calvados/HANDOFF.md`](docs/calvados/HANDOFF.md).
+
 ## What the project is
 
 Calvados runs **Xbox Series titles natively on macOS**: the title's x86-64 code runs in
