@@ -173,6 +173,35 @@ struct File {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<ReplacementKey, File>, String>> = OnceLock::new();
 
+/// View-heap size recorded in `.view-heap-size` beside the compiled `.dxil` files (0 if absent).
+static VIEW_HEAP_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Verifies once that the compiled replacement shaders in `LARP_SHADER_REPLACE` match the
+/// host device's active shader-visible view heap size (`views`, e.g. 2,097,152 on Apple
+/// Silicon D3DMetal vs 1,000,000 on Tier-2 GPUs). Mismatched replacements clamp all staged/
+/// dynamic descriptors to the wrong slot and read table CBVs from an empty slot (black scene).
+pub(crate) fn check_view_heap_size(views: u32) {
+    static CHECKED: std::sync::Once = std::sync::Once::new();
+    CHECKED.call_once(|| {
+        if FOLDER.get().is_none_or(|r| r.is_err()) {
+            return;
+        }
+        let stamped = VIEW_HEAP_SIZE.load(Relaxed);
+        if stamped == views {
+            tracing::info!(views, "shader replacements: view heap layout matches host device");
+        } else if views != 1_000_000 {
+            tracing::warn!(
+                host_views = views,
+                stamped_views = stamped,
+                "shader replacements: compiled for view heap size {} (or unstamped 1000000) but host view heap is {}; \
+                 run scripts/calvados-shader-replace.sh or lighting/RTGI/shadow shaders will clamp descriptors to null",
+                if stamped == 0 { 1_000_000 } else { stamped },
+                views,
+            );
+        }
+    });
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -333,6 +362,14 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    if let Some(pos) = paths.iter().position(|p| p.file_name().is_some_and(|n| n == ".view-heap-size")) {
+        let stamp = paths.remove(pos);
+        if let Ok(text) = std::fs::read_to_string(&stamp)
+            && let Ok(n) = text.trim().parse::<u32>()
+        {
+            VIEW_HEAP_SIZE.store(n, Relaxed);
+        }
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =

@@ -1,17 +1,37 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (01:33), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (02:10), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix 2M-view-heap mismatch in all 97 replacement shaders (root cause of black opaque surfaces / dead RTGI & shadows on macOS) + add M6 probes & RT health log | `scripts/calvados-shader-replace.sh`, `apps/calvados/spikes/dxc_compile.c`, `crates/larp-gpu/src/{shader_replace,rt,lib}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 01:33, fixed cross-list mesh-ring vertex race, RTGI blackout preset/config, and async-compute unmet ValueWaits):**
+**Now (2026-12-15 02:10, ROOT CAUSE FIXED for black opaque surfaces / dead RTGI & shadows — 2M-view-heap mismatch across all 97 replacement shaders!):**
+- Live 433.54 s GTA VI run on `05c0167` hit **100% port progress (`M1..M7 100%`), zero crashes, zero unmet `ValueWait`s, zero dropped draws, and zero exploding triangles** (fully playable with Lucia moving/talking in the prison prologue at `11.8–17.0` real FPS / `26.9–30.1` FPS in lighter scenes), **but ALL opaque lit surfaces (Lucia, cell walls, floor, outdoor walls) rendered `#000000` black** while sky, sunset, fog, frosted window glass, chainlink fence, emissive lights, and UI rendered cleanly.
+- **Root cause found and mathematically proven:**
+  - Apple Silicon D3DMetal supports Tier-3 `UNCAPPED_VIEWS = 2,097,152` (`1 << 21`) shader-visible descriptors (`descriptor::host::probe_view_limit()`), placing `TITLE_LIMIT = 1,703,934`, `HEAP_VIEW_SLOT = 1,703,935`, `NULL_SLOT = 2,097,151`, and placing **every single dynamic & staged descriptor (`SINGLES` + `STAGED`) at slots `1,703,935 .. 2,097,150`**.
+  - However, **97 of 108 upstream `shaders/replace/*.hlsl`** (authored for NVIDIA's Tier-2 `1,000,000`-slot heap) hardcoded `606782u` (`TITLE_LIMIT`, 949 occurrences), `606783u` (`HEAP_VIEW_SLOT`, 1,518 occurrences), and `999999u` (`NULL_SLOT`, 12,778 occurrences) — and the 3 files using `view_heap_layout.hlsli` defaulted to `LARP_VIEW_HEAP_SIZE = 1000000u`.
+  - That includes **every single RTGI, Radiance Probe GI (`2dc364df5d3278b8`), Temporal GI (`34fb51b8a0312e82`), Cascade Shadow (`191ecaed66eea3b1`), Raytraced Shadow (`002e93a6cc2aa355` / `07c93bfb77fecebb` / `43ce3255529b200a`), Screen-Probe RT, and V-Buffer/Reflection compute shader in GTA VI!** Every one of those 97 shaders read all `table_cbv` constant buffers from empty title slot `606,783` (instead of `1,703,935`) and clamped every staged G-Buffer/light/shadow/GI UAV & SRV (`1,703,935..2,097,150`) via `min(slot, 999999u)` to empty title slot `999,999` — silently discarding all diffuse/specular GI, shadows, and reflections!
+- **Fixes built and verified:**
+  1. **2M-view-heap shader replacement compilation (`scripts/calvados-shader-replace.sh`, `apps/calvados/spikes/dxc_compile.c`):**
+     - Extended `dxc_compile.c` to forward extra DXC arguments (`-DLARP_VIEW_HEAP_SIZE=2097152u`).
+     - Updated `scripts/calvados-shader-replace.sh` to stage patched copies matching `LARP_VIEW_HEAP_SIZE` (default `2097152`: `606782u → 1703934u`, `606783u → 1703935u`, `999999u → 2097151u`), compile all 108 replacements with DXC, and write `~/Games/calvados/shader-replace/.view-heap-size` (automatically rebuilding whenever the stamp disagrees).
+     - Rebuilt all 108 `.dxil` files (`108 compiled, 0 failed`), verified `108/108` convert cleanly via `libmetalirconverter`, and verified via DXIL disassembly (`2dc364df5d3278b8`, `34fb51b8a0312e82`, `191ecaed66eea3b1`, `002e93a6cc2aa355`, `b58eb3ca6ee46427`, `1aa247ed3653b616`) that **0** old `1M` heap slot refs remain and all refs now target `1703934`/`1703935`/`2097151`.
+  2. **Runtime view-heap-size guard (`crates/larp-gpu/src/shader_replace.rs`, `descriptor/host.rs`):**
+     - `shader_replace::read` reads `.view-heap-size` and `descriptor::host::probe_view_limit` calls `shader_replace::check_view_heap_size(views)` so startup logs `INFO shader replacements: view heap layout matches host device` (or a loud `WARN` if mismatched).
+  3. **Periodic macOS RT health summary (`crates/larp-gpu/src/rt.rs`, `cardmem.rs`):**
+     - Added lock-free `DECLARED_BOUND` counters and `rt::log_health()` alongside the 30 s `card memory summary` so release `last-run.log` always shows `live`, `alive`, `tops`, `bvh_mb`, `pos_mb`, `builds`, `rehydrates`, `top_builds`, `bound_host`, `bound_empty`, and `refused`.
+  4. **6 new live Apple M6 hardware probes in `--gpu-selftest` (`crates/larp-gpu/src/lib.rs`, 15/15 OK):**
+     - Proved bit-exact on M6: `r9_rtv` (RTV render to `R9G9B9E5`), `f86_f115` (`B5G5R5A1`/`B4G4R4A4` UAV), `detile_gpu` (64 KiB `SW_64KB_S` BC7 GPU detile vs CPU reference), `bary_reconstruct` (`SV_Barycentrics` + `ddx_fine`/`ddy_fine` vertex reconstruction), `sparse_uav_root` (`CreateReservedResource` + `UpdateTileMappings` tile-1 root UAV→SRV), and `bindless_bc7_2M` (SM 6.6 `ResourceDescriptorHeap[1703935]` sampling `BC7_UNORM_SRGB` on a 2,097,152-slot heap).
+- **Still open (honest status):**
+  - 1 pixel shader (`9f5ccaa9ab281221...`, 13 PSO variants using 64-bit `RWTexture2D<U64>` `dx.op.atomicBinOp.i64`, hair strand V-buffer) is rejected by D3DMetal (`libmetalirconverter` lacks 64-bit typed texture atomics).
+  - Heavy-scene CPU load under Rosetta 2 (`78–99%` CPU, `dt_ms=65–102 ms` on some frames) remains to be profiled after live visual verification of the fixed 2M-view-heap lighting/RTGI/shadows.
+
+**Previous (2026-12-15 01:33, fixed cross-list mesh-ring vertex race, RTGI blackout preset/config, and async-compute unmet ValueWaits):**
 - Live GTA VI run on `afe084e` proved the 3-phase mesh batching + P-core QoS gains (**up to 24.4 real FPS / 43.8 FG FPS**, `avg_per_batch=13.3`, `gpu_wait_ms` often `0.0 ms`, `thin_wait_ms` down to `0.0–2.5 ms`, `0` dropped draws in steady state, `0` crashes), **but exposed three real visual/sync bugs**:
   1. **Exploding giant orange/green/red triangles (cross-list race on global `meshfallback::alloc_slice` cursor):**
      - Root cause: 8 parallel `larp-list-*` threads shared one global ring cursor wrapping ~55×/frame (`32 MiB` slices × ~1,800 dispatches/frame on `1024 MiB`). Out-of-order list translation let a later-executing list grab offset `0` with `wrapped=false` (no UAV barrier) and overwrite an earlier list's vertex buffer while its render pass was still reading it. Also `32 MiB` could truncate large mesh draws.

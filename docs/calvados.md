@@ -267,6 +267,13 @@ Wine showed.
   `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`, so macOS allocates acceleration
   structures as whole placed/committed buffers (`Sparse::new` returns `None` for that state).
   `calvados --gpu-selftest` exercises a live BLAS/TLAS build on D3DMetal.
+- **Tier-3 `2,097,152`-slot view heap & replacement shaders (`scripts/calvados-shader-replace.sh`, `crates/larp-gpu/src/shader_replace.rs`):**
+  D3DMetal supports `UNCAPPED_VIEWS = 2,097,152` shader-visible descriptors (`TITLE_LIMIT = 1,703,934`,
+  `HEAP_VIEW_SLOT = 1,703,935`, `NULL_SLOT = 2,097,151`), whereas upstream `shaders/replace/*.hlsl`
+  hardcode NVIDIA's `1,000,000`-slot layout (`606782u`, `606783u`, `999999u`). `scripts/calvados-shader-replace.sh`
+  stages patched copies for `LARP_VIEW_HEAP_SIZE=2097152`, compiles them with DXC, and writes
+  `.view-heap-size`; `shader_replace::check_view_heap_size` verifies at startup that the compiled
+  replacements match the host device's view-heap size.
 - **Ultrawide & custom resolutions (`crates/larp-ultrawide`, `apps/calvados/src/hooks/ultrawide.rs`, `memory.rs`):**
   Automatically detects ultrawide displays (`aspect > 1.85`, up to 4096 wide) or honours any
   `CALVADOS_RESOLUTION=WxH`, patching GTA VI's aspect/camera/UI tables (115 patches) and

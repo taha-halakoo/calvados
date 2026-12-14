@@ -1452,5 +1452,579 @@ Out main(uint vid : SV_VertexID) {
         Ok(format!("ok (r0={r0:?} r1={r1:?})"))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?}")
+    // Probe 10: Can D3DMetal actually RENDER to R9G9B9E5_SHAREDEXP (format 67) as an RTV,
+    // and UAV-write B5G5R5A1 (86) / B4G4R4A4 (115), as its CheckFeatureSupport claims?
+    let r9_rtv_probe = (|| -> Result<String, String> {
+        let rt = make_tex(4, 4, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateRenderTargetView(&rt, None, rtv) };
+        let vs = "float4 main(uint id: SV_VertexID) : SV_Position { float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) }; return float4(p[id], 0, 1); }\n";
+        let ps = "float4 main() : SV_Target0 { return float4(0.5, 0.25, 0.125, 1.0); }\n";
+        let vs_bc = host::compile(vs, windows::core::s!("main"), windows::core::s!("vs_5_1")).map_err(|e| format!("vs: {e}"))?;
+        let ps_bc = host::compile(ps, windows::core::s!("main"), windows::core::s!("ps_5_1")).map_err(|e| format!("ps: {e}"))?;
+        let root = make_root(&[])?;
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs_bc.as_ptr().cast(), BytecodeLength: vs_bc.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_bc.as_ptr().cast(), BytecodeLength: ps_bc.len() },
+            BlendState: D3D12_BLEND_DESC { RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC { RenderTargetWriteMask: 0xf, ..Default::default() }; 8], ..Default::default() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        pso_desc.RTVFormats[0] = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        let gpso: ID3D12PipelineState = unsafe {
+            let r = host.device.CreateGraphicsPipelineState(&pso_desc).map_err(|e| format!("gpso: {e}"));
+            std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+            r
+        }?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            list.list.RSSetViewports(&[vp]);
+            list.list.RSSetScissorRects(&[sc]);
+            list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&gpso);
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.list.DrawInstanced(3, 1, 0, 0);
+            list.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            host.device.GetCopyableFootprints(&rt.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, None);
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+        list.note_gpu_work();
+        list.keep(&rt); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let raw = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb map: {e}"))?;
+            let v = *(p as *const u32);
+            rb.Unmap(0, None);
+            v
+        };
+        let exp = (raw >> 27) as i32 - 24;
+        let sc = 2.0f32.powi(exp);
+        let rgb = [(raw & 0x1ff) as f32 * sc, ((raw >> 9) & 0x1ff) as f32 * sc, ((raw >> 18) & 0x1ff) as f32 * sc];
+        Ok(format!("raw={raw:#010x} rgb=[{:.3},{:.3},{:.3}]", rgb[0], rgb[1], rgb[2]))
+    })();
+
+    // Probe 11: Test UAV write + RTV draw on B5G5R5A1 (86) and B4G4R4A4 (115).
+    let f86_f115_probe = (|| -> Result<String, String> {
+        let mut results = Vec::new();
+        for (name, fmt) in [("f86", DXGI_FORMAT_B5G5R5A1_UNORM), ("f115", DXGI_FORMAT_B4G4R4A4_UNORM)] {
+            let tex = make_tex(4, 4, fmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            match tex {
+                Err(e) => results.push(format!("{name}=CREATE_ERR({e})")),
+                Ok(t) => {
+                    let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                    let heap: ID3D12DescriptorHeap = unsafe {
+                        host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: 1,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                            NodeMask: 0,
+                        })
+                    }.map_err(|e| format!("uav heap: {e}"))?;
+                    let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+                    let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+                    unsafe { host.device.CreateUnorderedAccessView(&t, None, None, cpu) };
+                    let cs = "RWTexture2D<float4> o : register(u0);\n[numthreads(1,1,1)] void main() { o[uint2(0,0)] = float4(1.0, 0.5, 0.25, 1.0); }\n";
+                    let bc = host::compile(cs, windows::core::s!("main"), windows::core::s!("cs_5_1")).map_err(|e| format!("cs: {e}"))?;
+                    let range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 };
+                    let par = [D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
+                    let root = make_root(&par)?;
+                    let pso = make_cs_pso(&root, &bc)?;
+                    let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+                    unsafe {
+                        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        list.list.SetComputeRootSignature(&root);
+                        list.list.SetPipelineState(&pso);
+                        list.list.SetComputeRootDescriptorTable(0, gpu);
+                        list.list.Dispatch(1, 1, 1);
+                        list.list.ResourceBarrier(&[transition(&t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                        host.device.GetCopyableFootprints(&t.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, None);
+                        let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(t.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                        let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+                        list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    }
+                    list.note_gpu_work();
+                    list.keep(&t); list.keep(&rb);
+                    list.close();
+                    host.execute(&[&list]);
+                    let raw = unsafe {
+                        let mut p = std::ptr::null_mut();
+                        rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb map: {e}"))?;
+                        let v = *(p as *const u16);
+                        rb.Unmap(0, None);
+                        v
+                    };
+                    results.push(format!("{name}=uav({raw:#06x})"));
+                }
+            }
+        }
+        Ok(results.join(","))
+    })();
+
+    // Probe 12: Live GPU execution of `detile_gpu::record` on a 256x256 SW_64KB_S BC7 mip
+    // (64 KiB, 16 BPE) vs CPU `larp_formats::texture::Layout::detile` + sampling `BC7_UNORM_SRGB`.
+    let detile_gpu_probe = (|| -> Result<String, String> {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .map_err(|e| format!("layout: {e:?}"))?;
+        // Fill a 64 KiB tiled source with deterministic non-zero BC7-like block patterns.
+        let src_len = layout.size as usize;
+        let mut src = vec![0u8; src_len];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5) ^ 0xA5) & 0xff) as u8;
+        }
+        // Create a real BC7_UNORM_SRGB destination texture and query its placed footprint.
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_BC7_UNORM_SRGB,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total_bytes = 0u64;
+        unsafe {
+            host.device.GetCopyableFootprints(&tex_desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total_bytes));
+        }
+        let prepared = detile_gpu::prepare(&layout, 0, &src, fp, total_bytes)
+            .ok_or("detile_gpu::prepare returned None")?;
+        // Compute CPU reference detiled output into the same row pitch.
+        let mut cpu_ref = vec![0u8; total_bytes as usize];
+        layout
+            .detile(&src, 0, 0, &mut cpu_ref, fp.Footprint.RowPitch as usize, total_bytes as usize)
+            .map_err(|e| format!("cpu detile: {e:?}"))?;
+        // Run `detile_gpu::record` -> CopyTextureRegion into BC7_UNORM_SRGB -> read back BOTH
+        // the detiled buffer and the texture!
+        let tex = make_tex(256, 256, DXGI_FORMAT_BC7_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_buf = make_buf(D3D12_HEAP_TYPE_READBACK, total_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_tex = make_buf(D3D12_HEAP_TYPE_READBACK, total_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            detile_gpu::record(&list.list, &prepared);
+            // Copy detiled scratch output into rb_buf AND into the BC7 texture.
+            list.list.CopyBufferRegion(&rb_buf, 0, &prepared.output, prepared.footprint.Offset, total_bytes);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(prepared.output.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &from, None);
+            list.list.ResourceBarrier(&[
+                transition(&prepared.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            let mut rb_fp = fp;
+            rb_fp.Offset = 0;
+            let tsrc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let tdst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb_tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rb_fp },
+            };
+            list.list.CopyTextureRegion(&tdst, 0, 0, 0, &tsrc, None);
+        }
+        list.note_gpu_work();
+        list.keep(&tex); list.keep(&rb_buf); list.keep(&rb_tex);
+        list.keep(&prepared.raw); list.keep(&prepared.output);
+        let _hold = prepared.scratch_hold();
+        list.close();
+        host.execute(&[&list]);
+        let (buf_mismatch, tex_mismatch, first_gpu, first_ref) = unsafe {
+            let mut pb = std::ptr::null_mut();
+            let mut pt = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut pb)).map_err(|e| format!("map buf: {e}"))?;
+            rb_tex.Map(0, None, Some(&mut pt)).map_err(|e| format!("map tex: {e}"))?;
+            let sb = std::slice::from_raw_parts(pb as *const u8, total_bytes as usize);
+            let st = std::slice::from_raw_parts(pt as *const u8, total_bytes as usize);
+            let mut bm = 0usize;
+            let mut tm = 0usize;
+            let pitch = fp.Footprint.RowPitch as usize;
+            for row in 0..64 {
+                for col in 0..(64 * 16) {
+                    let off = row * pitch + col;
+                    if sb[off] != cpu_ref[off] { bm += 1; }
+                    if st[off] != cpu_ref[off] { tm += 1; }
+                }
+            }
+            let fg = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+            let fr = u32::from_le_bytes([cpu_ref[0], cpu_ref[1], cpu_ref[2], cpu_ref[3]]);
+            rb_buf.Unmap(0, None);
+            rb_tex.Unmap(0, None);
+            (bm, tm, fg, fr)
+        };
+        if buf_mismatch != 0 || tex_mismatch != 0 {
+            return Err(format!("MISMATCH buf={buf_mismatch} tex={tex_mismatch} first_gpu={first_gpu:#010x} first_ref={first_ref:#010x}"));
+        }
+        Ok(format!("ok (64KiB BC7_SRGB exact match first={first_gpu:#010x})"))
+    })();
+
+    // Probe 13: Live test of SV_Barycentrics + ddx_fine/ddy_fine vertex_basis reconstruction
+    // (the exact macOS `rebuilds_vertices()` math used in larp-shader when replacing attributeAtVertex).
+    let bary_probe = (|| -> Result<String, String> {
+        let rt = make_tex(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateRenderTargetView(&rt, None, rtv) };
+        let vs = r#"
+struct Out { float4 pos : SV_Position; float val : TEXCOORD0; };
+Out main(uint id : SV_VertexID) {
+    float2 p[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+    float v[3] = { 10.0, 20.0, 40.0 };
+    Out o; o.pos = float4(p[id], 0, 1); o.val = v[id]; return o;
+}
+"#;
+        let ps = r#"
+float4 main(float4 pos : SV_Position, float a : TEXCOORD0, float3 bary : SV_Barycentrics) : SV_Target0 {
+    float y = bary.y, z = bary.z;
+    float ax = ddx_fine(a), ay = ddy_fine(a);
+    float yx = ddx_fine(y), yy = ddy_fine(y);
+    float zx = ddx_fine(z), zy = ddy_fine(z);
+    float det = yx * zy - zx * yy;
+    float d1 = (det == 0.0) ? 0.0 : (ax * zy - zx * ay) / det;
+    float d2 = (det == 0.0) ? 0.0 : (yx * ay - ax * yy) / det;
+    float p0 = a - (y * d1 + z * d2);
+    return float4(p0, p0 + d1, p0 + d2, bary.x + bary.y + bary.z);
+}
+"#;
+        let vs_bc = host::compile(vs, windows::core::s!("main"), windows::core::s!("vs_6_1")).map_err(|e| format!("vs: {e}"))?;
+        let ps_bc = host::compile(ps, windows::core::s!("main"), windows::core::s!("ps_6_1")).map_err(|e| format!("ps: {e}"))?;
+        let root = make_root(&[])?;
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs_bc.as_ptr().cast(), BytecodeLength: vs_bc.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_bc.as_ptr().cast(), BytecodeLength: ps_bc.len() },
+            BlendState: D3D12_BLEND_DESC { RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC { RenderTargetWriteMask: 0xf, ..Default::default() }; 8], ..Default::default() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        pso_desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let gpso: ID3D12PipelineState = unsafe {
+            let r = host.device.CreateGraphicsPipelineState(&pso_desc).map_err(|e| format!("gpso: {e}"));
+            std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+            r
+        }?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 8, bottom: 8 };
+            list.list.RSSetViewports(&[vp]);
+            list.list.RSSetScissorRects(&[sc]);
+            list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+            list.list.SetGraphicsRootSignature(&root);
+            list.list.SetPipelineState(&gpso);
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.list.DrawInstanced(3, 1, 0, 0);
+            list.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            host.device.GetCopyableFootprints(&rt.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, None);
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+        list.note_gpu_work();
+        list.keep(&rt); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let px = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb map: {e}"))?;
+            let f = std::slice::from_raw_parts(p as *const f32, 4);
+            let v = [f[0], f[1], f[2], f[3]];
+            rb.Unmap(0, None);
+            v
+        };
+        Ok(format!("v=[{:.2},{:.2},{:.2}] sum={:.3} (expect [10,20,40] sum=1)", px[0], px[1], px[2], px[3]))
+    })();
+
+    // Probe 14: Live compute root UAV write + root SRV read on a CreateReservedResource +
+    // UpdateTileMappings sparse buffer (exact path used by `rt.rs` Class::Positions pool on M6).
+    let sparse_uav_probe = (|| -> Result<String, String> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256 * 1024,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut res)
+                .map_err(|e| format!("reserved: {e}"))?;
+        }
+        let sparse = res.ok_or("no reserved resource")?;
+        let mut heap: Option<ID3D12Heap> = None;
+        let hdesc = D3D12_HEAP_DESC {
+            SizeInBytes: 128 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 65536,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        unsafe { host.device.CreateHeap(&hdesc, &mut heap).map_err(|e| format!("heap: {e}"))? };
+        let heap = heap.ok_or("no heap")?;
+        let coord = D3D12_TILED_RESOURCE_COORDINATE { X: 1, Y: 0, Z: 0, Subresource: 0 };
+        let rsize = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), Width: 1, Height: 1, Depth: 1 };
+        let range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_off = 0u32;
+        let tile_cnt = 1u32;
+        host.tiles_send(false, |queue| unsafe {
+            queue.UpdateTileMappings(
+                &sparse,
+                1,
+                Some(&coord),
+                Some(&rsize),
+                &heap,
+                1,
+                Some(&range_flag),
+                Some(&heap_off),
+                Some(&tile_cnt),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        });
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let out = make_buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let cs_w = "RWByteAddressBuffer u : register(u0);\n[numthreads(1,1,1)] void main() { u.Store4(0, uint4(0x12345678u, 0x9abcdef0u, 0xcafebabeu, 0xdeadbeefu)); }\n";
+        let cs_r = "ByteAddressBuffer s : register(t0); RWByteAddressBuffer o : register(u0);\n[numthreads(1,1,1)] void main() { o.Store4(0, s.Load4(0)); }\n";
+        let bc_w = host::compile(cs_w, windows::core::s!("main"), windows::core::s!("cs_6_0")).map_err(|e| format!("cs_w: {e}"))?;
+        let bc_r = host::compile(cs_r, windows::core::s!("main"), windows::core::s!("cs_6_0")).map_err(|e| format!("cs_r: {e}"))?;
+        let root_w = make_root(&[host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)])?;
+        let root_r = make_root(&[
+            host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ])?;
+        let pso_w = make_cs_pso(&root_w, &bc_w)?;
+        let pso_r = make_cs_pso(&root_r, &bc_r)?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        let tile1_va = unsafe { sparse.GetGPUVirtualAddress() } + 65536;
+        unsafe {
+            list.list.SetComputeRootSignature(&root_w);
+            list.list.SetPipelineState(&pso_w);
+            list.list.SetComputeRootUnorderedAccessView(0, tile1_va);
+            list.list.Dispatch(1, 1, 1);
+            let uav_b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(sparse.clone())),
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[uav_b]);
+            list.list.SetComputeRootSignature(&root_r);
+            list.list.SetPipelineState(&pso_r);
+            list.list.SetComputeRootShaderResourceView(0, tile1_va);
+            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&rb, 0, &out, 0, 16);
+        }
+        list.note_gpu_work();
+        list.keep(&sparse); list.keep(&out); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let vals = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("map: {e}"))?;
+            let s = std::slice::from_raw_parts(p as *const u32, 4);
+            let v = [s[0], s[1], s[2], s[3]];
+            rb.Unmap(0, None);
+            v
+        };
+        drop(heap);
+        if vals != [0x12345678, 0x9abcdef0, 0xcafebabe, 0xdeadbeef] {
+            return Err(format!("MISMATCH got={vals:#x?}"));
+        }
+        Ok(format!("ok (tile1 root UAV->SRV={vals:#x?})"))
+    })();
+
+    // Probe 15: SM 6.6 ResourceDescriptorHeap[1703935] + SamplerDescriptorHeap[0] sampling a
+    // BC7_UNORM_SRGB texture on a 2,097,152-slot heap (exact GTA VI bindless high-slot path).
+    let bindless_bc7_probe = (|| -> Result<String, String> {
+        let tex = make_tex(4, 4, DXGI_FORMAT_BC7_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        // Mode 6 solid white/red BC7 block: bit6=1 (mode 6), endpoints RGBA=(127, 64, 32, 127), indices=0.
+        // Simpler: all-0xFF bytes in BC7 is reserved; instead use mode 6 (0x40) with R=127,G=64,B=32,A=127:
+        // Mode 6 layout (128 bits): [0..6]=0b1000000 (7b), R0(7b), R1(7b), G0(7b), G1(7b), B0(7b), B1(7b), A0(7b), A1(7b), P0(1b), P1(1b), indices(63b=0).
+        let mut blk: u128 = 1u128 << 6; // mode 6
+        let mut bit = 7u32;
+        for v in [127u128, 127, 64, 64, 32, 32, 127, 127] {
+            blk |= (v & 0x7f) << bit;
+            bit += 7;
+        }
+        blk |= 3u128 << bit; // P0=1, P1=1 -> RGB=(255,129,65,255) sRGB
+        let block_bytes = blk.to_le_bytes();
+        let up = make_buf(D3D12_HEAP_TYPE_UPLOAD, 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).map_err(|e| format!("up map: {e}"))?;
+            std::ptr::copy_nonoverlapping(block_bytes.as_ptr(), p as *mut u8, 16);
+            up.Unmap(0, None);
+        }
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        unsafe { host.device.GetCopyableFootprints(&tex.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, None) };
+        let res_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2_097_152,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("2M heap: {e}"))?;
+        let smp_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 2048,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("smp heap: {e}"))?;
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        let base_cpu = unsafe { res_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let slot: usize = 1_703_935;
+        let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_cpu + slot * step };
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_BC7_UNORM_SRGB,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+            },
+        };
+        unsafe { host.device.CreateShaderResourceView(&tex, Some(&srv_desc), srv_cpu) };
+        let smp_cpu = unsafe { smp_heap.GetCPUDescriptorHandleForHeapStart() };
+        let smp_desc = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            MaxAnisotropy: 1,
+            ..Default::default()
+        };
+        unsafe { host.device.CreateSampler(&smp_desc, smp_cpu) };
+        let out = make_buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let cs = r#"
+RWByteAddressBuffer o : register(u0);
+[numthreads(1,1,1)] void main() {
+    Texture2D<float4> t = ResourceDescriptorHeap[1703935u];
+    SamplerState s = SamplerDescriptorHeap[0u];
+    float4 c = t.SampleLevel(s, float2(0.5, 0.5), 0.0);
+    o.Store4(0, asuint(c));
+}
+"#;
+        let bc = host::compile(cs, windows::core::s!("main"), windows::core::s!("cs_6_6")).map_err(|e| format!("cs66: {e}"))?;
+        let rdesc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+        };
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut err: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        unsafe { D3D12SerializeRootSignature(&rdesc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err)).map_err(|e| format!("ser: {e}"))? };
+        let blob = blob.ok_or("no rs blob")?;
+        let root: ID3D12RootSignature = unsafe {
+            let slice = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            host.device.CreateRootSignature(0, slice).map_err(|e| format!("rs: {e}"))?
+        };
+        let pso = make_cs_pso(&root, &bc)?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(tex.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(up.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.list.ResourceBarrier(&[transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.list.SetDescriptorHeaps(&[Some(res_heap.clone()), Some(smp_heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&rb, 0, &out, 0, 16);
+        }
+        list.note_gpu_work();
+        list.keep(&tex); list.keep(&up); list.keep(&out); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let rgba = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("map: {e}"))?;
+            let f = std::slice::from_raw_parts(p as *const f32, 4);
+            let v = [f[0], f[1], f[2], f[3]];
+            rb.Unmap(0, None);
+            v
+        };
+        if rgba[0] < 0.9 || rgba[1] < 0.15 || rgba[2] < 0.03 {
+            return Err(format!("BAD SAMPLE rgba={rgba:?}"));
+        }
+        Ok(format!("ok (slot 1703935 BC7_SRGB=[{:.3},{:.3},{:.3},{:.3}])", rgba[0], rgba[1], rgba[2], rgba[3]))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?}")
 }

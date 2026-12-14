@@ -794,13 +794,18 @@ static P: [[AtomicU64; 4]; larp_shader::emit::sites::PROGRAMS] =
 #[cfg(feature = "diagnostics")]
 static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 
+/// Lock-free totals for replacement shaders with declared structure views (available in release builds).
+static DECLARED_BOUND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
-/// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
-/// one a replacement declares.
+/// table, else in [`DECLARED_BOUND`] (and in diagnostics builds [`DECLARED`]).
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    if what < 3 {
+        DECLARED_BOUND[what].fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     if what < 3 {
@@ -5907,6 +5912,42 @@ pub(crate) fn report(frames: f64) {
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
     }
+}
+
+/// Concise periodic RT health line for release builds on macOS (called beside `card memory summary`).
+#[cfg(target_os = "macos")]
+pub(crate) fn log_health() {
+    if made().is_none() {
+        return;
+    }
+    let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
+        (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
+    });
+    let builds = C[C_BUILDS].load(Ordering::Relaxed);
+    let updates = C[C_UPDATES].load(Ordering::Relaxed);
+    let rehydrates = C[C_REHYDRATES].load(Ordering::Relaxed);
+    let top_builds = C[C_TOPS].load(Ordering::Relaxed);
+    let refused: u64 = (0..Refusal::ALL.len()).map(|i| C[C_REFUSED + i].load(Ordering::Relaxed)).sum();
+    let table_host: u64 = P.iter().map(|p| p[P_BOUND_HOST].load(Ordering::Relaxed)).sum();
+    let table_empty: u64 = P.iter().map(|p| p[P_BOUND_EMPTY].load(Ordering::Relaxed)).sum();
+    let decl_host = DECLARED_BOUND[P_BOUND_HOST].load(Ordering::Relaxed);
+    let decl_empty = DECLARED_BOUND[P_BOUND_EMPTY].load(Ordering::Relaxed);
+    let pos_mb = ranges().as_ref().map_or(0, |p| p.used >> 20);
+    tracing::info!(
+        live = live_trace(),
+        alive,
+        tops,
+        bvh_mb = bytes >> 20,
+        pos_mb,
+        builds,
+        updates,
+        rehydrates,
+        top_builds,
+        bound_host = table_host + decl_host,
+        bound_empty = table_empty + decl_empty,
+        refused,
+        "host ray tracing summary"
+    );
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be

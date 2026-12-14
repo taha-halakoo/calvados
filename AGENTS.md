@@ -197,5 +197,8 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 ## Calvados: replacement shaders
 
 After pulling, run `scripts/calvados-shader-replace.sh`: it compiles larp's `shaders/replace/*.hlsl`
-with D3DMetal's DXC into `~/Games/calvados/shader-replace`, which Calvados gives larp-gpu. Without
-it, five compute programs of GTA VI do not translate and their dispatches are dropped.
+with D3DMetal's DXC into `~/Games/calvados/shader-replace`, patched for Apple Silicon D3DMetal's
+Tier-3 `2,097,152`-slot view heap (`TITLE_LIMIT=1703934`, `HEAP_VIEW_SLOT=1703935`, `NULL_SLOT=2097151`,
+stamped in `.view-heap-size` and checked at startup by `shader_replace::check_view_heap_size`), which
+Calvados gives larp-gpu. Without it (or if compiled for the 1,000,000-slot NVIDIA layout), five compute
+programs do not translate and the 97 lighting/RTGI/shadow replacements clamp staged descriptors to null.

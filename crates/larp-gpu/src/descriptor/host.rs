@@ -282,6 +282,7 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
+        crate::shader_replace::check_view_heap_size(views);
     });
 }
 

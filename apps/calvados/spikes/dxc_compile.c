@@ -19,7 +19,7 @@ typedef struct { const void *ptr; size_t size; uint32_t encoding; } DxcBuffer;
 typedef long (*create_fn)(const GUID *, const GUID *, void **);
 static void *slot(void *o, int i) { return (*(void ***)o)[i]; }
 int main(int argc, char **argv) {
-    if (argc != 5) { fprintf(stderr, "usage: dxc_compile <libdxcompiler.dylib> <src> <profile> <out>\n"); return 2; }
+    if (argc < 5) { fprintf(stderr, "usage: dxc_compile <libdxcompiler.dylib> <src> <profile> <out> [extra dxc args...]\n"); return 2; }
     void *lib = dlopen(argv[1], RTLD_NOW);
     if (!lib) { printf("%s\n", dlerror()); return 2; }
     create_fn create = (create_fn)dlsym(lib, "DxcCreateInstance");
@@ -33,11 +33,24 @@ int main(int argc, char **argv) {
     default_include(utils, &include);
     wchar_t wsrc[1024], wprof[32];
     mbstowcs(wsrc, argv[2], 1024); mbstowcs(wprof, argv[3], 32);
-    const wchar_t *args[] = {wsrc, L"-T", wprof, L"-E", L"main", L"-HV", L"2021", L"-O3", L"-Qstrip_reflect", L"-enable-16bit-types"};
+    const wchar_t *args[32];
+    uint32_t nargs = 0;
+    args[nargs++] = wsrc;
+    args[nargs++] = L"-T"; args[nargs++] = wprof;
+    args[nargs++] = L"-E"; args[nargs++] = L"main";
+    args[nargs++] = L"-HV"; args[nargs++] = L"2021";
+    args[nargs++] = L"-O3";
+    args[nargs++] = L"-Qstrip_reflect";
+    if (getenv("DXC_16BIT")) args[nargs++] = L"-enable-16bit-types";
+    wchar_t wextra[16][256];
+    for (int i = 5; i < argc && i - 5 < 16 && nargs < 32; i++) {
+        mbstowcs(wextra[i - 5], argv[i], 256);
+        args[nargs++] = wextra[i - 5];
+    }
     DxcBuffer buf = {src, (size_t)n, 0};
     void *result = 0;
     long (*compile)(void *, const DxcBuffer *, const wchar_t **, uint32_t, void *, const GUID *, void **) = slot(compiler, 3);
-    long hr = compile(compiler, &buf, args, getenv("DXC_16BIT") ? 10 : 9, include, &IID_IDxcResult, &result);
+    long hr = compile(compiler, &buf, args, nargs, include, &IID_IDxcResult, &result);
     if (hr < 0 || !result) { printf("compile call failed 0x%lx\n", hr & 0xffffffff); return 1; }
     long status = 0;
     ((long (*)(void *, long *))slot(result, 3))(result, &status);

@@ -469,6 +469,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    #[cfg(target_os = "macos")]
+    crate::rt::log_health();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
