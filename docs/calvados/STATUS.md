@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (13:16), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini 4 Hydrogen) | Fix black world/bands, MTL4CommandQueueErrorDomain error 1 GPU hang, unmet queue ValueWait at present, heapfeed/thin waits, progress milestones | `crates/larp-gpu/src/{draw,meshfallback,queue,queues,heapfeed,host}.rs`, `apps/calvados/src/{progress,settings,gpu/settings_ui}.rs` | 2026-12-14 |
 
 ## Where GTA VI stands
 
