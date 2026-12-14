@@ -7,7 +7,7 @@ Last updated: 2026-12-15 (00:48), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini 4 Neon) | Fix 43-52ms gpu_wait_ms & 5-12ms thin_wait_ms hitches: 3-phase batched indirect mesh fallback, skip TLAS build when live RT off, macOS P-core QoS for SetThreadPriority/thin translators | `crates/larp-gpu/src/{draw,indirect,meshfallback,rt,list/thin}.rs`, `apps/calvados/src/{host/sync,gpu/mod}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
