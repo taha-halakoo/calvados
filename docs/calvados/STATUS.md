@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (03:58), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini) | Fix in-world blackouts & horizontal streaks, Rosetta JIT breakpoint crash, input latency & FPS | `crates/larp-gpu/`, `apps/calvados/src/console_insn.rs`, `seh.rs`, `gpu/`, `host/gameinput.rs` | 2026-12-14 |
 
 ## Where GTA VI stands
 
