@@ -1388,5 +1388,24 @@ Out main(uint vid : SV_VertexID) {
         Ok(format!("ok (val={got:#010x})"))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?}")
+    // Probe 8: Multi-list monotonic meshfallback::alloc_slice disjointness + 16-byte indirect_slot alignment.
+    let mesh_ring_multilist = (|| -> Result<String, String> {
+        let l1 = host.new_list().map_err(|e| format!("l1: {e}"))?;
+        let l2 = host.new_list().map_err(|e| format!("l2: {e}"))?;
+        let (va1, _, w1) = meshfallback::alloc_slice(&l1, 64 << 10).ok_or("alloc1 failed")?;
+        let (va2, _, w2) = meshfallback::alloc_slice(&l2, 64 << 10).ok_or("alloc2 failed")?;
+        if va1 == va2 || va2 < va1 + (64 << 10) {
+            return Err(format!("overlapping slices: va1={va1:#x} va2={va2:#x}"));
+        }
+        let (_, a1) = l1.indirect_slot(28).ok_or("slot1 failed")?;
+        let (_, a2) = l1.indirect_slot(28).ok_or("slot2 failed")?;
+        if a1 % 16 != 0 || a2 % 16 != 0 || a2 < a1 + 28 {
+            return Err(format!("unaligned indirect slots: a1={a1} a2={a2}"));
+        }
+        l1.close();
+        l2.close();
+        Ok(format!("ok (disjoint delta={} KiB w=({w1},{w2}) indirect=({a1},{a2}))", (va2 - va1) >> 10))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?}")
 }

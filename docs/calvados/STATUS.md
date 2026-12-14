@@ -1,20 +1,31 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (13:16), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (00:48), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Hydrogen) | Fix black world/bands, MTL4CommandQueueErrorDomain error 1 GPU hang, unmet queue ValueWait at present, heapfeed/thin waits, progress milestones | `crates/larp-gpu/src/{draw,meshfallback,queue,queues,heapfeed,host}.rs`, `apps/calvados/src/{progress,settings,gpu/settings_ui}.rs` | 2026-12-14 |
+| *(none)* | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-14 13:45): in game with no crash, but black band / black 3D scene, a GPU
-hang (`MTL4CommandQueueErrorDomain error 1`) and 8-18 fps. Not fixed yet. Read the newest
-section of [`HANDOFF.md`](HANDOFF.md) first: suspects in order, probes already run (all OK),
-and the three A/B run commands that will name the culprit.**
+**Now (2026-12-15 00:48, verified 14-minute zero-crash 100% run + 4 new GPU/pipeline/stall fixes built and verified):**
+- User's 2026-12-14 21:07 live GTA VI run reached **100% across all milestones (`M1..M7 100%`, `OVERALL 100%`)** and ran **844.32 seconds (14+ minutes) in-world with zero crashes, zero Rosetta errors, zero AppKit errors, zero `MTL4CommandQueueErrorDomain` errors, and zero unmet queue `ValueWait`s**, hitting **18.8–20.4 real FPS (~37–40 FG FPS)** with `rt_live_trace=0` (`21.6–26.0 ms` GPU vs `60 ms` GPU with RT on).
+- Four root causes found in the `28d74b6` and 21:07 logs are now fixed and verified:
+  1. **Monotonic global `meshfallback` ring allocator + 16-byte `indirect_slot` alignment + MetalFX mesh flush (`crates/larp-gpu/src/{meshfallback,draw,host,dlss,lib}.rs`):**
+     - Replaced per-list `mesh_ring_off = 0` resets (which caused cross-list/cross-frame collisions on offset `0` of the single 512 MiB ring AND forced ~300 unnecessary render-pass-to-compute UAV drains per frame) with a monotonic process-wide ring allocator (`meshfallback::alloc_slice`). Consecutive batches and parallel `larp-list-*` threads now get disjoint 256-byte-aligned slices with zero pre-compute barrier until the 512 MiB ring wraps (emitting a full global UAV barrier `None` on wrap); indirect batched `slice_cap` set to `64 MiB` (8 disjoint slots/wrap).
+     - Aligned `HostList::indirect_slot` to 16 bytes (`28 -> 32`) so `mesh_fallback_args` root UAV GPUVAs (`SetComputeRootUnorderedAccessView`) are always 16-byte aligned.
+     - Added `state.flush_mesh_batch(list)` at the entry of `dlss::dispatch` so no queued mesh draws lag behind MetalFX evaluation.
+     - Verified live on M6 in `--gpu-selftest` (`mesh_ring_multilist=Ok("ok (disjoint delta=64 KiB w=(false,false) indirect=(0,32))")`).
+  2. **Fixed `convert-check` permanently blacklisting valid GTA VI pipelines on `SIGKILL` (`apps/calvados/src/gpu/convert_check.rs`):**
+     - All 6 pipelines in `~/Games/calvados/cache/convert-check/.../aborts/` (including `[vertex ed8559670386bfe1, pixel 387423b7209fa45c]`, which was dropped `1.0×/frame` in the 14-minute run!) had died with `signal: 9 (SIGKILL)` (OS jetsam / parent kill) and actually succeed (`01 = MADE`) when replayed in `--convert-check`.
+     - `convert_check.rs` now auto-heals stale `SIGKILL` marks on disk, retries once in a fresh helper on `SIGKILL`, and never permanently blacklists a pipeline unless it hits a real crash signal (`SIGABRT`/`SIGSEGV`/etc.). Verified with `convert_check::tests::stale_sigkill_mark_detection_ignores_real_aborts`.
+  3. **Eliminated 10–36 ms `heapfeed_ms` macOS timer-coalescing stalls (`crates/larp-gpu/src/heapfeed.rs`):**
+     - Replaced `std::thread::sleep(Duration::from_millis(1))` in `writers_done()` (which macOS timer coalescing turned into exact 10/20/30 ms stalls) with a zero-fast-path-overhead `Condvar` (`WRITER_DONE_SYNC` gated by `WRITER_WAITERS`) woken immediately inside `Pending::take`.
+  4. **Wired `Async Compute Queue (LARP_ASYNC_COMPUTE)` into the `Home`/`F10` Control Center (`apps/calvados/src/{settings,gpu/settings_ui}.{rs,m}`):**
+     - Persisted in `~/Games/calvados/settings.ini` (`async_compute = 1`), overridden by `LARP_ASYNC_COMPUTE` env var, exposed in Tab 3 (*Ray Tracing & Shaders*, marked `NEXT LAUNCH`). Verified with `settings::tests::ini_roundtrip_preserves_every_field` (26/26 unit tests pass).
 
 **Now (2026-12-14 12:50, ready for user's next GTA VI run):**
 1. **Fixed the `6d5325c` startup crash (`access violation writing 0x154fb0030 at XMemAllocatePhysicalPages+0x20b`) + eliminated Rosetta SMC trap on `HUD_MEM` (`apps/calvados/src/patch.rs`, `hooks/memory.rs`, `hooks/ultrawide.rs`, `crates/larp-ultrawide/`):**

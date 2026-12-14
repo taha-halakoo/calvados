@@ -154,19 +154,27 @@ pub(crate) fn dispatched() {
     }
 }
 
-/// Returns the shared mesh-fallback output buffer of at least `min_bytes` (kept by `list`),
-/// along with its base GPU virtual address and total byte size.
-pub(crate) fn ring_buffer(list: &HostList, min_bytes: u64) -> Option<(ID3D12Resource, u64, u64)> {
-    static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64)>> = Mutex::new(None);
+/// Allocates a 256-byte-aligned disjoint slice of at least `min_bytes` from the shared
+/// mesh-fallback ring buffer (kept by `list`), returning `(slice_gpu_va, buffer, wrapped)`.
+///
+/// Advancing a monotonic process-wide cursor across the 512 MiB ring keeps parallel
+/// `larp-list-*` command lists and consecutive batches in disjoint memory without
+/// resetting to offset 0 after every batch (avoiding cross-list vertex overwrites and
+/// ~300 unnecessary render-pass-to-compute UAV drains per frame). `wrapped` is true
+/// only when the cursor wraps past the end of the ring and the caller must emit a
+/// global UAV barrier before overwriting offset 0.
+pub(crate) fn alloc_slice(list: &HostList, min_bytes: u64) -> Option<(u64, ID3D12Resource, bool)> {
+    static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64, u64)>> = Mutex::new(None);
+    let aligned = min_bytes.max(256).next_multiple_of(256);
     let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    let floor = if batch_enabled() { 512u64 << 20 } else { 16u64 << 20 };
-    if held.as_ref().is_none_or(|&(_, _, size)| size < min_bytes) {
-        if min_bytes > MOST {
+    let floor = if batch_enabled() { 512u64 << 20 } else { 64u64 << 20 };
+    if held.as_ref().is_none_or(|&(_, _, size, _)| size < aligned) {
+        if aligned > MOST {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(bytes = min_bytes, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
+            SAID.call_once(|| tracing::warn!(bytes = aligned, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
             return None;
         }
-        let size = min_bytes.next_power_of_two().clamp(floor, MOST);
+        let size = aligned.next_power_of_two().clamp(floor, MOST);
         let host = crate::host::host()?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -201,11 +209,22 @@ pub(crate) fn ring_buffer(list: &HostList, min_bytes: u64) -> Option<(ID3D12Reso
         // SAFETY: a live buffer.
         let va = unsafe { made.GetGPUVirtualAddress() };
         tracing::info!(mb = size >> 20, "mesh fallback: ring output buffer made");
-        *held = Some((made, va, size));
+        list.keep(&made);
+        let ret = (va, made.clone(), false);
+        *held = Some((made, va, size, aligned));
+        return Some(ret);
     }
-    let (b, va, size) = held.as_ref()?;
+    let (b, va, size, cursor) = held.as_mut()?;
+    let (off, wrapped) = if *cursor + aligned <= *size {
+        let o = *cursor;
+        *cursor = o + aligned;
+        (o, false)
+    } else {
+        *cursor = aligned;
+        (0, true)
+    };
     list.keep(b);
-    Some((b.clone(), *va, *size))
+    Some((*va + off, b.clone(), wrapped))
 }
 
 /// A UAV barrier scoped to `resource` when provided (avoiding full-GPU pipeline drains

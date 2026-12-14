@@ -1675,10 +1675,21 @@ struct Pending {
     writer: &'static std::sync::atomic::AtomicUsize,
 }
 
+/// Waiters currently parked inside [`writers_done`] waiting for title copy threads
+/// to finish copying into upload memory. Kept at 0 on the uncontended fast path so
+/// [`Pending::take`] only performs a single Acquire load when nobody is waiting.
+static WRITER_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WRITER_DONE_SYNC: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        let prev = self.writer.fetch_sub(1, Ordering::Release);
+        if prev == 1 && WRITER_WAITERS.load(Ordering::Acquire) != 0 {
+            let _guard = WRITER_DONE_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+            WRITER_DONE_SYNC.1.notify_all();
+        }
     }
 }
 
@@ -1720,15 +1731,21 @@ fn writers_done(generation: usize) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
+        } else if spins < 192 {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
-            // a higher-priority submitting thread cannot starve a lower-priority
-            // title thread that is finishing its copy (@recompdev / issue #266).
+            // Park on a condvar instead of `sleep(1ms)`: macOS timer coalescing
+            // turns 1 ms sleeps into ~10 ms stalls (`heapfeed_ms=10–36 ms`), whereas
+            // `Pending::take` wakes the condvar in microseconds the instant the last
+            // writer finishes, while still yielding CPU to lower-priority title threads.
             since.get_or_insert_with(std::time::Instant::now);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            WRITER_WAITERS.fetch_add(1, Ordering::AcqRel);
+            let guard = WRITER_DONE_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+            if busy() {
+                let _ = WRITER_DONE_SYNC.1.wait_timeout(guard, std::time::Duration::from_millis(1));
+            }
+            WRITER_WAITERS.fetch_sub(1, Ordering::Release);
         }
     }
     if let Some(since) = since {
@@ -4390,5 +4407,36 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn writers_done_wakes_immediately_on_condvar() {
+        let generation = next_generation();
+        let src = [0xABu8; 64];
+        let mut dst = [0u8; 64];
+        WRITING[generation].fetch_add(1, Ordering::AcqRel);
+        let src_addr = src.as_ptr() as usize;
+        let dst_addr = dst.as_mut_ptr() as usize;
+        let len = src.len();
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                // Let `writers_done` spin past yield and park on the condvar.
+                while WRITER_WAITERS.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
+                }
+                let p = Pending {
+                    src: src_addr,
+                    dst: dst_addr as *mut u8,
+                    len,
+                    writer: &WRITING[generation],
+                };
+                p.take();
+            });
+            writers_done(generation);
+        });
+        assert_eq!(dst, src);
+        // Must wake in well under macOS's ~10 ms timer-coalesced sleep floor.
+        assert!(t0.elapsed() < std::time::Duration::from_millis(8), "slow wake: {:?}", t0.elapsed());
     }
 }

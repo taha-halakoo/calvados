@@ -38,6 +38,7 @@ pub struct Settings {
     pub rt_live_trace: bool,      // live ray-query toggle (empty TLAS when off) (live)
     pub rt_bvh_startup: bool,     // startup BVH building (CALVADOS_RT) (restart)
     pub mesh_batch: bool,         // LARP_MESH_BATCH (live)
+    pub async_compute: bool,      // LARP_ASYNC_COMPUTE (restart)
     pub texture_mip_drop: u32,    // 0..=4 mip levels dropped (live)
     pub vram_budget_gb: u32,      // 0=Auto, else GiB cap (live)
     pub postfx_dof: bool,         // Depth of Field (restart)
@@ -91,6 +92,7 @@ impl Default for Settings {
             rt_live_trace: true,
             rt_bvh_startup: true,
             mesh_batch: true,
+            async_compute: true,
             texture_mip_drop: 0,
             vram_budget_gb: 0,
             postfx_dof: true,
@@ -175,6 +177,7 @@ impl Settings {
                 "rt_live_trace" => if let Some(b) = parse_bool(val) { s.rt_live_trace = b; },
                 "rt_bvh_startup" => if let Some(b) = parse_bool(val) { s.rt_bvh_startup = b; },
                 "mesh_batch" => if let Some(b) = parse_bool(val) { s.mesh_batch = b; },
+                "async_compute" => if let Some(b) = parse_bool(val) { s.async_compute = b; },
                 "texture_mip_drop" => if let Ok(n) = val.parse::<u32>() { s.texture_mip_drop = n.min(4); },
                 "vram_budget_gb" => if let Ok(n) = val.parse::<u32>() { s.vram_budget_gb = n.min(32); },
                 "postfx_dof" => if let Some(b) = parse_bool(val) { s.postfx_dof = b; },
@@ -240,6 +243,7 @@ frame_gen = {}
 rt_live_trace = {}
 rt_bvh_startup = {}
 mesh_batch = {}
+async_compute = {}
 texture_mip_drop = {}
 vram_budget_gb = {}
 postfx_dof = {}
@@ -287,6 +291,7 @@ guard_mode = {}
             b(self.rt_live_trace),
             b(self.rt_bvh_startup),
             b(self.mesh_batch),
+            b(self.async_compute),
             self.texture_mip_drop,
             self.vram_budget_gb,
             b(self.postfx_dof),
@@ -350,6 +355,7 @@ pub fn init_early() {
         s.rt_live_trace = false;
     }
     if let Ok(v) = std::env::var("LARP_MESH_BATCH") && let Some(b) = parse_bool(&v) { s.mesh_batch = b; }
+    if let Ok(v) = std::env::var("LARP_ASYNC_COMPUTE") && let Some(b) = parse_bool(&v) { s.async_compute = b; }
     if let Ok(v) = std::env::var("CALVADOS_OVERLAY") && let Some(b) = parse_bool(&v) { s.overlay_visible = b; }
     if let Ok(v) = std::env::var("CALVADOS_MNK") && let Some(b) = parse_bool(&v) { s.mnk_enabled = b; }
     if let Ok(v) = std::env::var("CALVADOS_PROMPTS") && let Some(pm) = PromptMode::parse(&v) {
@@ -385,6 +391,7 @@ pub fn init_early() {
         set_env_if_unset("LARP_RT", "off");
     }
     set_env_if_unset("LARP_MESH_BATCH", if s.mesh_batch { "1" } else { "0" });
+    set_env_if_unset("LARP_ASYNC_COMPUTE", if s.async_compute { "1" } else { "0" });
     if !s.overlay_visible {
         set_env_if_unset("CALVADOS_OVERLAY", "0");
     }
@@ -548,6 +555,7 @@ mod tests {
             rt_live_trace: false,
             rt_bvh_startup: false,
             mesh_batch: false,
+            async_compute: false,
             texture_mip_drop: 2,
             vram_budget_gb: 16,
             postfx_dof: false,
@@ -589,6 +597,7 @@ mod tests {
         assert_eq!(parsed.rt_live_trace, orig.rt_live_trace);
         assert_eq!(parsed.rt_bvh_startup, orig.rt_bvh_startup);
         assert_eq!(parsed.mesh_batch, orig.mesh_batch);
+        assert_eq!(parsed.async_compute, orig.async_compute);
         assert_eq!(parsed.texture_mip_drop, orig.texture_mip_drop);
         assert_eq!(parsed.vram_budget_gb, orig.vram_budget_gb);
         assert_eq!(parsed.postfx_dof, orig.postfx_dof);

@@ -1759,6 +1759,8 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Flush any queued mesh-fallback draw halves before MetalFX evaluates on this list.
+        state.flush_mesh_batch(list);
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
         let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));

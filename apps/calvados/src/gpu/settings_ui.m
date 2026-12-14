@@ -28,6 +28,7 @@ typedef struct {
     int32_t rt_live_trace;
     int32_t rt_bvh_startup;
     int32_t mesh_batch;
+    int32_t async_compute;
     uint32_t texture_mip_drop;
     uint32_t vram_budget_gb;
     int32_t postfx_dof;
@@ -303,6 +304,7 @@ enum {
     TAG_RT_LIVE = 300,
     TAG_RT_BVH,
     TAG_MESH_BATCH,
+    TAG_ASYNC_COMPUTE,
     TAG_MIP_DROP,
     TAG_VRAM_BUDGET,
     TAG_POSTFX_DOF,
@@ -585,6 +587,7 @@ static CalvadosControlCenter *g_cc = nil;
     case TAG_RT_LIVE:       _cfg.rt_live_trace = on; [self commitConfigWithNote:on ? @"Hardware Ray Queries ON (live)" : @"Ray Queries BYPASSED — empty TLAS (live)"]; break;
     case TAG_RT_BVH:        _cfg.rt_bvh_startup = on; [self commitConfigWithNote:@"Startup BVH building saved (applies on next launch)"]; break;
     case TAG_MESH_BATCH:    _cfg.mesh_batch = on; [self commitConfigWithNote:on ? @"Mesh Fallback Batching ON (live)" : @"Mesh Fallback Batching OFF (live)"]; break;
+    case TAG_ASYNC_COMPUTE: _cfg.async_compute = on; [self commitConfigWithNote:@"Async Compute Queue saved (applies on next launch)"]; break;
     case TAG_POSTFX_DOF:    _cfg.postfx_dof = on; [self commitConfigWithNote:@"Depth of Field saved (applies on next launch)"]; break;
     case TAG_POSTFX_VIG:    _cfg.postfx_vignette = on; [self commitConfigWithNote:@"Vignette saved (applies on next launch)"]; break;
     case TAG_POSTFX_EDGES:  _cfg.postfx_dark_edges = on; [self commitConfigWithNote:@"Dark Edges saved (applies on next launch)"]; break;
@@ -1002,11 +1005,12 @@ static CalvadosControlCenter *g_cc = nil;
         // ---- TAB 3: RAY TRACING & SHADERS ----
         y = [self addSectionHeader:doc y:y title:@"Ray Tracing, Shaders & GPU Memory" sub:@"Hardware DXR ray-query bypass, mesh-fallback batching, mip drop, VRAM cap, and shader strips."];
 
-        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 210));
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 240));
         CGFloat cy = 12;
         cy = [self addToggleRow:c1 y:cy title:@"Live Hardware Ray Queries (Uncheck to bypass with empty TLAS)" on:_cfg.rt_live_trace tag:TAG_RT_LIVE live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Build RT Acceleration Structures at Startup (CALVADOS_RT)" on:_cfg.rt_bvh_startup tag:TAG_RT_BVH live:NO];
         cy = [self addToggleRow:c1 y:cy title:@"Mesh Fallback Render-Pass Batching (LARP_MESH_BATCH)" on:_cfg.mesh_batch tag:TAG_MESH_BATCH live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Async Compute Queue (LARP_ASYNC_COMPUTE)" on:_cfg.async_compute tag:TAG_ASYNC_COMPUTE live:NO];
         cy = [self addPopupRow:c1 y:cy title:@"Texture Mip Drop Level" items:@[@"0 — Full Resolution", @"1 — Drop 1 Mip (High)", @"2 — Drop 2 Mips (Medium)", @"3 — Drop 3 Mips (Low)", @"4 — Drop 4 Mips (Ultra Low)"] sel:_cfg.texture_mip_drop tag:TAG_MIP_DROP live:YES];
         NSInteger vIdx = 0;
         for (int i = 0; i < kVramCount; i++) if (_cfg.vram_budget_gb == kVramValues[i]) { vIdx = i; break; }
@@ -1015,7 +1019,7 @@ static CalvadosControlCenter *g_cc = nil;
         [c1 addSubview:meshLbl];
         _valLabels[@9003] = meshLbl;
         [doc addSubview:c1];
-        y += 224;
+        y += 254;
 
         NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 178));
         cy = 10;

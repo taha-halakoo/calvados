@@ -31,6 +31,7 @@ pub struct CSettings {
     pub rt_live_trace: i32,
     pub rt_bvh_startup: i32,
     pub mesh_batch: i32,
+    pub async_compute: i32,
     pub texture_mip_drop: u32,
     pub vram_budget_gb: u32,
     pub postfx_dof: i32,
@@ -120,6 +121,7 @@ fn to_c(s: &Settings) -> CSettings {
         rt_live_trace: i32::from(s.rt_live_trace),
         rt_bvh_startup: i32::from(s.rt_bvh_startup),
         mesh_batch: i32::from(s.mesh_batch),
+        async_compute: i32::from(s.async_compute),
         texture_mip_drop: s.texture_mip_drop,
         vram_budget_gb: s.vram_budget_gb,
         postfx_dof: i32::from(s.postfx_dof),
@@ -201,6 +203,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.rt_live_trace = c.rt_live_trace != 0;
         s.rt_bvh_startup = c.rt_bvh_startup != 0;
         s.mesh_batch = c.mesh_batch != 0;
+        s.async_compute = c.async_compute != 0;
         s.texture_mip_drop = c.texture_mip_drop.min(4);
         s.vram_budget_gb = c.vram_budget_gb.min(32);
         s.postfx_dof = c.postfx_dof != 0;

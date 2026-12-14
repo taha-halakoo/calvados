@@ -12756,9 +12756,10 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
+        let aligned = size.next_multiple_of(16);
         let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
+        let buffer = self.indirect_scratch(at.checked_add(aligned)?)?;
+        self.deferred().indirect_used = at + aligned;
         Some((buffer, at))
     }
 

@@ -634,9 +634,14 @@ impl Guard {
         let bad_mark = self.dir.join("aborts").join(format!("{hex}.txt"));
         let answer = if ok_mark.exists() {
             Some(true)
-        } else if bad_mark.exists() {
+        } else if bad_mark.exists() && !is_stale_sigkill_mark(&bad_mark) {
             Some(false)
         } else {
+            if bad_mark.exists() {
+                // Stale `SIGKILL` mark (OS jetsam / parent kill, never a D3DMetal abort):
+                // remove it so the valid pipeline is checked cleanly instead of dropped forever.
+                let _ = std::fs::remove_file(&bad_mark);
+            }
             self.ask(&m, p, &ok_mark, &bad_mark, &hex)
         };
         match answer {
@@ -649,52 +654,81 @@ impl Guard {
     }
 
     fn ask(&self, m: &[u8], p: &Pack, ok_mark: &Path, bad_mark: &Path, hex: &str) -> Option<bool> {
-        let mut h = self.take()?;
-        let log_start = std::fs::metadata(&h.log).map_or(0, |m| m.len());
-        let sent = h
-            .stdin
-            .write_all(&(m.len() as u32).to_le_bytes())
-            .and_then(|()| h.stdin.write_all(m))
-            .and_then(|()| h.stdin.flush());
-        let mut byte = [0u8; 1];
-        let got = sent.is_ok()
-            && ready(&h.stdout, TIMEOUT_MS) == Ready::Yes
-            && h.stdout.read_exact(&mut byte).is_ok()
-            && matches!(byte[0], MADE | REFUSED);
-        if got {
-            let added = read_from(&h.log, log_start);
-            self.give_back(h);
-            let _ = std::fs::File::create(ok_mark);
-            if let Some(why) = rejection(&added) {
-                self.keep_rejected(m, p, hex, why, &added);
+        // Retry once if the helper died from external SIGKILL (OS jetsam / parent termination)
+        // so transient kills never permanently poison valid pipelines in `aborts/`.
+        for attempt in 0..2 {
+            let mut h = self.take()?;
+            let log_start = std::fs::metadata(&h.log).map_or(0, |m| m.len());
+            let sent = h
+                .stdin
+                .write_all(&(m.len() as u32).to_le_bytes())
+                .and_then(|()| h.stdin.write_all(m))
+                .and_then(|()| h.stdin.flush());
+            let mut byte = [0u8; 1];
+            let got = sent.is_ok()
+                && ready(&h.stdout, TIMEOUT_MS) == Ready::Yes
+                && h.stdout.read_exact(&mut byte).is_ok()
+                && matches!(byte[0], MADE | REFUSED);
+            if got {
+                let added = read_from(&h.log, log_start);
+                self.give_back(h);
+                let _ = std::fs::File::create(ok_mark);
+                if let Some(why) = rejection(&added) {
+                    self.keep_rejected(m, p, hex, why, &added);
+                }
+                return Some(true);
             }
-            return Some(true);
-        }
-        if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
-            let _ = h.child.kill();
-            let _ = h.child.wait();
+            if sent.is_ok() && ready(&h.stdout, 0) == Ready::No {
+                let _ = h.child.kill();
+                let _ = h.child.wait();
+                self.free(h.slot);
+                eprintln!("calvados: convert check: a pipeline took over {} s to make; passed unchecked", TIMEOUT_MS / 1000);
+                return None;
+            }
+            let exit = h.child.wait().ok();
+            let sigkill = exit.as_ref().is_some_and(is_sigkill);
+            let status = exit.map(|s| format!("{s}")).unwrap_or_default();
+            let log = std::fs::read_to_string(&h.log).unwrap_or_default();
+            let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+            let message = lines.iter().rev().find(|l| l.contains("Fatal")).or(lines.last()).map_or("", |l| l.trim()).to_owned();
+            // Only now: a new helper in this slot starts its log afresh.
             self.free(h.slot);
-            eprintln!("calvados: convert check: a pipeline took over {} s to make; passed unchecked", TIMEOUT_MS / 1000);
-            return None;
+            if sigkill {
+                if attempt == 0 {
+                    eprintln!("calvados: convert check: helper killed by SIGKILL; retrying pipeline in a fresh helper");
+                    continue;
+                }
+                eprintln!("calvados: convert check: helper killed by SIGKILL twice; passing pipeline unchecked without blacklisting");
+                return None;
+            }
+            // The helper crashed on this pipeline (SIGABRT/SIGSEGV/etc.): D3DMetal aborts making it.
+            // The whole pipeline as the helper read it (`calvados --convert-check <D3DMetal>
+            // < <hash>.msg` makes it again, root signature and all).
+            save_pipeline(&self.dir.join("aborts"), hex, m, p);
+            let _ = std::fs::write(bad_mark, format!("{status}\n{message}\n"));
+            eprintln!(
+                "calvados: D3DMetal aborts making a pipeline ({message}); it is refused instead of the process ending. \
+                 Its shaders: {}/{hex}-*.dxil",
+                self.dir.join("aborts").display()
+            );
+            return Some(false);
         }
-        // The helper ended on this pipeline: D3DMetal aborts making it.
-        let status = h.child.wait().map(|s| format!("{s}")).unwrap_or_default();
-        let log = std::fs::read_to_string(&h.log).unwrap_or_default();
-        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
-        let message = lines.iter().rev().find(|l| l.contains("Fatal")).or(lines.last()).map_or("", |l| l.trim()).to_owned();
-        // Only now: a new helper in this slot starts its log afresh.
-        self.free(h.slot);
-        // The whole pipeline as the helper read it (`calvados --convert-check <D3DMetal>
-        // < <hash>.msg` makes it again, root signature and all).
-        save_pipeline(&self.dir.join("aborts"), hex, m, p);
-        let _ = std::fs::write(bad_mark, format!("{status}\n{message}\n"));
-        eprintln!(
-            "calvados: D3DMetal aborts making a pipeline ({message}); it is refused instead of the process ending. \
-             Its shaders: {}/{hex}-*.dxil",
-            self.dir.join("aborts").display()
-        );
-        Some(false)
+        None
     }
+}
+
+fn is_sigkill(status: &std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(libc::SIGKILL)
+}
+
+/// True when a cached `aborts/<hex>.txt` mark only recorded an external `SIGKILL`
+/// (signal 9 from OS jetsam or parent shutdown) rather than a real D3DMetal crash.
+fn is_stale_sigkill_mark(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| {
+        let first = s.lines().next().unwrap_or("").trim();
+        first.contains("signal: 9") || first.contains("SIGKILL")
+    })
 }
 
 /// The pipeline of message `m` in folder `dir`: `<hex>.msg` (framed: `calvados
@@ -1133,4 +1167,22 @@ pub fn self_test(files: &[String]) -> i32 {
     }
     println!("CONVERT CHECK TEST: the process survived");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_sigkill_mark_detection_ignores_real_aborts() {
+        let dir = std::env::temp_dir().join(format!("calvados_cc_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sigkill = dir.join("killed.txt");
+        let sigabrt = dir.join("aborted.txt");
+        std::fs::write(&sigkill, "signal: 9 (SIGKILL)\n\n").unwrap();
+        std::fs::write(&sigabrt, "signal: 6 (SIGABRT)\nFatal error\n").unwrap();
+        assert!(is_stale_sigkill_mark(&sigkill));
+        assert!(!is_stale_sigkill_mark(&sigabrt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

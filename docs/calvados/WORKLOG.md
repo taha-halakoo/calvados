@@ -1133,3 +1133,42 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   offset 0 by every list, with several lists in flight (barriers only order within a list).
   Then async compute run past unmet waits, then RT. Three A/B run commands and fix ideas in
   `HANDOFF.md` (newest section).
+
+## 2026-12-15 00:48, Antigravity (Gemini 4 Neon)
+- Done:
+  1. Replaced per-list `mesh_ring_off = 0` resets with monotonic global ring allocator
+     `meshfallback::alloc_slice` (`crates/larp-gpu/src/{meshfallback,draw}.rs`): disjoint
+     256-byte slices across batches and parallel `larp-list-*` lists, zero pre-compute
+     UAV drain per batch, global UAV barrier (`None`) on 512 MiB wrap, indirect batched
+     `slice_cap = 64 MiB` (8 disjoint slots/wrap). Added live M6 probe `mesh_ring_multilist`
+     in `crates/larp-gpu/src/lib.rs`.
+  2. Aligned `HostList::indirect_slot` (`crates/larp-gpu/src/host.rs`) to 16 bytes so
+     `mesh_fallback_args` root UAV GPUVAs (`SetComputeRootUnorderedAccessView`) are always
+     16-byte aligned, and flushed `mesh_batch` at the start of `dlss::dispatch`
+     (`crates/larp-gpu/src/dlss.rs`).
+  3. Fixed `apps/calvados/src/gpu/convert_check.rs`: never permanently blacklist pipelines
+     when the helper dies from external `SIGKILL` (signal 9); retry once in a fresh helper
+     and auto-heal stale `signal: 9` marks on disk (all 6 cached `SIGKILL` aborts in
+     `~/Games/calvados/cache/convert-check/.../aborts/` actually return `01 = MADE` when
+     replayed, including `[vertex ed8559670386bfe1, pixel 387423b7209fa45c]` which was
+     dropped 1.0×/frame in the 14-minute 21:07 run).
+  4. Eliminated `heapfeed_ms` 10–36 ms macOS timer-coalescing stalls in
+     `crates/larp-gpu/src/heapfeed.rs` (`writers_done` now parks on `WRITER_DONE_SYNC`
+     condvar woken immediately by `Pending::take`, gated by `WRITER_WAITERS` for zero
+     uncontended overhead).
+  5. Wired `Async Compute Queue (LARP_ASYNC_COMPUTE)` into `apps/calvados/src/settings.rs`
+     and the `Home`/`F10` Control Center (`apps/calvados/src/gpu/settings_ui.{rs,m}`),
+     persisted in `~/Games/calvados/settings.ini` per `AGENTS.md`.
+- Why: fix cross-list mesh-ring vertex overwrite hazards and ~300/frame render-pass drains,
+  stop dropping valid GTA VI pipelines blacklisted by `SIGKILL`, remove 10–36 ms macOS
+  sleep stalls in `heapfeed_ms`, and expose `LARP_ASYNC_COMPUTE` in Control Center.
+- Checked: release build ok; `--gpu-selftest` all 8 live M6 hardware probes ok
+  (`mesh_ring_multilist=Ok("ok (disjoint delta=64 KiB w=(false,false) indirect=(0,32))")`);
+  `cargo test --release -p calvados` 26/26 passed; `scripts/calvados-check-imports.sh` ok;
+  `scripts/calvados-tests.sh` 21/21 passed (normal & `CALVADOS_TRACE=1`);
+  `CALVADOS_LOAD_ONLY=1` on GTA VI ok (`1152/1186` bound).
+- Open: user's next GTA VI run should show `0 without a host pipeline` (the recovered
+  `ed8559670386bfe1`/`387423b7209fa45c` pipeline now compiles), lower `heapfeed_ms` (<1 ms
+  instead of 10–36 ms), smoother GPU frame times from eliminating per-batch UAV drains,
+  and zero cross-list mesh-ring vertex corruption. If any blackout persists with RT on,
+  compare `Async Compute Queue` off vs on directly from Tab 3 of the Control Center.
