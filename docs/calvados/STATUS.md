@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (02:10), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix `vertex_basis` sliver-triangle NaN blotches & 64-bit image atomic lowering on macOS; fix AppKit layer-hosting/stretching & full multi-monitor/aspect support; wire live display/scaling/hitch controls into Control Center | `crates/larp-shader/src/emit/lower.rs`, `crates/larp-gpu/src/{host,descriptor/host,lib}.rs`, `apps/calvados/src/{gpu/{appkit.m,mod.rs,settings_ui.{rs,m}},hooks/{ultrawide,upscaler}.rs,settings.rs}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
