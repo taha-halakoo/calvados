@@ -1034,3 +1034,34 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: imports ok.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, all hooks verified.
 - Expected in next GTA VI run: mouse never gets stuck unfocused (click inside canvas to aim, `Cmd+Tab`/`Esc`/`F6` frees immediately), `R32G32B32 typed buffer SRV: expanding 12-byte elements to R32G32B32A32` logged (zero D3DMetal `R32G32B32` warnings, `sharpening` scratch target now `format=10` RGBA16F), `mesh fallback: batched render passes` showing multi-draw batches and sharp drops in `gpu_wait_ms` and `thin_wait_ms`.
+
+## 2026-12-14 (12:20), Antigravity (Gemini 4 Neon): fix visual streaks/meshbatch/R32G32B32, Rosetta JIT crash, and input latency
+- **Context (user's 04:13–04:22 GTA VI run on `51f93fe`):**
+  - `LARP_MESH_BATCH` lifted real FPS from **5.2 → 13.0 FPS** (`gpu_wait_ms` 115 → 32.8 ms, `thin_wait_ms` 60 → 10 ms, 0.2–0.3 MB/frame copies, 0 dropped draws, clean audio), confirming the batching direction.
+  - Three blocking problems remained: horizontal corrupted streaks on left-side world geometry (new regression in `51f93fe`), Rosetta 2 fatal `assertion failed [found_x86_offset]: no instruction entry found for jit breakpoint (TranslationCacheJit.cpp:197 handle_jit_breakpoint)` (killed both 04:07 and 04:22 runs), and severe input/action latency.
+- **Live M6 + D3DMetal hardware verification (`crates/larp-gpu/src/lib.rs`, `dlss.rs`):**
+  - Added 5 live GPU readback probes to `--gpu-selftest`:
+    - `RayQuery` triangle hit/miss against BLAS+TLAS: `Ok([1.0, 1.0, 0.125, 0.125, 0.0])`
+    - `R32_UINT -> staging -> R9G9B9E5` alias copy: `Ok([1.0, 0.5, 0.25, 1.0])`
+    - `mesh_ring_uav` non-zero 64 MiB GPUVA offset + single resource-scoped UAV barrier Compute → Graphics: `Ok([[1.0, 0.25, 0.5, 1.0], [0.25, 0.75, 1.0, 1.0]])`
+    - `CreateReservedResource` + `UpdateTileMappings` non-contiguous tiles: `Ok(([0x11111111..], [0x55555555..]))`
+    - `MTLFXTemporalScaler` pixel readback on both `RGBA16F` (`px=[0.800,0.400,0.200,1.000]`) and native `R9G9B9E5_SHAREDEXP` (`raw=0x79999999, rgb=[0.799,0.398,0.199]`).
+  - Also verified all 102 unique `shader-replace` DXILs convert cleanly via `libmetalirconverter`.
+- **Visual corruption & geometry fixes (`crates/larp-gpu/src/draw.rs`, `descriptor/host.rs`, `resource.rs`):**
+  - Fixed 4 `flush_mesh_batch` bugs in `draw.rs`: moved `IASetPrimitiveTopology(4)` after `prepare_for()` so `flush_replay` never clobbers `TRIANGLELIST`; unconditionally reset `s.built.made = false` & `s.built.prior = false` for every batched draw and restore; reset `mesh_ring_buf = None` & `mesh_ring_dirty = true` in `State::replay` after list cuts; raised batched `indirect_mesh_fallback` `slice_cap` from `64 MiB` → `128 MiB`.
+  - Fixed 2 `expand_rgb32_typed_srv` bugs in `descriptor/host.rs`: gated CPU expansion on `!shadow.owned()` so GPU-written `R32G32B32` buffers are never overwritten with stale/zero CPU memory; replaced the wrapping 32 MiB ring (which overwrote live cached descriptors in `stage.rs`) with an immutable FNV-64 content-hashed cache of committed upload buffers (2,048 FIFO entries).
+  - Reverted `macos_force_rgba16f` in `resource.rs` now that `SR67` proved native `R9G9B9E5` MetalFX output works bit-exact (avoids `stands_in`/`same_shape` copy skips and halves target memory bandwidth).
+- **Rosetta `handle_jit_breakpoint` crash fix (`apps/calvados/src/console_insn.rs`, `patch.rs`, `main.rs`):**
+  - Added `console_insn::prepatch(exe)` scanning executable sections before title entry (verified on GTA VI: `6 CLZERO loop(s), 8 CLWB/CLFLUSHOPT, 4 MONITORX/MWAITX`), plus `patch::seal(exe)` flushing icache, restoring exact PE section protections via `image::protect(&exe.m)`, and sealing all `NEAR` trampoline chunks to `PROT_READ | PROT_EXEC`. Removed all runtime `mprotect(RWX)` live code patching from `console_insn::emulate`.
+- **Input latency & display pacing (`apps/calvados/src/gpu/appkit.m`, `hooks/upscaler.rs`, `hooks/mouselook.rs`, `AGENTS.md`):**
+  - Set `CAMetalLayer.maximumDrawableCount = 2` and `displaySyncEnabled = NO` (unless `LARP_VSYNC=1`).
+  - Defaulted `CALVADOS_FRAME_GEN=0` (off) to remove +80–155 ms of FG pacer lag and save 1.5–5 ms/frame GPU time (`CALVADOS_FRAME_GEN=1` remains opt-in).
+  - Raised `mouselook.rs` `STALE_US` from `100 ms` → `500 ms` so slow frames never discard mouse deltas.
+- **Checked:**
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok.
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline`: 22 passed, 0 failed, 1 ignored.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: passed (RT build ok; `RayQuery=Ok([1.0, 1.0, 0.125, 0.125, 0.0])`; `R32->R9_alias=Ok([1.0, 0.5, 0.25, 1.0])`; `mesh_ring_uav=Ok([[1.0, 0.25, 0.5, 1.0], [0.25, 0.75, 1.0, 1.0]])`; `sparse_buf=Ok([0x11111111..], [0x55555555..])`; `R9G9B9E5_UAV=Ok(0x81010100)`; `R32G32B32_SRV=Ok([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])`; MetalFX `SR=Ok([0.800,0.400,0.200,1.000])`, `SR67=Ok(rgb=[0.799,0.398,0.199])`, `FG=Ok(2 frames)`).
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21 passed, 0 failed each (including `cacheflush` & `consoleinsn` with static pre-patch + RX seal).
+  - `scripts/calvados-check-imports.sh`: imports ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, `console_insn: pre-patched 6 CLZERO loop(s), 8 CLWB/CLFLUSHOPT, 4 MONITORX/MWAITX before entry`, all sections sealed via `image::protect`.
+- **Open / next run:** User runs GTA VI into the world to confirm: (1) zero horizontal streaks/shredded geometry and proper lighting, (2) zero Rosetta `TranslationCacheJit.cpp:197` crashes (`console_insn: pre-patched 6 CLZERO loop(s), 8 CLWB/CLFLUSHOPT, 4 MONITORX/MWAITX before entry` at startup), (3) dramatically lower input latency (`maximumDrawableCount=2`, `displaySyncEnabled=NO`, FG off by default) and higher real FPS (`R9G9B9E5` native 4 B/px + no FG overhead). Also check `last-run.log` for any `R32G32B32 typed buffer SRV on GPU-owned buffer` warning or remaining lighting/darkness issues.

@@ -2,17 +2,117 @@
 //! as larp's `console_insn` does on PCs without them: `clwb`, `clzero`, `monitorx`,
 //! `mwaitx`, `rdpru`, `rdpid`, and SSE4a's `extrq`/`insertq`.
 //!
-//! Where the instruction can go, it goes for good the first time it traps, so the code
-//! runs at full speed after: `clwb` (memory is coherent here) and `monitorx` become no-ops,
-//! `mwaitx` a `pause`, and the title's `clzero` loop over a range (`clzero; add rax, 64;
-//! cmp rax, rN; jb top`, all through every frame) a call to a stub that zeroes the range
-//! with `rep stosq` and leaves `rax` and the flags as the loop would. The others give a
-//! value and are done on the thread's saved state each time.
+//! Under Rosetta 2, mutating executable code pages at runtime while multiple threads run
+//! triggers `TranslationCacheJit.cpp:197 handle_jit_breakpoint`. Therefore [`prepatch`]
+//! statically rewrites all 12-byte `clzero` loops and known `clwb` sites *before* title
+//! entry (and [`crate::patch::seal`] restores `PROT_READ | PROT_EXEC`), while any
+//! remaining runtime `SIGILL` in [`emulate`] is handled purely on the thread's saved
+//! register state without modifying live code pages.
 
 use std::sync::Mutex;
 
 type Thread = libc::__darwin_x86_thread_state64;
 type Float = libc::__darwin_x86_float_state64;
+
+/// Pre-patches all exact 12-byte `CLZERO` loops, `CLWB`/`CLFLUSHOPT`, `MONITORX`, and
+/// `MWAITX` instructions in the title's executable sections *before* any title code runs so
+/// Rosetta 2 never encounters runtime self-modifying code.
+pub fn prepatch(exe: &crate::modules::Module) {
+    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    let mut clzero_patched = 0usize;
+    let mut clwb_patched = 0usize;
+    let mut wait_patched = 0usize;
+
+    for s in &exe.m.info.sections {
+        if s.characteristics & SCN_MEM_EXECUTE == 0 {
+            continue;
+        }
+        let sec_start = exe.m.at(s.rva);
+        let sec_len = (s.virtual_size as usize).min(exe.m.size.saturating_sub(s.rva as usize));
+        if sec_len < 3 {
+            continue;
+        }
+        // SAFETY: mapped executable section of `exe`, single-threaded before title entry.
+        let bytes = unsafe { std::slice::from_raw_parts(sec_start as *const u8, sec_len) };
+
+        let mut i = 0usize;
+        while i < sec_len {
+            // 1. Exact 12-byte CLZERO loop:
+            //    clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, rN (48/4C 39 /r); jb -12 (72 F4)
+            if i + 12 <= sec_len
+                && bytes[i] == 0x0f
+                && bytes[i + 1] == 0x01
+                && bytes[i + 2] == 0xfc
+                && bytes[i + 3..i + 7] == [0x48, 0x83, 0xc0, 0x40]
+                && bytes[i + 7] & 0xfb == 0x48
+                && bytes[i + 8] == 0x39
+                && bytes[i + 9] >> 6 == 3
+                && bytes[i + 9] & 7 == 0
+                && bytes[i + 10] == 0x72
+                && bytes[i + 11] as i8 == -12
+            {
+                let limit = bytes[i + 9] >> 3 & 7 | (bytes[i + 7] & 4) << 1;
+                if limit != 0 {
+                    let rip = sec_start + i;
+                    if let Ok(stub) = clzero_stub(rip, [bytes[i + 7], bytes[i + 8], bytes[i + 9]], limit) {
+                        let rel = (stub as i64 - (rip as i64 + 5)) as i32;
+                        let mut call = [0x90u8; 12];
+                        call[0] = 0xe8;
+                        call[1..5].copy_from_slice(&rel.to_le_bytes());
+                        // SAFETY: mapped `.text` before any title thread runs.
+                        unsafe { crate::patch::write_pre_entry(rip, &call) };
+                        clzero_patched += 1;
+                        i += 12;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. MONITORX (0F 01 FA) -> 3-byte NOP; MWAITX (0F 01 FB) -> PAUSE + NOP.
+            if i + 3 <= sec_len && bytes[i] == 0x0f && bytes[i + 1] == 0x01 {
+                if bytes[i + 2] == 0xfa {
+                    // SAFETY: mapped `.text` before entry.
+                    unsafe { crate::patch::write_pre_entry(sec_start + i, &[0x0f, 0x1f, 0x00]) };
+                    wait_patched += 1;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i + 2] == 0xfb {
+                    // SAFETY: mapped `.text` before entry.
+                    unsafe { crate::patch::write_pre_entry(sec_start + i, &[0xf3, 0x90, 0x90]) };
+                    wait_patched += 1;
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // 3. CLWB (`66 [REX] 0F AE /6`) and CLFLUSHOPT (`66 [REX] 0F AE /7`) with memory operand.
+            if bytes[i] == 0x66 && i + 4 <= sec_len {
+                let mut probe = [0u8; 16];
+                let avail = (sec_len - i).min(16);
+                probe[..avail].copy_from_slice(&bytes[i..i + avail]);
+                if let Some(len) = writeback_len(&probe)
+                    && len <= avail
+                {
+                    let nops = vec![0x90u8; len];
+                    // SAFETY: verified CLWB/CLFLUSHOPT instruction in `.text` before entry.
+                    unsafe { crate::patch::write_pre_entry(sec_start + i, &nops) };
+                    clwb_patched += 1;
+                    i += len;
+                    continue;
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    if clzero_patched > 0 || clwb_patched > 0 || wait_patched > 0 {
+        eprintln!(
+            "calvados: console_insn: pre-patched {clzero_patched} CLZERO loop(s), {clwb_patched} CLWB/CLFLUSHOPT, {wait_patched} MONITORX/MWAITX before entry"
+        );
+    }
+}
 
 /// Does the instruction at the thread's `rip` in the title's code, if it is one of the
 /// console's; true when the thread may go on.
@@ -96,39 +196,25 @@ fn writeback_len(code: &[u8; 16]) -> Option<usize> {
     Some(i + disp)
 }
 
-/// Instructions changed already (their addresses), and how many were said.
-static CHANGED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Instructions emulated at runtime (their addresses), logged once for the first few.
+static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Writes `with` (no-ops when empty) over the `len` bytes at `rip` once, says so for the
-/// first few, and resumes after them.
-fn once(rip: usize, len: usize, with: &[u8], name: &str, now: &str, ss: &mut Thread) -> bool {
-    let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
-    if !changed.contains(&rip) {
-        let mut code = vec![0x90u8; len];
-        code[..with.len()].copy_from_slice(with);
-        write_code(rip, &code);
-        changed.push(rip);
-        if changed.len() <= 12 {
-            eprintln!("calvados: {name} at {} made {now}", crate::modules::describe(rip));
+/// Emulates a no-op / hint console instruction purely on `ss` without modifying live code
+/// pages (avoiding Rosetta 2 `TranslationCacheJit.cpp:197 handle_jit_breakpoint` crashes).
+fn once(rip: usize, len: usize, _with: &[u8], name: &str, now: &str, ss: &mut Thread) -> bool {
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&rip) {
+        seen.push(rip);
+        if seen.len() <= 12 {
+            eprintln!("calvados: {name} at {} emulated as {now} (no live code write)", crate::modules::describe(rip));
         }
     }
     ss.__rip += len as u64;
     true
 }
 
-/// Writes code over the title's, leaving its pages writable and executable.
-fn write_code(at: usize, code: &[u8]) {
-    let page = at & !0xfff;
-    let pages = (at + code.len() - page).next_multiple_of(0x1000);
-    // SAFETY: the title's own code pages; Rosetta translates the changed code again.
-    unsafe {
-        libc::mprotect(page as *mut libc::c_void, pages, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
-        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-    }
-}
-
-/// `clzero`: the title's loop over a range becomes a call to a stub doing it whole; a
-/// `clzero` alone zeroes its line.
+/// `clzero`: any loop not caught by [`prepatch`] is emulated across the full range on `ss`
+/// without modifying live `.text` pages; a standalone `clzero` zeroes its 64-byte line.
 fn clzero(rip: usize, code: &[u8; 16], ss: &mut Thread) -> bool {
     // clzero; add rax, 0x40 (48 83 C0 40); cmp rax, rN (REX.W[+R] 39 /r, rm rax); jb top.
     let looped = code[3..7] == [0x48, 0x83, 0xc0, 0x40]
@@ -141,33 +227,25 @@ fn clzero(rip: usize, code: &[u8; 16], ss: &mut Thread) -> bool {
     if looped {
         let limit = code[9] >> 3 & 7 | (code[7] & 4) << 1;
         if limit != 0 {
-            if let Ok(stub) = clzero_stub(rip, [code[7], code[8], code[9]], limit) {
-                let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
-                if !changed.contains(&rip) {
-                    let rel = (stub as i64 - (rip as i64 + 5)) as i32;
-                    let mut call = [0x90u8; 12];
-                    call[0] = 0xe8;
-                    call[1..5].copy_from_slice(&rel.to_le_bytes());
-                    write_code(rip, &call);
-                    changed.push(rip);
-                    if changed.len() <= 12 {
-                        eprintln!(
-                            "calvados: CLZERO loop at {} made a call to a zeroing stub",
-                            crate::modules::describe(rip)
-                        );
-                    }
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&rip) {
+                seen.push(rip);
+                if seen.len() <= 12 {
+                    eprintln!(
+                        "calvados: CLZERO loop at {} emulated in-place (no live code write)",
+                        crate::modules::describe(rip)
+                    );
                 }
-                drop(changed);
-                // This time, the loop is done here, as the stub will do it.
-                let (start, end) = (ss.__rax, *gpr(ss, limit));
-                let lines = if start < end { (end - start).div_ceil(64) } else { 1 };
-                // SAFETY: the lines the title's loop zeroes, its own memory.
-                unsafe { std::ptr::write_bytes((start & !63) as *mut u8, 0, (lines * 64) as usize) };
-                ss.__rax = start + lines * 64;
-                set_cmp_flags(ss, ss.__rax, end);
-                ss.__rip += 12;
-                return true;
             }
+            drop(seen);
+            let (start, end) = (ss.__rax, *gpr(ss, limit));
+            let lines = if start < end { (end - start).div_ceil(64) } else { 1 };
+            // SAFETY: the lines the title's loop zeroes, its own memory.
+            unsafe { std::ptr::write_bytes((start & !63) as *mut u8, 0, (lines * 64) as usize) };
+            ss.__rax = start + lines * 64;
+            set_cmp_flags(ss, ss.__rax, end);
+            ss.__rip += 12;
+            return true;
         }
     }
     // SAFETY: the line at rax the title zeroes, its own memory.

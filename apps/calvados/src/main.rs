@@ -121,8 +121,12 @@ fn main() -> Result<()> {
     );
     progress::stage(progress::LOADED);
     gpu_caches();
-    // larp's title hooks for a known build, before any title code runs.
+    // larp's title hooks and static Zen-2 console-instruction pre-patches, before any title code
+    // runs; then seal all patched `.text` and trampoline pages back to `PROT_READ | PROT_EXEC`
+    // so Rosetta 2 never tracks them as self-modifying code.
     hooks::install(&path, exe);
+    console_insn::prepatch(exe);
+    patch::seal(exe);
     if std::env::var_os("CALVADOS_LIST_STUBS").is_some() {
         for n in stubs::names() {
             eprintln!("    stub  {n}");

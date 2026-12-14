@@ -305,12 +305,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             };
             let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            // On macOS/D3DMetal, CheckFeatureSupport reports RT+UAV for R9G9B9E5 (67),
-            // but Apple's MTLFXTemporalScaler does not list RGB9E5Float as a supported
-            // output format (it requires RGBA16Float / RG11B10Float / RGBA8 / RGB10A2).
-            // Substitute R16G16B16A16_FLOAT (10) just like Windows NVIDIA/AMD hosts.
-            let macos_force_rgba16f = cfg!(target_os = "macos") && f == 67;
-            let refused = macos_force_rgba16f || asked.is_err() || support.Support1.0 & both != both;
+            let refused = asked.is_err() || support.Support1.0 & both != both;
             if refused {
                 tracing::debug!(
                     format = f,

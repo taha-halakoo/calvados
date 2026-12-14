@@ -3534,7 +3534,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mesh_batch.clear();
         self.mesh_ring_off = 0;
-        self.mesh_ring_dirty = false;
+        self.mesh_ring_buf = None;
+        self.mesh_ring_dirty = true;
         self.mesh_roots_stale = false;
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
@@ -5978,12 +5979,6 @@ impl State {
         let saved_mesh_out = self.mesh_out;
         let was_topology = self.host_topology;
 
-        if was_topology != Some(4) {
-            // SAFETY: an open list.
-            unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
-            self.host_topology = Some(4);
-        }
-
         for item in batch {
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
@@ -5995,25 +5990,33 @@ impl State {
                 self.table_slots[0].resize_with(item.tables.len(), SlotTable::default);
             }
             for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(item.tables.iter().copied()) {
-                if s.table != tbl || s.described != desc {
-                    s.table = tbl;
-                    s.described = desc;
-                    s.built.made = false;
-                }
+                s.table = tbl;
+                s.described = desc;
+                // Always rebuild transient/descriptor lists for each batched draw; never reuse
+                // another draw's `built` or `prior` even when two draws share a table address.
+                s.built.made = false;
+                s.built.prior = false;
                 s.used = true;
             }
             for s in self.table_slots[0].iter_mut().skip(item.tables.len()) {
-                if s.table != 0 || s.described != Described::None {
-                    s.table = 0;
-                    s.described = Described::None;
-                    s.built.made = false;
-                }
+                s.table = 0;
+                s.described = Described::None;
+                s.built.made = false;
+                s.built.prior = false;
             }
+            // Prepare BEFORE setting TRIANGLELIST topology: `prepare_for` may run
+            // `flush_replay`, which replays `self.topology` and would clobber an earlier
+            // `IASetPrimitiveTopology(4)`.
             let ran = self.prepare_for(list, false, true);
             if !ran {
                 #[cfg(target_os = "macos")]
                 said_once("mesh fallback: batched draw half did not prepare".into());
                 continue;
+            }
+            if self.host_topology != Some(4) {
+                // SAFETY: an open list.
+                unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+                self.host_topology = Some(4);
             }
             list.note_gpu_work();
             list.bump_indirect_epoch();
@@ -6041,13 +6044,18 @@ impl State {
         self.quad_classed = None;
         self.mesh_out = saved_mesh_out;
         for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(saved_tables.iter().copied()) {
-            if s.table != tbl || s.described != desc {
-                s.table = tbl;
-                s.described = desc;
-                s.built.made = false;
-            }
+            s.table = tbl;
+            s.described = desc;
+            s.built.made = false;
+            s.built.prior = false;
         }
-        if was_topology != Some(4) {
+        for s in self.table_slots[0].iter_mut().skip(saved_tables.len()) {
+            s.table = 0;
+            s.described = Described::None;
+            s.built.made = false;
+            s.built.prior = false;
+        }
+        if self.host_topology != was_topology {
             if let Some(t) = was_topology {
                 // SAFETY: an open list.
                 unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(t as i32)) };
@@ -6160,9 +6168,10 @@ impl State {
             self.flush_mesh_batch(list);
         }
         let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
-        // Reserve 64 MiB per batched indirect draw (8 draws per 512 MiB ring, >= 1,500-4,000+
-        // meshlet groups per draw); use 512 MiB when unbatched.
-        let slice_cap = if batchable { 64u64 << 20 } else { 512u64 << 20 };
+        // Reserve 128 MiB per batched indirect draw (4 draws per 512 MiB ring, holding
+        // ~3,000-8,000+ meshlet groups per draw without truncating large interior/world meshes);
+        // use 512 MiB when unbatched.
+        let slice_cap = if batchable { 128u64 << 20 } else { 512u64 << 20 };
         let most = (slice_cap / group_bytes).clamp(1, 65_535) as u32;
         let Some((gpu, buf)) = self.alloc_mesh_slice(list, u64::from(most) * group_bytes) else {
             said_once("mesh fallback: indirect dropped: no output buffer".into());

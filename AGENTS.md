@@ -177,7 +177,7 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_HUD_SCALE=<scale>` | Ultrawide HUD scale multiplier (default `1.0`) |
 | `CALVADOS_RENDER_SCALE=<0.25..1.0\|ultra\|quality\|balanced\|performance\|off>` | Internal render scale before Apple MetalFX Temporal Scaler upscaling (default `0.50`, e.g. `1720x720 -> 3440x1440`; `off` disables upscaler) |
 | `CALVADOS_SHARPEN=<0.0..1.0>` | AMD RCAS sharpening strength after MetalFX upscaling (default `0.35`) |
-| `CALVADOS_FRAME_GEN=0\|1\|off` | 2x frame generation via D3DMetal MetalFX Frame Interpolator or GPU Motion-Vector Frame Gen (default `1`) |
+| `CALVADOS_FRAME_GEN=0\|1\|off` | 2x frame generation via D3DMetal MetalFX Frame Interpolator or GPU Motion-Vector Frame Gen (default `0` for minimum input latency; set `1` to enable 2x FG) |
 | `CALVADOS_MNK=0` | Disable Mouse & Keyboard emulation and 1:1 mouse aiming |
 | `CALVADOS_MNK_BINDINGS=<path>` | Custom `bindings.ini` path (default `~/Games/calvados/bindings.ini`, live-reloaded; `F6` unlocks cursor, `[`/`]` adjusts sensitivity) |
 | `CALVADOS_PROMPTS=auto\|keys\|playstation\|xbox` | In-game Scaleform button prompt style (default `auto`: live-switches between keyboard key caps, DualSense, and Xbox) |

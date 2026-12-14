@@ -17,7 +17,7 @@ const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const DEFAULT_SENS: f32 = 0.0015;
-const STALE_US: u64 = 100_000;
+const STALE_US: u64 = 500_000;
 
 struct AtomicPair(AtomicU64);
 

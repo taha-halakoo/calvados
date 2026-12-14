@@ -1,17 +1,40 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (03:58), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14 (12:20), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini) | Fix in-world blackouts & horizontal streaks, Rosetta JIT breakpoint crash, input latency & FPS | `crates/larp-gpu/`, `apps/calvados/src/console_insn.rs`, `seh.rs`, `gpu/`, `host/gameinput.rs` | 2026-12-14 |
+| *(none)* | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-14 03:58, ready for user's next GTA VI run):**
+**Now (2026-12-14 12:20, ready for user's next GTA VI run):**
+GTA VI's 04:13–04:22 run on `51f93fe` confirmed the `LARP_MESH_BATCH` speedup (**5.2 → 13.0 real FPS**, `gpu_wait_ms` **115 → 32.8 ms**, `thin_wait_ms` **60 → 10 ms**, `0.2–0.3 MB/frame` copies, `0` dropped draws in steady state, clean CoreAudio with only 1 underrun in 9 min), but exposed three critical issues:
+1. Horizontal corrupted streaks/bands on left-side world geometry (new regression in `51f93fe`),
+2. Fatal Rosetta 2 crash `assertion failed [found_x86_offset]: no instruction entry found for jit breakpoint at arm address ... (TranslationCacheJit.cpp:197 handle_jit_breakpoint)` (killed both the 04:07 and 04:22 runs),
+3. Severe input-to-photon action delay (triple-buffered VSync `CAMetalLayer` + 2× FG pacer holding frames at 13 real FPS + 100 ms `STALE_US` dropping mouse deltas on >100 ms frames).
+
+Live M6 + D3DMetal hardware probes added to `--gpu-selftest` proved that `RayQuery` triangle hits, `R32_UINT -> R9G9B9E5` alias copies, `CreateReservedResource` + `UpdateTileMappings` sparse buffers, non-zero GPUVA `mesh_ring_uav` with resource-scoped UAV barriers, and native `R9G9B9E5_SHAREDEXP` (format 67) `MTLFXTemporalScaler` output ALL work bit-exact on Apple M6 + D3DMetal (and all 102 unique `shader-replace` DXILs convert cleanly with `libmetalirconverter`). Root causes fixed and verified:
+1. **Visual streaks / geometry corruption fixes (`crates/larp-gpu/src/draw.rs`, `descriptor/host.rs`, `resource.rs`, `dlss.rs`, `lib.rs`):**
+   - **`flush_mesh_batch` (`draw.rs`):** Fixed four batching bugs introduced in `51f93fe`:
+     - Moved `IASetPrimitiveTopology(4)` *after* `prepare_for()` (which runs `flush_replay` and was clobbering `TRIANGLELIST` back to `self.topology`).
+     - Unconditionally reset `s.built.made = false` and `s.built.prior = false` on every slot when switching batched draws and restoring `saved_tables` (prevents batched draws sharing a transient table address or `from_before` from reusing another draw's descriptors).
+     - Reset `mesh_ring_buf = None` and `mesh_ring_dirty = true` in `State::replay` so a cut command list emits its scoped UAV barrier before reusing offset 0.
+     - Raised batched `indirect_mesh_fallback` `slice_cap` from `64 MiB` → `128 MiB` to avoid truncating large room/world mesh draws.
+   - **`expand_rgb32_typed_srv` (`descriptor/host.rs`):** Gated CPU expansion on `!shadow.owned()` (never overwrites GPU-written `R32G32B32` buffers with stale/zero CPU memory), and replaced the wrapping 32 MiB ring buffer (which overwrote live cached descriptors in `stage.rs` once 32 MiB wrapped) with an immutable FNV-64 content-hashed cache of committed upload buffers (2,048 entries FIFO; old buffers live via COM refcount until released).
+   - **`R9G9B9E5_SHAREDEXP` (`resource.rs`, `dlss.rs`):** Hardware probe `SR67` proved Apple's `MTLFXTemporalScaler` natively outputs bit-exact `R9G9B9E5` pixels (`raw=0x79999999, rgb=[0.799, 0.398, 0.199]` for `[0.8, 0.4, 0.2]`). Reverted `macos_force_rgba16f` so `R9G9B9E5` targets keep native 4-byte layout (halving bandwidth vs RGBA16F and eliminating `stands_in`/`same_shape` copy skips).
+2. **Rosetta `TranslationCacheJit.cpp:197 handle_jit_breakpoint` crash fix (`apps/calvados/src/console_insn.rs`, `patch.rs`, `main.rs`):**
+   - Root cause: `console_insn::write_code` mutated live `.text` pages with `mprotect(RWX)` + `copy_nonoverlapping` at runtime during `SIGILL` while multiple title threads ran, and `patch::writable` / `patch::near` left `.text` and trampoline pages `RWX`.
+   - Fix: `console_insn::prepatch(exe)` statically pre-patches all 6 `CLZERO` 12-byte loops, 8 `CLWB`/`CLFLUSHOPT`, and 4 `MONITORX`/`MWAITX` instructions in `.text` *before* entry; `patch::seal(exe)` flushes icache, restores exact PE section permissions via `image::protect(&exe.m)` (`.text` → `RX`, `.rdata` → `R`, `.data` → `RW`), and seals all `NEAR` trampoline chunks to pure `PROT_READ | PROT_EXEC`; runtime `console_insn::emulate` never mutates live code pages.
+3. **Input latency & display pacing fixes (`apps/calvados/src/gpu/appkit.m`, `hooks/upscaler.rs`, `hooks/mouselook.rs`, `AGENTS.md`):**
+   - Set `CAMetalLayer.maximumDrawableCount = 2` and `displaySyncEnabled = NO` (unless `LARP_VSYNC=1`), removing 1 full queued frame (~77 ms) + macOS VSync stall.
+   - Defaulted `CALVADOS_FRAME_GEN=0` (off) so FG's pacer no longer adds +80–155 ms of input-to-photon lag or 1.5–5 ms/frame GPU cost at low base FPS (`CALVADOS_FRAME_GEN=1` remains opt-in).
+   - Raised `mouselook.rs` `STALE_US` from `100 ms` → `500 ms` so slow frames never drop raw mouse deltas.
+
+**Previous (2026-12-14 03:58, verified in user's 04:13 run — 5.2 → 13.0 real FPS, 3.5× lower GPU wait):**
 GTA VI's 03:13 run ran **872 s in-world with zero crashes**, `0.2 MB/frame` copies, `4.5 ms` prep,
 `0.0 ms` copy-back, `0` dropped draws, ultrawide `3440×1440`, MetalFX Temporal Scaler (`1720×720 → 3440×1440`),
 2× MVFI Frame Gen, and live CoreText keyboard prompts, at ~5.4 real FPS (~10.8 FG FPS) with some world

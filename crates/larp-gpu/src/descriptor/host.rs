@@ -2867,9 +2867,11 @@ fn rgb32_to_rgba32(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 /// D3DMetal has no 96-bit (`R32G32B32`) typed buffer format and silently substitutes `R32G32`
 /// (8 bytes/element, Z=0), corrupting entity bounding boxes (`CS_ShadowTileClassify`) and any
-/// other `Buffer<float3>` / `Buffer<uint3>` loads. Expand CPU-readable `R32G32B32` views into a
-/// persistently mapped `R32G32B32A32` upload ring buffer (`[x, y, z, 0]`, 16 bytes/element) so
-/// every `.xyz` load is bit-exact and immune to 12-byte element-grid misalignment.
+/// other `Buffer<float3>` / `Buffer<uint3>` loads. Expand CPU-readable `R32G32B32` views into
+/// immutable `R32G32B32A32` upload buffers (`[x, y, z, 0]`, 16 bytes/element) cached by
+/// `(src_addr, src_bytes, fnv64_hash)` so every `.xyz` load is bit-exact, immune to 12-byte
+/// element-grid misalignment, and NEVER overwritten while any staged descriptor or in-flight
+/// command list still references it.
 #[cfg(target_os = "macos")]
 pub(crate) fn expand_rgb32_typed_srv(
     address: u64,
@@ -2878,16 +2880,16 @@ pub(crate) fn expand_rgb32_typed_srv(
     rgba32: DXGI_FORMAT,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<ID3D12Resource> {
-    const RING_BYTES: u64 = 32 << 20; // 32 MiB persistently mapped upload ring
-    struct Ring {
-        buffer: ID3D12Resource,
-        mapped: *mut u8,
-        cursor: u64,
+    const MAX_BYTES: u64 = 16 << 20; // cap single expanded view at 16 MiB
+    const CACHE_MAX: usize = 2048;
+    struct Cache {
+        entries: std::collections::HashMap<(u64, usize), (u64, ID3D12Resource)>,
+        order: std::collections::VecDeque<(u64, usize)>,
         scratch: Vec<u8>,
     }
-    // SAFETY: guarded by `RING` mutex; `mapped` stays valid for the lifetime of `buffer`.
-    unsafe impl Send for Ring {}
-    static RING: std::sync::Mutex<Option<Ring>> = std::sync::Mutex::new(None);
+    // SAFETY: D3D12 resources are free-threaded COM objects; guarded by `CACHE` mutex.
+    unsafe impl Send for Cache {}
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
 
     // SAFETY: buffer SRV union member.
     let b = unsafe { desc.Anonymous.Buffer };
@@ -2900,64 +2902,30 @@ pub(crate) fn expand_rgb32_typed_srv(
     }
     let src_bytes = count.checked_mul(12)?;
     let dst_bytes = (count as u64).checked_mul(16)?;
-    if dst_bytes > RING_BYTES / 2 {
+    if dst_bytes > MAX_BYTES {
         return None;
     }
     let src_addr = address.checked_add(first_bytes)?;
     let host = host()?;
 
-    let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
-    let ring = match guard.as_mut() {
-        Some(r) => r,
-        None => {
-            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-            let rdesc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: RING_BYTES,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_UNKNOWN,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_NONE,
-                ..Default::default()
-            };
-            let mut res: Option<ID3D12Resource> = None;
-            // SAFETY: plain committed upload buffer creation and persistent map.
-            let ok = unsafe {
-                host.device.CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &rdesc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut res,
-                )
-            };
-            let buffer = ok.ok().and(res)?;
-            let mut ptr = std::ptr::null_mut();
-            let range = D3D12_RANGE { Begin: 0, End: 0 };
-            if unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.is_err() || ptr.is_null() {
-                return None;
-            }
-            crate::hostmem::committed(crate::hostmem::Pool::Copies, &props, &buffer);
-            crate::host::name(&buffer, || "R32G32B32->R32G32B32A32 typed SRV ring".to_owned());
-            guard.insert(Ring { buffer, mapped: ptr.cast::<u8>(), cursor: 0, scratch: Vec::new() })
-        }
-    };
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(|| Cache {
+        entries: std::collections::HashMap::new(),
+        order: std::collections::VecDeque::new(),
+        scratch: Vec::new(),
+    });
 
-    if ring.scratch.len() < src_bytes {
-        ring.scratch.resize(src_bytes, 0);
+    if cache.scratch.len() < src_bytes {
+        cache.scratch.resize(src_bytes, 0);
     }
-    let copied = crate::safecopy::read(src_addr as *const u8, ring.scratch.as_mut_ptr(), src_bytes) || {
+    let copied = crate::safecopy::read(src_addr as *const u8, cache.scratch.as_mut_ptr(), src_bytes) || {
         let mut done = 0usize;
-        // SAFETY: `ring.scratch` has `src_bytes` writable bytes; the OS checks `src_addr`.
+        // SAFETY: `cache.scratch` has `src_bytes` writable bytes; the OS checks `src_addr`.
         unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
                 windows_sys::Win32::System::Threading::GetCurrentProcess(),
                 src_addr as *const std::ffi::c_void,
-                ring.scratch.as_mut_ptr().cast(),
+                cache.scratch.as_mut_ptr().cast(),
                 src_bytes,
                 &mut done,
             ) != 0
@@ -2969,27 +2937,79 @@ pub(crate) fn expand_rgb32_typed_srv(
         return None;
     }
 
-    let aligned = (ring.cursor + 15) & !15;
-    let off = if aligned + dst_bytes <= RING_BYTES { aligned } else { 0 };
-    ring.cursor = off + dst_bytes;
-
-    // Expand `count` × 12-byte `[u32; 3]` elements into 16-byte `[u32; 4]` (`[x, y, z, 0]`).
-    // SAFETY: `off + dst_bytes <= RING_BYTES`, aligned to 16 bytes; `scratch` holds `src_bytes`.
-    unsafe {
-        let mut s = ring.scratch.as_ptr();
-        let mut d = ring.mapped.add(off as usize) as *mut u32;
-        for _ in 0..count {
-            let x = std::ptr::read_unaligned(s as *const u32);
-            let y = std::ptr::read_unaligned(s.add(4) as *const u32);
-            let z = std::ptr::read_unaligned(s.add(8) as *const u32);
-            d.write(x);
-            d.add(1).write(y);
-            d.add(2).write(z);
-            d.add(3).write(0);
-            s = s.add(12);
-            d = d.add(4);
-        }
+    // Fast FNV-1a 64-bit hash over source bytes to reuse unchanged immutable buffers.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in &cache.scratch[..src_bytes] {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    let key = (src_addr, src_bytes);
+    let buf = if let Some((h, existing)) = cache.entries.get(&key)
+        && *h == hash
+    {
+        existing.clone()
+    } else {
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let rdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: dst_bytes.next_multiple_of(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed upload buffer creation, write-once, and unmap.
+        let ok = unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &rdesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut res,
+            )
+        };
+        let buffer = ok.ok().and(res)?;
+        let mut ptr = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: 0 };
+        if unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.is_err() || ptr.is_null() {
+            return None;
+        }
+        // Expand `count` × 12-byte `[u32; 3]` elements into 16-byte `[u32; 4]` (`[x, y, z, 0]`).
+        // SAFETY: `dst_bytes <= rdesc.Width`; `scratch` holds `src_bytes`.
+        unsafe {
+            let mut s = cache.scratch.as_ptr();
+            let mut d = ptr.cast::<u32>();
+            for _ in 0..count {
+                let x = std::ptr::read_unaligned(s as *const u32);
+                let y = std::ptr::read_unaligned(s.add(4) as *const u32);
+                let z = std::ptr::read_unaligned(s.add(8) as *const u32);
+                d.write(x);
+                d.add(1).write(y);
+                d.add(2).write(z);
+                d.add(3).write(0);
+                s = s.add(12);
+                d = d.add(4);
+            }
+            buffer.Unmap(0, None);
+        }
+        if !cache.entries.contains_key(&key) {
+            if cache.entries.len() >= CACHE_MAX
+                && let Some(old_key) = cache.order.pop_front()
+            {
+                cache.entries.remove(&old_key);
+            }
+            cache.order.push_back(key);
+        }
+        cache.entries.insert(key, (hash, buffer.clone()));
+        buffer
+    };
+    drop(guard);
 
     let expanded = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: rgba32,
@@ -2997,21 +3017,19 @@ pub(crate) fn expand_rgb32_typed_srv(
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_SRV {
-                FirstElement: off / 16,
+                FirstElement: 0,
                 NumElements: count as u32,
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_NONE,
             },
         },
     };
-    let buf = ring.buffer.clone();
-    drop(guard);
 
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::info!(
             elements = count,
-            "R32G32B32 typed buffer SRV: expanding 12-byte elements to R32G32B32A32 on macOS (avoids D3DMetal R32G32 corruption)"
+            "R32G32B32 typed buffer SRV: expanding 12-byte elements to immutable R32G32B32A32 on macOS (avoids D3DMetal R32G32 corruption)"
         );
     });
     // SAFETY: live upload buffer and valid descriptor slot.
@@ -3146,9 +3164,16 @@ fn buffer_srv_on(
     #[cfg(target_os = "macos")]
     if typed
         && let Some(rgba32) = rgb32_to_rgba32(desc.Format)
-        && let Some(buf) = expand_rgb32_typed_srv(address, len, &desc, rgba32, at)
     {
-        return Some((Some(buf), 0));
+        if shadow.owned() {
+            once!(
+                address = format_args!("{address:#x}"),
+                len,
+                "R32G32B32 typed buffer SRV on GPU-owned buffer (skipped CPU expansion)"
+            );
+        } else if let Some(buf) = expand_rgb32_typed_srv(address, len, &desc, rgba32, at) {
+            return Some((Some(buf), 0));
+        }
     }
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.

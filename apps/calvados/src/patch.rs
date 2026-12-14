@@ -28,12 +28,73 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// Makes the title's pages holding `[at, at+len)` writable (and keeps them executable).
+/// Pages made writable before entry (`writable`) and trampoline chunks (`near`), sealed
+/// back to `PROT_READ | PROT_EXEC` by [`seal`] before any title code runs so Rosetta 2
+/// never tracks `.text` or trampolines as self-modifying code.
+static PATCHED_PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static NEAR_CHUNKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+}
+
+/// Makes the title's pages holding `[at, at+len)` writable (and keeps them executable),
+/// recording the range so [`seal`] restores `PROT_READ | PROT_EXEC` before title entry.
 fn writable(at: usize, len: usize) {
     let page = at & !0xfff;
     let pages = (at + len - page).next_multiple_of(0x1000);
     // SAFETY: the title's own mapped code pages; they stay executable.
     unsafe { libc::mprotect(page as *mut libc::c_void, pages, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) };
+    PATCHED_PAGES.lock().unwrap_or_else(|e| e.into_inner()).push((page, pages));
+}
+
+/// Writes raw bytes into title code before any title thread runs, tracking the page for [`seal`].
+///
+/// # Safety
+/// `at` is mapped title code and no thread executes it yet.
+pub unsafe fn write_pre_entry(at: usize, code: &[u8]) {
+    if code.is_empty() {
+        return;
+    }
+    writable(at, code.len());
+    // SAFETY: by contract, `[at, at + code.len())` is mapped and writable before entry.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        sys_icache_invalidate(at as *mut libc::c_void, code.len());
+    }
+}
+
+/// Seals every patched image section back to its original PE protection (via
+/// [`crate::image::protect`]: `.text` → `RX`, `.rdata` → `R`, `.data` → `RW`, never
+/// stripping `PROT_WRITE` from writable data sections), seals every trampoline chunk
+/// allocated by [`near`] to `PROT_READ | PROT_EXEC`, and flushes the instruction cache
+/// before title execution begins. Prevents Rosetta 2 from tracking `.text` or trampolines
+/// as self-modifying code (`TranslationCacheJit.cpp:197 handle_jit_breakpoint`).
+pub fn seal(exe: &crate::modules::Module) {
+    let mut pages = PATCHED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chunks = NEAR_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (page, len) in pages.drain(..) {
+        // SAFETY: ranges recorded from mapped title pages before entry.
+        unsafe { sys_icache_invalidate(page as *mut libc::c_void, len) };
+    }
+    if let Err(e) = crate::image::protect(&exe.m) {
+        eprintln!("calvados: patch: restoring PE section protections failed: {e}");
+    }
+    let mut sealed = 0usize;
+    for (chunk, len) in chunks.drain(..) {
+        // SAFETY: anonymous trampoline chunks allocated by `near` before entry.
+        unsafe {
+            sys_icache_invalidate(chunk as *mut libc::c_void, len);
+            libc::mprotect(chunk as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_EXEC);
+        }
+        sealed += 1;
+    }
+    // Reset `NEAR` cursor so any unexpected post-seal allocation takes a fresh page
+    // rather than writing into a sealed RX chunk.
+    *NEAR.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    if sealed > 0 {
+        tracing::debug!(sealed, "patch: sealed trampoline chunks to PROT_READ|PROT_EXEC");
+    }
 }
 
 fn check(at: usize, expected: &[u8]) -> Result<(), Refused> {
@@ -130,6 +191,7 @@ pub fn near(near: usize, size: usize) -> Result<usize, Refused> {
             return Err(Refused::NoRoom);
         }
         *n = (p as usize, p as usize + len);
+        NEAR_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).push((p as usize, len));
     }
     let at = n.0;
     n.0 += size;

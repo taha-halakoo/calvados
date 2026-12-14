@@ -275,9 +275,10 @@ Wine showed.
   Routes `_nvngx.dll` to D3DMetal's native `win64` `NVSDK_NGX_D3D12_*` exports (backed by
   `MTLFXTemporalScaler`), hooking GTA VI's FidelityFX loader so internal rendering runs at
   `CALVADOS_RENDER_SCALE` (default `0.50`) and upscales cleanly to the full output resolution
-  with RCAS sharpening (`CALVADOS_SHARPEN`). Frame generation (`CALVADOS_FRAME_GEN`, default `1`)
-  prefers D3DMetal's `MTLFXFrameInterpolator` when available and falls back to a D3D12 compute
-  Motion-Vector + 3×3 Depth-Dilated Frame Interpolator (MVFI 2x) with separate HUD compositing.
+  with RCAS sharpening (`CALVADOS_SHARPEN`). Frame generation (`CALVADOS_FRAME_GEN`, default `0`
+  for minimal input latency; set `1` to enable) prefers D3DMetal's `MTLFXFrameInterpolator` when
+  available and falls back to a D3D12 compute Motion-Vector + 5-tap Depth-Dilated Frame Interpolator
+  (MVFI 2x) with separate HUD compositing.
 - **Full Mouse & Keyboard, 1:1 mouse aiming, and live prompts (`apps/calvados/src/host/mnk.rs`, `hooks/mouselook.rs`, `hooks/prompts.rs`, `crates/larp-game/src/prompts/font.rs`):**
   Live-reloaded `~/Games/calvados/bindings.ini` engine, native `look_pull` 1:1 camera detour
   with automatic menu/gameplay cursor lock (`F6` toggles lock, `[`/`]` adjusts sensitivity),

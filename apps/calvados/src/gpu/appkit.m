@@ -444,6 +444,14 @@ void *calvados_window_create(const char *title, int width, int height) {
         layer.device = device;
         [device release];
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        // Minimize input-to-photon latency: double-buffered swapchain (2 drawables instead of
+        // Metal's default 3) and disable display VSync unless LARP_VSYNC=1 is explicitly set.
+        layer.maximumDrawableCount = 2;
+        const char *vsync_env = getenv("LARP_VSYNC");
+        BOOL want_vsync = (vsync_env && (vsync_env[0] == '1' || vsync_env[0] == 't' || vsync_env[0] == 'T'));
+        if ([layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+            layer.displaySyncEnabled = want_vsync;
+        }
         layer.contentsScale = win.backingScaleFactor;
         CGFloat scale = win.backingScaleFactor;
         layer.drawableSize = CGSizeMake(width > 0 ? width : w * scale, height > 0 ? height : h * scale);

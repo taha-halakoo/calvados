@@ -2028,17 +2028,76 @@ pub(crate) fn selftest() -> String {
     let (rw, rh) = (640u32, 360u32);
     let (ow, oh) = (1280u32, 720u32);
     let (Some(color), Some(depth), Some(mv), Some(out)) = (
-        make_tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        make_tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
         make_tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ) else {
         return format!("prepared ({prepared}), texture alloc failed");
     };
 
-    // 1. Test Super Sampling (MetalFX Temporal Scaler)
-    let sr_status = (|| -> Result<&'static str, String> {
+    // 1. Test Super Sampling (MetalFX Temporal Scaler) with real non-zero color input + pixel readback
+    let sr_status = (|| -> Result<String, String> {
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 3,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv_step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv0 = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step };
+        let rtv2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step * 2 };
+        unsafe {
+            host.device.CreateRenderTargetView(&color, None, rtv0);
+            host.device.CreateRenderTargetView(&depth, None, rtv1);
+            host.device.CreateRenderTargetView(&mv, None, rtv2);
+        }
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total_bytes = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&out.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total_bytes)) };
+        let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb_opt: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_opt) }
+            .map_err(|e| format!("rb: {e}"))?;
+        let rb = rb_opt.ok_or("rb null")?;
+
         let list = host.new_list().map_err(|e| format!("new_list: {e}"))?;
+        let tr = |r: &ID3D12Resource, b: D3D12_RESOURCE_STATES, a: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: b,
+                    StateAfter: a,
+                }),
+            },
+        };
+        unsafe {
+            list.list.ClearRenderTargetView(rtv0, &[0.8, 0.4, 0.2, 1.0], None);
+            list.list.ClearRenderTargetView(rtv1, &[0.5, 0.0, 0.0, 0.0], None);
+            list.list.ClearRenderTargetView(rtv2, &[0.0, 0.0, 0.0, 0.0], None);
+            list.list.ResourceBarrier(&[
+                tr(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                tr(&depth, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                tr(&mv, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+        }
         let mut params = std::ptr::null_mut();
         let mut handle = std::ptr::null_mut();
         {
@@ -2078,11 +2137,26 @@ pub(crate) fn selftest() -> String {
                 return Err(format!("EvaluateFeature(SR) {r:#x}"));
             }
         }
+        unsafe {
+            list.list.ResourceBarrier(&[tr(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(out.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
         list.note_gpu_work();
         list.keep(&color);
         list.keep(&depth);
         list.keep(&mv);
         list.keep(&out);
+        list.keep(&rb);
         list.close();
         host.execute(&[&list]);
         let _held = lock();
@@ -2090,7 +2164,152 @@ pub(crate) fn selftest() -> String {
             let _ = (ngx.release)(handle);
             let _ = (ngx.destroy)(params);
         }
-        Ok("ok (640x360->1280x720)")
+        let f16_to_f32 = |h: u16| -> f32 {
+            let s = u32::from(h >> 15) << 31;
+            let e = u32::from((h >> 10) & 0x1f);
+            let m = u32::from(h & 0x3ff);
+            let bits = if e == 0 {
+                if m == 0 { s } else {
+                    let mut em = m;
+                    let mut ee = 127 - 14;
+                    while em & 0x400 == 0 { em <<= 1; ee -= 1; }
+                    s | (ee << 23) | ((em & 0x3ff) << 13)
+                }
+            } else if e == 31 {
+                s | (0xff << 23) | (m << 13)
+            } else {
+                s | ((e + (127 - 15)) << 23) | (m << 13)
+            };
+            f32::from_bits(bits)
+        };
+        let mut px = [0.0f32; 4];
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb map: {e}"))?;
+            let off = fp.Offset as usize + (oh as usize / 2) * fp.Footprint.RowPitch as usize + (ow as usize / 2) * 8;
+            let h = (p as *const u8).add(off) as *const u16;
+            for i in 0..4 {
+                px[i] = f16_to_f32(*h.add(i));
+            }
+            rb.Unmap(0, None);
+        }
+        Ok(format!("ok (640x360->1280x720, px=[{:.3},{:.3},{:.3},{:.3}])", px[0], px[1], px[2], px[3]))
+    })();
+
+    // 1b. Also probe MetalFX Temporal Scaler with native R9G9B9E5_SHAREDEXP (format 67) output.
+    let sr67_status = (|| -> Result<String, String> {
+        let Some(out67) = make_tex(ow, oh, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+            return Err("out67 alloc failed".into());
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total_bytes = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&out67.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total_bytes)) };
+        let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb_opt: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_opt) }
+            .map_err(|e| format!("rb67: {e}"))?;
+        let rb = rb_opt.ok_or("rb67 null")?;
+        let list = host.new_list().map_err(|e| format!("new_list: {e}"))?;
+        let mut params = std::ptr::null_mut();
+        let mut handle = std::ptr::null_mut();
+        {
+            let _held = lock();
+            let r = unsafe { (ngx.allocate)(&mut params) };
+            if !succeeded(r) || params.is_null() {
+                return Err(format!("AllocateParameters {r:#x}"));
+            }
+            let map = Map { params, layout: ngx.layout };
+            map.set_u32(c"Width", rw);
+            map.set_u32(c"Height", rh);
+            map.set_u32(c"OutWidth", ow);
+            map.set_u32(c"OutHeight", oh);
+            map.set_i32(c"PerfQualityValue", 0);
+            map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE);
+            let r = unsafe { (ngx.create)(list.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+            if !succeeded(r) || handle.is_null() {
+                unsafe { let _ = (ngx.destroy)(params); }
+                return Err(format!("CreateFeature(SR67) {r:#x}"));
+            }
+            map.set_resource(c"Color", color.as_raw());
+            map.set_resource(c"Output", out67.as_raw());
+            map.set_resource(c"Depth", depth.as_raw());
+            map.set_resource(c"MotionVectors", mv.as_raw());
+            map.set_f32(c"Jitter.Offset.X", 0.0);
+            map.set_f32(c"Jitter.Offset.Y", 0.0);
+            map.set_f32(c"MV.Scale.X", 1.0);
+            map.set_f32(c"MV.Scale.Y", 1.0);
+            map.set_u32(c"Render.Subrect.Dimensions.Width", rw);
+            map.set_u32(c"Render.Subrect.Dimensions.Height", rh);
+            map.set_f32(c"FrameTimeDeltaInMsec", 16.6);
+            map.set_f32(c"DLSS.Pre.Exposure", 1.0);
+            map.set_i32(c"Reset", 1);
+            let r = unsafe { (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null()) };
+            if !succeeded(r) {
+                unsafe { let _ = (ngx.release)(handle); let _ = (ngx.destroy)(params); }
+                return Err(format!("EvaluateFeature(SR67) {r:#x}"));
+            }
+        }
+        unsafe {
+            let tr = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(out67.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[tr]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(out67.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+        list.note_gpu_work();
+        list.keep(&out67);
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let _held = lock();
+        unsafe {
+            let _ = (ngx.release)(handle);
+            let _ = (ngx.destroy)(params);
+        }
+        let raw = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb67 map: {e}"))?;
+            let off = fp.Offset as usize + (oh as usize / 2) * fp.Footprint.RowPitch as usize + (ow as usize / 2) * 4;
+            let v = *((p as *const u8).add(off) as *const u32);
+            rb.Unmap(0, None);
+            v
+        };
+        let exp = (raw >> 27) as i32 - 24;
+        let scale = 2.0f32.powi(exp);
+        let r = (raw & 0x1ff) as f32 * scale;
+        let g = ((raw >> 9) & 0x1ff) as f32 * scale;
+        let b = ((raw >> 18) & 0x1ff) as f32 * scale;
+        Ok(format!("ok (raw={raw:#010x}, rgb=[{r:.3},{g:.3},{b:.3}])"))
     })();
 
     // 2. Test Frame Generation (MetalFX Frame Interpolation or GPU Motion-Vector Frame Gen 2x)
@@ -2141,7 +2360,7 @@ pub(crate) fn selftest() -> String {
     #[cfg(not(target_os = "macos"))]
     let fg_status: Result<String, String> = Ok("n/a".into());
 
-    format!("SR={sr_status:?}, FG={fg_status:?} ({prepared})")
+    format!("SR={sr_status:?}, SR67={sr67_status:?}, FG={fg_status:?} ({prepared})")
 }
 
 #[cfg(test)]

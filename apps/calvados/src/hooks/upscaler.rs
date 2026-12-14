@@ -41,12 +41,12 @@ fn sharpen_env() -> f64 {
         .unwrap_or(0.35)
 }
 
-/// Parses `CALVADOS_FRAME_GEN` (`0`/`off` disables; `1`/`on`/`2x` enables; default `1` on macOS).
+/// Parses `CALVADOS_FRAME_GEN` (`1`/`on`/`2x`/`metalfx` enables 2x FG; default `0` on macOS
+/// to keep input-to-photon latency minimal at low base FPS and save GPU compute time).
 fn frame_gen_env() -> u32 {
     match std::env::var("CALVADOS_FRAME_GEN").ok().as_deref().map(str::trim) {
-        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
         Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "2x" | "metalfx") => 1,
-        _ => 1,
+        _ => 0,
     }
 }
 
