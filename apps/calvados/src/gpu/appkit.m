@@ -25,16 +25,38 @@ static CalvadosWindowDelegate *delegate;
 static _Atomic uint8_t held_keys[128];
 static _Atomic int window_key; // the title's window is the key window
 static _Atomic uint32_t mouse_buttons;
-static _Atomic int64_t mouse_dx, mouse_dy;
+static _Atomic int64_t mouse_dx16, mouse_dy16; // 1/16 pt fixed-point deltas for smooth high-DPI aiming
+static _Atomic int32_t mouse_wheel;            // Windows WM_MOUSEWHEEL units (120 per notch)
+static _Atomic uint32_t cursor_norm_x_bits = 0x3f000000u; // 0.5f
+static _Atomic uint32_t cursor_norm_y_bits = 0x3f000000u; // 0.5f
+static _Atomic int cursor_locked;              // 1 while cursor is hidden & dissociated for 1:1 mouse look
 static NSWindow *title_window;
 void calvados_overlay_attach(NSWindow *window);
 void calvados_overlay_toggle(void);
 void calvados_overlay_next_corner(void);
 void calvados_overlay_toggle_compact(void);
 
+static void apply_cursor_lock_on_main(int want) {
+    static int currently_locked = 0;
+    int lock = (want != 0 && window_key != 0) ? 1 : 0;
+    if (lock == currently_locked) return;
+    currently_locked = lock;
+    if (lock) {
+        CGAssociateMouseAndMouseCursorPosition(false);
+        [NSCursor hide];
+    } else {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+    }
+}
+
 static void clear_input(void) {
     for (int i = 0; i < 128; i++) held_keys[i] = 0;
     mouse_buttons = 0;
+    atomic_store(&mouse_dx16, 0);
+    atomic_store(&mouse_dy16, 0);
+    atomic_store(&mouse_wheel, 0);
+    apply_cursor_lock_on_main(0);
 }
 
 // A modifier key's own bit in an event's device-dependent flags (left and right apart).
@@ -58,7 +80,8 @@ static void input_monitor(void) {
                        NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown |
                        NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
                        NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
-                       NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+                       NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
+                       NSEventMaskScrollWheel;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
         if (e.window != title_window || !title_window) return e;
         switch (e.type) {
@@ -96,19 +119,58 @@ static void input_monitor(void) {
         case NSEventTypeLeftMouseUp: mouse_buttons &= ~1u; return e;
         case NSEventTypeRightMouseDown: mouse_buttons |= 2; return e;
         case NSEventTypeRightMouseUp: mouse_buttons &= ~2u; return e;
-        case NSEventTypeOtherMouseDown: mouse_buttons |= 4u << (e.buttonNumber > 2 ? 1 : 0); return e;
-        case NSEventTypeOtherMouseUp: mouse_buttons &= ~(4u << (e.buttonNumber > 2 ? 1 : 0)); return e;
-        default:
-            mouse_dx += (int64_t)e.deltaX;
-            mouse_dy += (int64_t)e.deltaY;
+        case NSEventTypeOtherMouseDown: {
+            NSInteger b = e.buttonNumber;
+            if (b == 2) mouse_buttons |= 4u;        // Mouse3 (middle)
+            else if (b == 3) mouse_buttons |= 8u;   // Mouse4 (back / X1)
+            else if (b >= 4) mouse_buttons |= 16u;  // Mouse5 (forward / X2)
             return e;
+        }
+        case NSEventTypeOtherMouseUp: {
+            NSInteger b = e.buttonNumber;
+            if (b == 2) mouse_buttons &= ~4u;
+            else if (b == 3) mouse_buttons &= ~8u;
+            else if (b >= 4) mouse_buttons &= ~16u;
+            return e;
+        }
+        case NSEventTypeScrollWheel: {
+            CGFloat dy = e.hasPreciseScrollingDeltas ? (e.scrollingDeltaY * 4.0) : (e.scrollingDeltaY * 120.0);
+            int32_t d = (int32_t)llround(dy);
+            if (d != 0) atomic_fetch_add(&mouse_wheel, d);
+            return e;
+        }
+        default: {
+            int64_t dx = (int64_t)llround(e.deltaX * 16.0);
+            int64_t dy = (int64_t)llround(e.deltaY * 16.0);
+            if (dx != 0) atomic_fetch_add(&mouse_dx16, dx);
+            if (dy != 0) atomic_fetch_add(&mouse_dy16, dy);
+            if (title_window.contentView) {
+                NSRect bounds = title_window.contentView.bounds;
+                if (bounds.size.width > 1.0 && bounds.size.height > 1.0) {
+                    NSPoint pt = e.locationInWindow;
+                    float nx = (float)(pt.x / bounds.size.width);
+                    float ny = (float)(1.0 - pt.y / bounds.size.height);
+                    if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
+                    if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
+                    uint32_t bx, by;
+                    memcpy(&bx, &nx, 4);
+                    memcpy(&by, &ny, 4);
+                    atomic_store(&cursor_norm_x_bits, bx);
+                    atomic_store(&cursor_norm_y_bits, by);
+                }
+            }
+            return e;
+        }
         }
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidBecomeKeyNotification
                                                       object:nil
                                                        queue:nil
                                                   usingBlock:^(NSNotification *n) {
-        if (n.object == title_window) window_key = 1;
+        if (n.object == title_window) {
+            window_key = 1;
+            apply_cursor_lock_on_main(atomic_load(&cursor_locked));
+        }
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
                                                       object:nil
@@ -120,17 +182,56 @@ static void input_monitor(void) {
     (void)[GCController controllers];
 }
 
-// Any thread: the keys held in the title's window (`held[code]` for macOS key code `code`)
-// and its mouse buttons (bit 0 left, 1 right, 2 middle, 3 others) and movement since the
-// last call (points, y down). 0 (and nothing held) while the window is not the key window.
-int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx, int64_t *dy) {
+// Any thread: the keys held in the title's window (`held[code]` for macOS key code `code`),
+// mouse buttons (bit 0 left, 1 right, 2 middle, 3 Mouse4, 4 Mouse5) and movement since the
+// last call (1/16-point units, y down). 0 (and nothing held) while the window is not key.
+int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx16, int64_t *dy16) {
     int key = window_key;
     for (int i = 0; i < 128; i++) held[i] = key ? held_keys[i] : 0;
     *buttons = key ? mouse_buttons : 0;
-    *dx = atomic_exchange(&mouse_dx, 0);
-    *dy = atomic_exchange(&mouse_dy, 0);
-    if (!key) *dx = *dy = 0;
+    *dx16 = atomic_exchange(&mouse_dx16, 0);
+    *dy16 = atomic_exchange(&mouse_dy16, 0);
+    if (!key) *dx16 = *dy16 = 0;
     return key;
+}
+
+// Any thread: drains pending scroll-wheel delta (Windows 120-per-notch units) and returns
+// the last normalized cursor position inside the title window (0..1, top-left origin).
+void calvados_input_mouse_extra(int32_t *wheel, float *norm_x, float *norm_y) {
+    int key = window_key;
+    int32_t w = atomic_exchange(&mouse_wheel, 0);
+    if (wheel) *wheel = key ? w : 0;
+    uint32_t bx = atomic_load(&cursor_norm_x_bits);
+    uint32_t by = atomic_load(&cursor_norm_y_bits);
+    if (norm_x) memcpy(norm_x, &bx, 4);
+    if (norm_y) memcpy(norm_y, &by, 4);
+}
+
+// Any thread: locks/hides the cursor for 1:1 mouse look (`locked != 0`), or unlocks/shows it.
+void calvados_input_set_cursor_locked(int locked) {
+    int want = locked ? 1 : 0;
+    int prev = atomic_exchange(&cursor_locked, want);
+    if (prev == want) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        apply_cursor_lock_on_main(want);
+    });
+}
+
+// Any thread: 1 if any connected GameController is a PlayStation DualSense / DualShock.
+int calvados_input_pad_is_playstation(void) {
+    int ps = 0;
+    @autoreleasepool {
+        for (GCController *c in [GCController controllers]) {
+            NSString *cat = c.productCategory;
+            NSString *vnd = c.vendorName;
+            if ((cat && ([cat containsString:@"DualSense"] || [cat containsString:@"DualShock"])) ||
+                (vnd && ([vnd containsString:@"DualSense"] || [vnd containsString:@"DualShock"] || [vnd containsString:@"Sony"]))) {
+                ps = 1;
+                break;
+            }
+        }
+    }
+    return ps;
 }
 
 // GameInput's gamepad reading: buttons (GameInput's bits), triggers 0 to 1, sticks -1 to 1

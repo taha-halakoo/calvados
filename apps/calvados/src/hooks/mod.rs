@@ -16,8 +16,10 @@ mod bvh;
 mod heap_events;
 mod memory;
 mod mips;
+pub mod mouselook;
 mod pager;
 mod pieces;
+mod prompts;
 mod rest;
 mod streamed;
 mod tables;
@@ -109,6 +111,16 @@ pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
     match watchdog::heartbeat(&hash, base) {
         Ok(what) => applied.push(what),
         Err(e) => eprintln!("calvados: hooks: the title's watchdog is never fed ({e})"),
+    }
+    match mouselook::install(&hash, base) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: 1:1 mouse look not applied ({e}): mouse uses right stick"),
+    }
+    match prompts::install(&hash, exe) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: button prompt icons not applied ({e}): Xbox icons kept"),
     }
     eprintln!("calvados: hooks for this build (BLAKE3 {}…): {}", &hash[..16], applied.join(", "));
 }

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
+#[cfg(windows)]
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
@@ -82,8 +83,8 @@ impl TryFrom<u32> for Request {
     }
 }
 
-type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
-type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
+type BuildAddress = unsafe extern "win64" fn(*mut c_void, *mut UiString, *const Location);
+type AssignString = unsafe extern "win64" fn(*mut UiString, *const c_char);
 
 /// The title's own functions, set once before the pointer is replaced.
 struct Title {
@@ -219,20 +220,14 @@ pub enum Refused {
     NotATitlePointer,
     #[error("the hook is already placed")]
     AlreadyPlaced,
+    #[cfg(windows)]
     #[error(transparent)]
     Slot(#[from] SlotError),
+    #[error("{0}")]
+    Patch(String),
 }
 
-/// Replaces the title's movie address pointer with [`movie_address`], which
-/// answers each load of the icon movie with it redrawn in the style `pick`
-/// gives then, one of `styles`; the title's own movie when `pick` gives
-/// none or a style not in `styles`. The pointer is read and checked, and
-/// the title's functions kept, before it is written.
-///
-/// # Safety
-///
-/// `image` is the mapped and bound image of the build `offsets` belong to,
-/// and no title thread runs yet.
+#[cfg(windows)]
 pub unsafe fn install(
     image: &LoadedImage,
     offsets: HookOffsets,
@@ -279,6 +274,58 @@ pub unsafe fn install(
     });
     if let Err(error) = placed {
         tracing::warn!(%error, "prompts: icons on screen change look only when the icon movie loads again");
+    }
+    Ok(())
+}
+
+/// Cross-platform variant of [`install`] for hosts (such as Calvados on macOS) that map the
+/// title image themselves.
+///
+/// # Safety
+/// `base..base+image_size` is the mapped title image of the build `offsets` belong to, and no
+/// title thread runs yet.
+pub unsafe fn install_mapped(
+    base: usize,
+    image_size: usize,
+    offsets: HookOffsets,
+    styles: Vec<Style>,
+    pick: Pick,
+    write_pointer: impl FnOnce(usize, usize, usize) -> Result<(), String>,
+    detour: impl FnOnce(usize, &'static [u8], usize) -> Result<usize, String>,
+) -> Result<(), Refused> {
+    let in_image = |rva: u32, len: usize| (rva as usize).checked_add(len).is_some_and(|end| end <= image_size);
+    if !in_image(offsets.string_assign.0, 1) || !in_image(offsets.movie_address_builder.0, 8) {
+        return Err(Refused::NotATitlePointer);
+    }
+    let assign_string = base + offsets.string_assign.0 as usize;
+    let slot_addr = base + offsets.movie_address_builder.0 as usize;
+    // SAFETY: verified within mapped title image, before any title thread runs.
+    let build_address = unsafe { (slot_addr as *const usize).read_unaligned() };
+    let builder_offset = build_address
+        .checked_sub(base)
+        .filter(|&off| off < image_size)
+        .ok_or(Refused::NotATitlePointer)?;
+    let _ = builder_offset;
+    let title = unsafe {
+        Title {
+            build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
+            assign_string: std::mem::transmute::<usize, AssignString>(assign_string),
+        }
+    };
+    TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    CHOICE
+        .set(Choice { styles, pick })
+        .map_err(|_| Refused::AlreadyPlaced)?;
+    let hook: BuildAddress = movie_address;
+    write_pointer(slot_addr, build_address, hook as usize).map_err(Refused::Patch)?;
+    let lookup = class_lookup as ClassLookup as usize;
+    if in_image(offsets.class_lookup.0, offsets.class_lookup_entry.len()) {
+        match detour(base + offsets.class_lookup.0 as usize, offsets.class_lookup_entry, lookup) {
+            Ok(trampoline) => CLASS_LOOKUP.store(trampoline, Ordering::Release),
+            Err(error) => {
+                tracing::warn!(%error, "prompts: icons on screen change look only when the icon movie loads again");
+            }
+        }
     }
     Ok(())
 }
@@ -623,7 +670,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
 /// The UI runtime calls it from any thread that loads a movie. It takes the
 /// [`KEPT`] lock to look up or change an entry, and redraws a movie the
 /// store hands over outside it.
-extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
+extern "win64" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
     let Some(title) = TITLE.get() else {
         return;
     };
@@ -701,7 +748,7 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
 /// `ApplicationDomain.getDefinition` as it was.
 static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 
-type ClassLookup = unsafe extern "system" fn(usize, usize, *mut u32, *const u8, u32);
+type ClassLookup = unsafe extern "win64" fn(usize, usize, *mut u32, *const u8, u32);
 
 /// A UI runtime value, as the lookup answers: its kind in the low 5 bits of
 /// the first word, an object's pointer at +0x10.
@@ -729,7 +776,7 @@ unsafe fn holds_object(out: *const u32) -> bool {
 /// an icon class of the title's is looked up as the look picked now
 /// ([`redirected`]); the title's own name when that lookup does not answer
 /// with a class ([`holds_object`]), as for a movie we did not serve.
-unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
+unsafe extern "win64" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
     // SAFETY: the function as it was, same signature.
     let original: ClassLookup = unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
@@ -869,7 +916,7 @@ mod tests {
 
     /// A stand-in for the title's function: the answer is the string its
     /// first argument names.
-    unsafe extern "system" fn build_address(
+    unsafe extern "win64" fn build_address(
         this: *mut c_void,
         out: *mut UiString,
         _: *const Location,
@@ -881,7 +928,7 @@ mod tests {
     static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// A stand-in for the title's string assignment: it records the text.
-    unsafe extern "system" fn assign_string(_: *mut UiString, text: *const c_char) {
+    unsafe extern "win64" fn assign_string(_: *mut UiString, text: *const c_char) {
         // SAFETY: the hook passes NUL-terminated text.
         let text = unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned();
         ASSIGNED.lock().unwrap().push(text);
@@ -1050,7 +1097,7 @@ mod tests {
     /// Stands in for the title's lookup: the title's own names are found;
     /// a name of ours gets [`ALTERNATE_ANSWER`] (0 found, 1 a null object,
     /// 2 a value of another kind).
-    unsafe extern "system" fn stand_in(_vm: usize, _domain: usize, out: *mut u32, name: *const u8, len: u32) {
+    unsafe extern "win64" fn stand_in(_vm: usize, _domain: usize, out: *mut u32, name: *const u8, len: u32) {
         // SAFETY: the name the hook passes, `len` bytes long.
         let name = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
         let ours = LOOK_MARKERS.contains(&&*name);

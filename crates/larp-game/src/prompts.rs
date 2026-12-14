@@ -23,9 +23,9 @@ use larp_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod font;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod hook;
 mod playstation;
 
@@ -41,8 +41,8 @@ pub enum Style {
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only the Windows hook redraws the movie")
+        not(any(windows, target_os = "macos", test)),
+        expect(dead_code, reason = "only Windows and macOS hooks redraw the movie")
     )]
     pub(crate) fn redraw(
         self,
@@ -538,8 +538,8 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
 #[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
+    not(any(windows, target_os = "macos", test)),
+    expect(dead_code, reason = "only the Windows and macOS hooks draw key caps")
 )]
 pub(crate) fn key_caps(
     movie: &[u8],
@@ -769,8 +769,8 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
 /// now, frame by frame. An icon is copied when it is one still frame of
 /// shapes of its own; which were is returned, per look.
 #[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook serves the icon movie")
+    not(any(windows, target_os = "macos", test)),
+    expect(dead_code, reason = "only the Windows and macOS hooks serve the icon movie")
 )]
 pub(crate) fn with_alternates(
     base: &[u8],

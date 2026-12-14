@@ -52,20 +52,20 @@ const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
-const MENU: u32 = 0x1;
-const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
-const X: u32 = 0x10;
-const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
-const LEFT: u32 = 0x100;
-const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
-const RIGHT_STICK: u32 = 0x2000;
+pub(super) const MENU: u32 = 0x1;
+pub(super) const VIEW: u32 = 0x2;
+pub(super) const A: u32 = 0x4;
+pub(super) const B: u32 = 0x8;
+pub(super) const X: u32 = 0x10;
+pub(super) const Y: u32 = 0x20;
+pub(super) const UP: u32 = 0x40;
+pub(super) const DOWN: u32 = 0x80;
+pub(super) const LEFT: u32 = 0x100;
+pub(super) const RIGHT: u32 = 0x200;
+pub(super) const LEFT_SHOULDER: u32 = 0x400;
+pub(super) const RIGHT_SHOULDER: u32 = 0x800;
+pub(super) const LEFT_STICK: u32 = 0x1000;
+pub(super) const RIGHT_STICK: u32 = 0x2000;
 
 /// Host pad slots joined into [`PAD`].
 const PADS: usize = 4;
@@ -100,14 +100,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// `calvados_input_pad` fills.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(super) struct PadState {
+    pub(super) buttons: u32,
+    pub(super) left_trigger: f32,
+    pub(super) right_trigger: f32,
+    pub(super) left_x: f32,
+    pub(super) left_y: f32,
+    pub(super) right_x: f32,
+    pub(super) right_y: f32,
 }
 
 impl PadState {
@@ -122,18 +122,34 @@ impl PadState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
+pub(super) struct KeyState {
+    pub(super) scan_code: u32,
+    pub(super) code_point: u32,
+    pub(super) virtual_key: u8,
+    pub(super) dead_key: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
 unsafe extern "C" {
-    fn calvados_input_keys(held: *mut u8, buttons: *mut u32, dx: *mut i64, dy: *mut i64) -> i32;
+    fn calvados_input_keys(held: *mut u8, buttons: *mut u32, dx16: *mut i64, dy16: *mut i64) -> i32;
+    fn calvados_input_mouse_extra(wheel: *mut i32, norm_x: *mut f32, norm_y: *mut f32);
+    fn calvados_input_set_cursor_locked(locked: i32);
     fn calvados_input_pad(slot: i32, out: *mut PadState) -> i32;
+    fn calvados_input_pad_is_playstation() -> i32;
+}
+
+/// Active input device for live on-screen button prompts:
+/// `0` = keyboard & mouse (`Style::KeyCaps`), `1` = Xbox pad (`None`), `2` = PlayStation pad (`Style::PlayStation`).
+static LAST_DEVICE: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the prompt style matching the last input device used (live auto-switch).
+pub fn active_prompt_style() -> Option<larp_game::prompts::Style> {
+    match LAST_DEVICE.load(Ordering::Relaxed) {
+        0 => Some(larp_game::prompts::Style::KeyCaps),
+        2 => Some(larp_game::prompts::Style::PlayStation),
+        _ => None,
+    }
 }
 
 /// Prints `what` once per `bit` (`CALVADOS: input:` lines, to follow input end to end).
@@ -164,26 +180,28 @@ impl Source {
         found.then_some(pad)
     }
 
-    /// Keys held in the title's window, as Windows devices report them (left/right
-    /// modifier keys, a scan code each).
-    fn keys() -> Vec<KeyState> {
+    /// Keys, mouse buttons, mouse 1/16-point deltas, scroll wheel, and window focus.
+    fn kbm() -> (Vec<KeyState>, u32, i64, i64, i32, bool) {
         let mut held = [0u8; 128];
-        let (mut buttons, mut dx, mut dy) = (0u32, 0i64, 0i64);
+        let (mut buttons, mut dx16, mut dy16) = (0u32, 0i64, 0i64);
+        let (mut wheel, mut nx, mut ny) = (0i32, 0.5f32, 0.5f32);
         // SAFETY: room for 128 keys and the mouse's state.
-        let key = unsafe { calvados_input_keys(held.as_mut_ptr(), &mut buttons, &mut dx, &mut dy) };
+        let key = unsafe { calvados_input_keys(held.as_mut_ptr(), &mut buttons, &mut dx16, &mut dy16) };
+        unsafe { calvados_input_mouse_extra(&mut wheel, &mut nx, &mut ny) };
         if key != 0 {
-            once(1 << 10, format_args!("the title's window has the keyboard"));
+            once(1 << 10, format_args!("the title's window has the keyboard & mouse"));
         }
         if held.iter().any(|&h| h != 0) {
             once(1 << 11, format_args!("first key held in the title's window (macOS key codes {:?})",
                 held.iter().enumerate().filter(|&(_, &h)| h != 0).map(|(c, _)| c).collect::<Vec<_>>()));
         }
-        held.iter()
+        let keys = held.iter()
             .enumerate()
             .filter(|&(_, &h)| h != 0)
             .filter_map(|(code, _)| windows_key(code as u8))
             .map(|(vk, scan)| KeyState { scan_code: extended_scan_code(vk, scan), virtual_key: vk, ..Default::default() })
-            .collect()
+            .collect();
+        (keys, buttons, dx16, dy16, wheel, key != 0)
     }
 }
 
@@ -597,11 +615,33 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let pads: [_; PADS] = std::array::from_fn(Source::pad);
-        let keys = Source::keys();
-        if pads.iter().flatten().any(PadState::pressed) && !HOST_PAD_USED.swap(true, Ordering::Relaxed) {
-            eprintln!("calvados: a game controller was used: the keyboard no longer stands in for one");
+        let (keys, mouse_buttons, dx16, dy16, wheel, window_focused) = Source::kbm();
+        let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+        if pad_pressed {
+            let ps = unsafe { calvados_input_pad_is_playstation() } != 0;
+            LAST_DEVICE.store(if ps { 2 } else { 1 }, Ordering::Relaxed);
+            if !super::mnk::enabled() && !HOST_PAD_USED.swap(true, Ordering::Relaxed) {
+                eprintln!("calvados: a game controller was used: the keyboard no longer stands in for one");
+            }
         }
-        let events = self.state().poll(&self.devices, merged(&pads), keys);
+        let native_look = window_focused && crate::hooks::mouselook::native_look_active();
+        let want_lock = super::mnk::enabled() && native_look && LAST_DEVICE.load(Ordering::Relaxed) == 0;
+        unsafe { calvados_input_set_cursor_locked(i32::from(want_lock)) };
+        if want_lock && (dx16 != 0 || dy16 != 0) {
+            crate::hooks::mouselook::push_raw_delta16(dx16, dy16);
+        } else if !want_lock {
+            crate::hooks::mouselook::discard_raw();
+        }
+        let (mnk_pad, kbm_active) = if super::mnk::enabled() {
+            super::mnk::poll_pad(&keys, mouse_buttons, dx16, dy16, wheel, want_lock)
+        } else {
+            let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+            (typed, !keys.is_empty())
+        };
+        if kbm_active && !pad_pressed {
+            LAST_DEVICE.store(0, Ordering::Relaxed);
+        }
+        let events = self.state().poll(&self.devices, merged(&pads), mnk_pad, keys);
         self.deliver(events);
     }
 
@@ -634,21 +674,24 @@ impl Hub {
 }
 
 impl State {
-    /// A poll's state for the two devices: `pad` the host's pads joined, `keys` the
-    /// keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    /// A poll's state for the two devices: `pad` the host's pads joined, `mnk_pad` the
+    /// mouse & keyboard stand-in pad, and `keys` the raw keyboard keys.
+    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, mnk_pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // As larp: while larp-gpu holds the title at its menu until its pipelines are made
         // (the "Compiling pipelines" banner), it gets no presses, so a press cannot start
         // the world before them.
         let holding = larp_gpu::pipeline::holding_input();
-        if holding && (pad.pressed() || !keys.is_empty()) {
+        if holding && (pad.pressed() || mnk_pad.pressed() || !keys.is_empty()) {
             once(64, format_args!("presses held back while pipelines compile (as larp); press again when the banner is gone"));
         }
-        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
-        self.update(devices, PAD, Value::Pad(with_keys(pad, &typed)), now, &mut events);
+        let (pad, mnk_pad, keys) = if holding {
+            (PadState::default(), PadState::default(), Vec::new())
+        } else {
+            (pad, mnk_pad, keys)
+        };
+        self.update(devices, PAD, Value::Pad(with_keys(pad, &mnk_pad)), now, &mut events);
         self.update(devices, KEYBOARD, Value::Keys(keys), now, &mut events);
         events
     }

@@ -16,6 +16,7 @@ pub mod kernel;
 pub mod memory;
 pub mod mf;
 pub mod misc;
+pub mod mnk;
 pub mod net;
 pub mod printf;
 pub mod runtime;

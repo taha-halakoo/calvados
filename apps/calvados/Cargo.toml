@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 larp-pe.workspace = true
+larp-core.workspace = true
 larp-formats.workspace = true
 larp-opus.workspace = true
 larp-deflate.workspace = true
