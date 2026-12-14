@@ -1,0 +1,614 @@
+//! Unified persistent & live settings store for the Calvados Control Center (`F10`).
+//!
+//! Persisted in `~/Games/calvados/settings.ini`. Explicit `CALVADOS_*` / `LARP_*` environment
+//! variables passed on the command line take precedence over `settings.ini` at launch, while
+//! changes made in the Control Center apply immediately (when live-supported) and save back
+//! to `settings.ini`.
+//!
+//! Permanent rule (`AGENTS.md`): every new Calvados feature, toggle, or tunable parameter
+//! MUST be registered here and exposed in the `F10` Control Center (`gpu/settings_ui.{rs,m}`).
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use crate::host::mnk::PromptMode;
+
+/// Full settings snapshot for Calvados.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    // ---- Display & Graphics ----
+    pub resolution: String,       // "auto", "native", or "WxH" (restart)
+    pub ultrawide: bool,          // auto-enable ultrawide patches (restart)
+    pub fullscreen: bool,         // windowed by default (live)
+    pub vsync: bool,              // CAMetalLayer displaySyncEnabled (live)
+    pub max_drawables: u32,       // 2 (low latency) or 3 (smooth) (live)
+    pub hdr: bool,                // HDR output (live)
+    pub fov_scale: f64,           // 0.5..=2.0 (restart)
+    pub hud_scale: f64,           // 0.8..=2.0 (restart)
+    pub hud_mode: u8,             // 0=Scaled 4K, 1=Native, 2=HUD-only (live)
+
+    // ---- Upscaler & Frame Generation ----
+    pub upscaler: u32,            // 1=MetalFX Temporal, 0=Game TAA2 (live)
+    pub render_scale: f64,        // 0.25..=1.0 (live)
+    pub sharpen_strength: f64,    // 0.0..=1.0 (live)
+    pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
+    pub frame_gen: u32,           // 0=Off, 1=2x MVFI/MetalFX (live)
+
+    // ---- Ray Tracing, Shaders & Post-Processing ----
+    pub rt_live_trace: bool,      // live ray-query toggle (empty TLAS when off) (live)
+    pub rt_bvh_startup: bool,     // startup BVH building (CALVADOS_RT) (restart)
+    pub mesh_batch: bool,         // LARP_MESH_BATCH (live)
+    pub texture_mip_drop: u32,    // 0..=4 mip levels dropped (live)
+    pub vram_budget_gb: u32,      // 0=Auto, else GiB cap (live)
+    pub postfx_dof: bool,         // Depth of Field (restart)
+    pub postfx_vignette: bool,    // Vignette (restart)
+    pub postfx_dark_edges: bool,  // Dark Edges gradient (restart)
+    pub postfx_heat_haze: bool,   // Heat Haze shimmer (restart)
+
+    // ---- Performance HUD Overlay (F12) ----
+    pub overlay_visible: bool,    // live
+    pub overlay_mode: u32,        // 0=Bar, 1=Minimal Pill, 2=Detailed (live)
+    pub overlay_corner: u32,      // 0=TL, 1=TR, 2=BL, 3=BR (live)
+
+    // ---- Audio ----
+    pub master_volume: f32,       // 0.0..=1.5 (live)
+    pub muted: bool,              // live
+
+    // ---- Input, Mouse, Keyboard, Prompts & Controller ----
+    pub mnk_enabled: bool,        // live
+    pub native_aim: bool,         // 1:1 raw mouse aiming (live)
+    pub aim_sensitivity: f32,     // 0.0001..=0.01 (live)
+    pub invert_y: bool,           // live
+    pub prompt_mode: u32,         // 0=Auto, 1=Keys, 2=PlayStation, 3=Xbox (live)
+    pub vibration_enabled: bool,  // controller rumble (live)
+    pub vibration_intensity: f32, // 0.0..=1.0 (live)
+
+    // ---- System / Advanced ----
+    pub watchdog_fed: bool,       // CALVADOS_WATCHDOG=fed (restart)
+    pub convert_check: bool,      // CALVADOS_CONVERT_CHECK (restart)
+    pub guard_mode: String,       // "arena" | "off" | "all" (restart)
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            resolution: "auto".to_owned(),
+            ultrawide: true,
+            fullscreen: false,
+            vsync: false,
+            max_drawables: 2,
+            hdr: false,
+            fov_scale: 1.0,
+            hud_scale: 1.0,
+            hud_mode: 0,
+
+            upscaler: larp_gpu::dlss::DLSS,
+            render_scale: 0.50,
+            sharpen_strength: 0.35,
+            sharpen_mode: 0,
+            frame_gen: 0,
+
+            rt_live_trace: true,
+            rt_bvh_startup: true,
+            mesh_batch: true,
+            texture_mip_drop: 0,
+            vram_budget_gb: 0,
+            postfx_dof: true,
+            postfx_vignette: true,
+            postfx_dark_edges: true,
+            postfx_heat_haze: true,
+
+            overlay_visible: true,
+            overlay_mode: 0,
+            overlay_corner: 0,
+
+            master_volume: 1.0,
+            muted: false,
+
+            mnk_enabled: true,
+            native_aim: true,
+            aim_sensitivity: 0.0015,
+            invert_y: false,
+            prompt_mode: 0,
+            vibration_enabled: true,
+            vibration_intensity: 1.0,
+
+            watchdog_fed: true,
+            convert_check: true,
+            guard_mode: "arena".to_owned(),
+        }
+    }
+}
+
+/// Root data directory (`~/Games/calvados`).
+pub fn data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join("Games/calvados")
+}
+
+/// Persistent settings file (`~/Games/calvados/settings.ini`).
+pub fn settings_path() -> PathBuf {
+    data_dir().join("settings.ini")
+}
+
+fn store() -> &'static Mutex<Settings> {
+    static STORE: OnceLock<Mutex<Settings>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Settings::default()))
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+impl Settings {
+    pub fn parse_ini(text: &str) -> Self {
+        let mut s = Self::default();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "resolution" => if !val.is_empty() { s.resolution = val.to_owned(); },
+                "ultrawide" => if let Some(b) = parse_bool(val) { s.ultrawide = b; },
+                "fullscreen" => if let Some(b) = parse_bool(val) { s.fullscreen = b; },
+                "vsync" => if let Some(b) = parse_bool(val) { s.vsync = b; },
+                "max_drawables" => if let Ok(n) = val.parse::<u32>() { s.max_drawables = n.clamp(2, 3); },
+                "hdr" => if let Some(b) = parse_bool(val) { s.hdr = b; },
+                "fov_scale" => if let Ok(f) = val.parse::<f64>() { s.fov_scale = f.clamp(0.5, 2.0); },
+                "hud_scale" => if let Ok(f) = val.parse::<f64>() { s.hud_scale = f.clamp(0.8, 2.0); },
+                "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = n.min(2); },
+
+                "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = if n == 0 { 0 } else { 1 }; },
+                "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.25, 1.0); },
+                "sharpen_strength" => if let Ok(f) = val.parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); },
+                "sharpen_mode" => if let Ok(n) = val.parse::<u32>() { s.sharpen_mode = n.min(1); },
+                "frame_gen" => if let Ok(n) = val.parse::<u32>() { s.frame_gen = n.min(1); },
+
+                "rt_live_trace" => if let Some(b) = parse_bool(val) { s.rt_live_trace = b; },
+                "rt_bvh_startup" => if let Some(b) = parse_bool(val) { s.rt_bvh_startup = b; },
+                "mesh_batch" => if let Some(b) = parse_bool(val) { s.mesh_batch = b; },
+                "texture_mip_drop" => if let Ok(n) = val.parse::<u32>() { s.texture_mip_drop = n.min(4); },
+                "vram_budget_gb" => if let Ok(n) = val.parse::<u32>() { s.vram_budget_gb = n.min(32); },
+                "postfx_dof" => if let Some(b) = parse_bool(val) { s.postfx_dof = b; },
+                "postfx_vignette" => if let Some(b) = parse_bool(val) { s.postfx_vignette = b; },
+                "postfx_dark_edges" => if let Some(b) = parse_bool(val) { s.postfx_dark_edges = b; },
+                "postfx_heat_haze" => if let Some(b) = parse_bool(val) { s.postfx_heat_haze = b; },
+
+                "overlay_visible" => if let Some(b) = parse_bool(val) { s.overlay_visible = b; },
+                "overlay_mode" => if let Ok(n) = val.parse::<u32>() { s.overlay_mode = n.min(2); },
+                "overlay_corner" => if let Ok(n) = val.parse::<u32>() { s.overlay_corner = n.min(3); },
+
+                "master_volume" => if let Ok(f) = val.parse::<f32>() { s.master_volume = f.clamp(0.0, 1.5); },
+                "muted" => if let Some(b) = parse_bool(val) { s.muted = b; },
+
+                "mnk_enabled" => if let Some(b) = parse_bool(val) { s.mnk_enabled = b; },
+                "native_aim" => if let Some(b) = parse_bool(val) { s.native_aim = b; },
+                "aim_sensitivity" => if let Ok(f) = val.parse::<f32>() { s.aim_sensitivity = f.clamp(0.0001, 0.01); },
+                "invert_y" => if let Some(b) = parse_bool(val) { s.invert_y = b; },
+                "prompt_mode" => if let Ok(n) = val.parse::<u32>() { s.prompt_mode = n.min(3); },
+                "vibration_enabled" => if let Some(b) = parse_bool(val) { s.vibration_enabled = b; },
+                "vibration_intensity" => if let Ok(f) = val.parse::<f32>() { s.vibration_intensity = f.clamp(0.0, 1.0); },
+
+                "watchdog_fed" => if let Some(b) = parse_bool(val) { s.watchdog_fed = b; },
+                "convert_check" => if let Some(b) = parse_bool(val) { s.convert_check = b; },
+                "guard_mode" => {
+                    let g = val.to_ascii_lowercase();
+                    if matches!(g.as_str(), "arena" | "off" | "all") {
+                        s.guard_mode = g;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn to_ini(&self) -> String {
+        let b = |v: bool| if v { "1" } else { "0" };
+        format!(
+            "\
+# Calvados Control Center settings (F10 overlay).
+# Explicit CALVADOS_* / LARP_* environment variables override these values on launch.
+
+[Display]
+resolution = {}
+ultrawide = {}
+fullscreen = {}
+vsync = {}
+max_drawables = {}
+hdr = {}
+fov_scale = {:.2}
+hud_scale = {:.2}
+hud_mode = {}
+
+[Upscaler]
+upscaler = {}
+render_scale = {:.2}
+sharpen_strength = {:.2}
+sharpen_mode = {}
+frame_gen = {}
+
+[Graphics]
+rt_live_trace = {}
+rt_bvh_startup = {}
+mesh_batch = {}
+texture_mip_drop = {}
+vram_budget_gb = {}
+postfx_dof = {}
+postfx_vignette = {}
+postfx_dark_edges = {}
+postfx_heat_haze = {}
+
+[Overlay]
+overlay_visible = {}
+overlay_mode = {}
+overlay_corner = {}
+
+[Audio]
+master_volume = {:.2}
+muted = {}
+
+[Input]
+mnk_enabled = {}
+native_aim = {}
+aim_sensitivity = {:.5}
+invert_y = {}
+prompt_mode = {}
+vibration_enabled = {}
+vibration_intensity = {:.2}
+
+[System]
+watchdog_fed = {}
+convert_check = {}
+guard_mode = {}
+",
+            self.resolution,
+            b(self.ultrawide),
+            b(self.fullscreen),
+            b(self.vsync),
+            self.max_drawables,
+            b(self.hdr),
+            self.fov_scale,
+            self.hud_scale,
+            self.hud_mode,
+            self.upscaler,
+            self.render_scale,
+            self.sharpen_strength,
+            self.sharpen_mode,
+            self.frame_gen,
+            b(self.rt_live_trace),
+            b(self.rt_bvh_startup),
+            b(self.mesh_batch),
+            self.texture_mip_drop,
+            self.vram_budget_gb,
+            b(self.postfx_dof),
+            b(self.postfx_vignette),
+            b(self.postfx_dark_edges),
+            b(self.postfx_heat_haze),
+            b(self.overlay_visible),
+            self.overlay_mode,
+            self.overlay_corner,
+            self.master_volume,
+            b(self.muted),
+            b(self.mnk_enabled),
+            b(self.native_aim),
+            self.aim_sensitivity,
+            b(self.invert_y),
+            self.prompt_mode,
+            b(self.vibration_enabled),
+            self.vibration_intensity,
+            b(self.watchdog_fed),
+            b(self.convert_check),
+            self.guard_mode,
+        )
+    }
+}
+
+fn set_env_if_unset(key: &str, val: &str) {
+    if std::env::var_os(key).is_none() {
+        // SAFETY: called once during single-threaded startup before title threads spawn.
+        unsafe { std::env::set_var(key, val) };
+    }
+}
+
+/// Loads `~/Games/calvados/settings.ini` at startup (before `gpu_caches` and `hooks::install`),
+/// applying saved settings unless explicitly overridden by command-line environment variables.
+pub fn init_early() {
+    let path = settings_path();
+    let mut s = match std::fs::read_to_string(&path) {
+        Ok(text) => Settings::parse_ini(&text),
+        Err(_) => {
+            let def = Settings::default();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, def.to_ini());
+            def
+        }
+    };
+
+    // Respect explicit command-line env vars by mirroring them into the active snapshot.
+    if let Ok(v) = std::env::var("CALVADOS_RESOLUTION") { s.resolution = v; }
+    if let Ok(v) = std::env::var("CALVADOS_ULTRAWIDE") && let Some(b) = parse_bool(&v) { s.ultrawide = b; }
+    if std::env::var_os("CALVADOS_FULLSCREEN").is_some() { s.fullscreen = true; }
+    if let Ok(v) = std::env::var("LARP_VSYNC") && let Some(b) = parse_bool(&v) { s.vsync = b; }
+    if let Ok(v) = std::env::var("CALVADOS_FOV") && let Ok(f) = v.trim().parse::<f64>() { s.fov_scale = f.clamp(0.5, 2.0); }
+    if let Ok(v) = std::env::var("CALVADOS_HUD_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.hud_scale = f.clamp(0.8, 2.0); }
+    if let Ok(v) = std::env::var("CALVADOS_RENDER_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.render_scale = f.clamp(0.25, 1.0); }
+    if let Ok(v) = std::env::var("CALVADOS_SHARPEN") && let Ok(f) = v.trim().parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); }
+    if let Ok(v) = std::env::var("CALVADOS_FRAME_GEN") && let Some(b) = parse_bool(&v) { s.frame_gen = u32::from(b); }
+    if let Ok(v) = std::env::var("CALVADOS_RT") && v.trim().eq_ignore_ascii_case("off") {
+        s.rt_bvh_startup = false;
+        s.rt_live_trace = false;
+    }
+    if let Ok(v) = std::env::var("LARP_MESH_BATCH") && let Some(b) = parse_bool(&v) { s.mesh_batch = b; }
+    if let Ok(v) = std::env::var("CALVADOS_OVERLAY") && let Some(b) = parse_bool(&v) { s.overlay_visible = b; }
+    if let Ok(v) = std::env::var("CALVADOS_MNK") && let Some(b) = parse_bool(&v) { s.mnk_enabled = b; }
+    if let Ok(v) = std::env::var("CALVADOS_PROMPTS") && let Some(pm) = PromptMode::parse(&v) {
+        s.prompt_mode = prompt_to_u32(pm);
+    }
+    if let Ok(v) = std::env::var("CALVADOS_CONVERT_CHECK") && let Some(b) = parse_bool(&v) { s.convert_check = b; }
+    if let Ok(v) = std::env::var("CALVADOS_GUARD") { s.guard_mode = v; }
+
+    // Push startup-time settings into env vars only if not explicitly set on CLI.
+    if !s.resolution.eq_ignore_ascii_case("auto") {
+        set_env_if_unset("CALVADOS_RESOLUTION", &s.resolution);
+    }
+    if !s.ultrawide {
+        set_env_if_unset("CALVADOS_ULTRAWIDE", "0");
+    }
+    if s.fullscreen {
+        set_env_if_unset("CALVADOS_FULLSCREEN", "1");
+    }
+    if s.vsync {
+        set_env_if_unset("LARP_VSYNC", "1");
+    }
+    if (s.fov_scale - 1.0).abs() > 1e-3 {
+        set_env_if_unset("CALVADOS_FOV", &format!("{:.2}", s.fov_scale));
+    }
+    if (s.hud_scale - 1.0).abs() > 1e-3 {
+        set_env_if_unset("CALVADOS_HUD_SCALE", &format!("{:.2}", s.hud_scale));
+    }
+    set_env_if_unset("CALVADOS_RENDER_SCALE", &format!("{:.2}", s.render_scale));
+    set_env_if_unset("CALVADOS_SHARPEN", &format!("{:.2}", s.sharpen_strength));
+    set_env_if_unset("CALVADOS_FRAME_GEN", &s.frame_gen.to_string());
+    if !s.rt_bvh_startup {
+        set_env_if_unset("CALVADOS_RT", "off");
+        set_env_if_unset("LARP_RT", "off");
+    }
+    set_env_if_unset("LARP_MESH_BATCH", if s.mesh_batch { "1" } else { "0" });
+    if !s.overlay_visible {
+        set_env_if_unset("CALVADOS_OVERLAY", "0");
+    }
+    if !s.mnk_enabled {
+        set_env_if_unset("CALVADOS_MNK", "0");
+    }
+    if s.watchdog_fed {
+        set_env_if_unset("CALVADOS_WATCHDOG", "fed");
+    }
+    if !s.convert_check {
+        set_env_if_unset("CALVADOS_CONVERT_CHECK", "0");
+    }
+    if s.guard_mode != "arena" {
+        set_env_if_unset("CALVADOS_GUARD", &s.guard_mode);
+    }
+
+    // Apply pre-entry larp-gpu & host settings immediately.
+    larp_gpu::shader_cache::ask_depth_of_field(s.postfx_dof);
+    larp_gpu::shader_cache::ask_vignette(s.postfx_vignette);
+    larp_gpu::shader_cache::ask_dark_edges(s.postfx_dark_edges);
+    larp_gpu::shader_cache::ask_heat_haze(s.postfx_heat_haze);
+    larp_gpu::sharpen::ask(s.sharpen_strength);
+    larp_gpu::sharpen::ask_mode(s.sharpen_mode);
+    larp_gpu::hdr::ask_hdr(s.hdr);
+    larp_gpu::cardmem::ask_texture_drop(s.texture_mip_drop);
+    if s.vram_budget_gb > 0 {
+        larp_gpu::cardmem::ask(Some(u64::from(s.vram_budget_gb) << 30));
+    }
+    larp_gpu::rt_set_live_trace(s.rt_live_trace);
+    larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
+    crate::host::wasapi::set_master_volume(s.master_volume);
+    crate::host::wasapi::set_muted(s.muted);
+    crate::host::gameinput::set_vibration_enabled(s.vibration_enabled);
+    crate::host::gameinput::set_vibration_intensity(s.vibration_intensity);
+
+    *store().lock().unwrap_or_else(|e| e.into_inner()) = s;
+    eprintln!("calvados: settings loaded ({}; press F10 in-game for Control Center)", path.display());
+}
+
+pub fn prompt_to_u32(m: PromptMode) -> u32 {
+    match m {
+        PromptMode::Auto => 0,
+        PromptMode::Keys => 1,
+        PromptMode::PlayStation => 2,
+        PromptMode::Xbox => 3,
+    }
+}
+
+pub fn u32_to_prompt(v: u32) -> PromptMode {
+    match v {
+        1 => PromptMode::Keys,
+        2 => PromptMode::PlayStation,
+        3 => PromptMode::Xbox,
+        _ => PromptMode::Auto,
+    }
+}
+
+/// Returns a cloned snapshot of current settings.
+pub fn snapshot() -> Settings {
+    store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Saves the current snapshot to `~/Games/calvados/settings.ini`.
+pub fn save() -> Result<(), String> {
+    let s = snapshot();
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, s.to_ini()).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Mutates settings, applies every live-supported subsystem immediately, and persists to disk.
+pub fn update_and_apply(f: impl FnOnce(&mut Settings)) {
+    let s = {
+        let mut g = store().lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g);
+        g.clone()
+    };
+    apply_live(&s);
+    let _ = save();
+}
+
+/// Resets all settings to defaults, applies live ones, and saves `settings.ini`.
+pub fn reset_defaults() {
+    update_and_apply(|s| *s = Settings::default());
+}
+
+/// Pushes all live-adjustable fields of `s` into the active runtime subsystems.
+pub fn apply_live(s: &Settings) {
+    // Display (AppKit CAMetalLayer & window)
+    crate::gpu::set_vsync(s.vsync);
+    crate::gpu::set_max_drawables(s.max_drawables);
+    crate::gpu::set_fullscreen(s.fullscreen);
+    larp_gpu::hdr::ask_hdr(s.hdr);
+    crate::hooks::ultrawide::set_live_hud_mode(s.hud_mode);
+
+    // Upscaler & Frame Generation
+    larp_gpu::dlss::ask_upscaler(Some(if s.upscaler == 0 {
+        larp_gpu::dlss::OWN
+    } else {
+        larp_gpu::dlss::DLSS
+    }));
+    larp_gpu::dlss::ask_scale(s.render_scale);
+    larp_gpu::sharpen::ask(s.sharpen_strength);
+    larp_gpu::sharpen::ask_mode(s.sharpen_mode);
+    larp_gpu::dlssfg::ask(s.frame_gen);
+
+    // Ray Tracing, Shaders & Memory
+    larp_gpu::rt_set_live_trace(s.rt_live_trace);
+    larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
+    larp_gpu::cardmem::ask_texture_drop(s.texture_mip_drop);
+    larp_gpu::cardmem::ask(if s.vram_budget_gb == 0 {
+        None
+    } else {
+        Some(u64::from(s.vram_budget_gb) << 30)
+    });
+    larp_gpu::shader_cache::ask_depth_of_field(s.postfx_dof);
+    larp_gpu::shader_cache::ask_vignette(s.postfx_vignette);
+    larp_gpu::shader_cache::ask_dark_edges(s.postfx_dark_edges);
+    larp_gpu::shader_cache::ask_heat_haze(s.postfx_heat_haze);
+
+    // Performance HUD Overlay (F12)
+    crate::gpu::set_overlay_state(s.overlay_visible, s.overlay_mode, s.overlay_corner);
+
+    // Audio
+    crate::host::wasapi::set_master_volume(s.master_volume);
+    crate::host::wasapi::set_muted(s.muted);
+
+    // Input, Mouse, Keyboard, Prompts & Controller Vibration
+    crate::host::mnk::set_enabled(s.mnk_enabled);
+    crate::host::mnk::set_native_aim(s.native_aim);
+    crate::host::mnk::set_aim_sensitivity(s.aim_sensitivity);
+    crate::host::mnk::set_invert_y(s.invert_y);
+    crate::hooks::prompts::set_live_mode(u32_to_prompt(s.prompt_mode));
+    crate::host::gameinput::set_vibration_enabled(s.vibration_enabled);
+    crate::host::gameinput::set_vibration_intensity(s.vibration_intensity);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn ini_roundtrip_preserves_every_field() {
+        let orig = Settings {
+            resolution: "2560x1080".to_owned(),
+            ultrawide: false,
+            fullscreen: true,
+            vsync: true,
+            max_drawables: 3,
+            hdr: true,
+            fov_scale: 1.15,
+            hud_scale: 0.90,
+            hud_mode: 2,
+            upscaler: 0,
+            render_scale: 0.67,
+            sharpen_strength: 0.55,
+            sharpen_mode: 1,
+            frame_gen: 1,
+            rt_live_trace: false,
+            rt_bvh_startup: false,
+            mesh_batch: false,
+            texture_mip_drop: 2,
+            vram_budget_gb: 16,
+            postfx_dof: false,
+            postfx_vignette: false,
+            postfx_dark_edges: false,
+            postfx_heat_haze: false,
+            overlay_visible: false,
+            overlay_mode: 2,
+            overlay_corner: 3,
+            master_volume: 0.75,
+            muted: true,
+            mnk_enabled: false,
+            native_aim: false,
+            aim_sensitivity: 0.0025,
+            invert_y: true,
+            prompt_mode: 2,
+            vibration_enabled: false,
+            vibration_intensity: 0.40,
+            watchdog_fed: false,
+            convert_check: false,
+            guard_mode: "off".to_owned(),
+        };
+        let ini = orig.to_ini();
+        let parsed = Settings::parse_ini(&ini);
+        assert_eq!(parsed.resolution, orig.resolution);
+        assert_eq!(parsed.ultrawide, orig.ultrawide);
+        assert_eq!(parsed.fullscreen, orig.fullscreen);
+        assert_eq!(parsed.vsync, orig.vsync);
+        assert_eq!(parsed.max_drawables, orig.max_drawables);
+        assert_eq!(parsed.hdr, orig.hdr);
+        assert!((parsed.fov_scale - orig.fov_scale).abs() < 1e-3);
+        assert!((parsed.hud_scale - orig.hud_scale).abs() < 1e-3);
+        assert_eq!(parsed.hud_mode, orig.hud_mode);
+        assert_eq!(parsed.upscaler, orig.upscaler);
+        assert!((parsed.render_scale - orig.render_scale).abs() < 1e-3);
+        assert!((parsed.sharpen_strength - orig.sharpen_strength).abs() < 1e-3);
+        assert_eq!(parsed.sharpen_mode, orig.sharpen_mode);
+        assert_eq!(parsed.frame_gen, orig.frame_gen);
+        assert_eq!(parsed.rt_live_trace, orig.rt_live_trace);
+        assert_eq!(parsed.rt_bvh_startup, orig.rt_bvh_startup);
+        assert_eq!(parsed.mesh_batch, orig.mesh_batch);
+        assert_eq!(parsed.texture_mip_drop, orig.texture_mip_drop);
+        assert_eq!(parsed.vram_budget_gb, orig.vram_budget_gb);
+        assert_eq!(parsed.postfx_dof, orig.postfx_dof);
+        assert_eq!(parsed.postfx_vignette, orig.postfx_vignette);
+        assert_eq!(parsed.postfx_dark_edges, orig.postfx_dark_edges);
+        assert_eq!(parsed.postfx_heat_haze, orig.postfx_heat_haze);
+        assert_eq!(parsed.overlay_visible, orig.overlay_visible);
+        assert_eq!(parsed.overlay_mode, orig.overlay_mode);
+        assert_eq!(parsed.overlay_corner, orig.overlay_corner);
+        assert!((parsed.master_volume - orig.master_volume).abs() < 1e-3);
+        assert_eq!(parsed.muted, orig.muted);
+        assert_eq!(parsed.mnk_enabled, orig.mnk_enabled);
+        assert_eq!(parsed.native_aim, orig.native_aim);
+        assert!((parsed.aim_sensitivity - orig.aim_sensitivity).abs() < 1e-5);
+        assert_eq!(parsed.invert_y, orig.invert_y);
+        assert_eq!(parsed.prompt_mode, orig.prompt_mode);
+        assert_eq!(parsed.vibration_enabled, orig.vibration_enabled);
+        assert!((parsed.vibration_intensity - orig.vibration_intensity).abs() < 1e-3);
+        assert_eq!(parsed.watchdog_fed, orig.watchdog_fed);
+        assert_eq!(parsed.convert_check, orig.convert_check);
+        assert_eq!(parsed.guard_mode, orig.guard_mode);
+    }
+}

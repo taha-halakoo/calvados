@@ -1065,3 +1065,30 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: imports ok.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, `console_insn: pre-patched 6 CLZERO loop(s), 8 CLWB/CLFLUSHOPT, 4 MONITORX/MWAITX before entry`, all sections sealed via `image::protect`.
 - **Open / next run:** User runs GTA VI into the world to confirm: (1) zero horizontal streaks/shredded geometry and proper lighting, (2) zero Rosetta `TranslationCacheJit.cpp:197` crashes (`console_insn: pre-patched 6 CLZERO loop(s), 8 CLWB/CLFLUSHOPT, 4 MONITORX/MWAITX before entry` at startup), (3) dramatically lower input latency (`maximumDrawableCount=2`, `displaySyncEnabled=NO`, FG off by default) and higher real FPS (`R9G9B9E5` native 4 B/px + no FG overhead). Also check `last-run.log` for any `R32G32B32 typed buffer SRV on GPU-owned buffer` warning or remaining lighting/darkness issues.
+
+## 2026-12-14 (12:50), Antigravity (Gemini 4 Neon): fix XMemAllocatePhysicalPages read-only table crash, 16 KiB HUD_MEM split, and build F10 Control Center + Mods Manager
+- **Done:**
+  - **Startup crash & Rosetta SMC fix (`apps/calvados/src/patch.rs`, `hooks/memory.rs`, `hooks/ultrawide.rs`, `crates/larp-ultrawide/src/{patches.rs,lib.rs}`):**
+    - Fixed `access violation (writing 0x154fb0030) at XMemAllocatePhysicalPages+0x20b` introduced by `6d5325c`: `hooks/memory.rs` allocated GTA VI's writable 256 KiB `alias_page_table` via `patch::near()`, which `patch::seal()` turned read-only (`PROT_READ | PROT_EXEC`). Added `patch::near_data()` (`PROT_READ | PROT_WRITE`, never sealed to RX) and moved `alias_page_table` onto it.
+    - Split `larp-ultrawide`'s `HUD_MEM` (`0x8000`) on Apple Silicon's 16 KiB hardware page boundary (`HUD_DATA_SIZE = 0x4000`) via `patch::near_split()`: `[0..0x4000)` is sealed `RW` (runtime `tids` `lock cmpxchg`, scaled UI size, and live switch byte) and `[0x4000..0x8000)` is sealed `RX` (HUD stubs). Eliminates both read-only faults on HUD writes and Rosetta 2 SMC page-fault traps on `HUD_UPDATE`.
+  - **Dedicated `F10` / `Cmd+,` Control Center overlay (`apps/calvados/src/settings.rs`, `gpu/settings_ui.{rs,m}`, `gpu/appkit.m`, `gpu/overlay.m`, `gpu/mod.rs`, `build.rs`, `main.rs`):**
+    - Built a separate dark frosted-glass native macOS `NSPanel` (`NSVisualEffectView`, 8 sidebar tabs) distinct from the `F12` performance HUD, persisting to `~/Games/calvados/settings.ini` (CLI env vars take precedence at launch). Auto-unlocks cursor and suppresses game key/mouse input while open (`F10` / `Cmd+,` / `Esc`).
+    - Wired real-time live controls across all subsystems:
+      - Display & Graphics (`vsync`, `max_drawables` 2/3, `fullscreen`, `hdr`, live ultrawide `hud_mode`, plus startup `resolution`/`ultrawide`/`fov`/`hud_scale`).
+      - Upscaler & FG (`MetalFX Temporal / TAA2`, live `render_scale` + 6 quick presets, live `AMD RCAS/CAS` mode & strength, live `Frame Gen Off / 2x`).
+      - Ray Tracing & Shaders (live `larp_gpu::rt_set_live_trace` empty-TLAS bypass, startup BVH toggle, live `meshfallback::set_batch_enabled`, live `texture_mip_drop`, live `vram_budget_gb`, Post-FX shader strips, folder launchers).
+      - Audio (lock-free CoreAudio `master_volume` 0–150% + `muted` in `host/wasapi.rs` + live Hz/callbacks/underruns telemetry).
+      - Input, Controller & Keybindings (live MnK toggle, 1:1 Native Aim, Aim Sensitivity, Invert Y, Cursor Lock button, live Scaleform Button Prompts `Auto/Keys/PlayStation/Xbox`, CoreHaptics controller rumble via `GCController.haptics` + Intensity + `Test Rumble`, and live-reloading embedded `bindings.ini` editor).
+      - Performance HUD (`F12` visible / mode / corner) & System (Watchdog, Convert Check, XMem Guard, folder/file links, 1-click presets, Reset Defaults).
+  - **Mods Manager (`apps/calvados/src/mods.rs`, `host/mod.rs`):**
+    - Manages `~/Games/calvados/mods/` + `mods.ini` with native macOS `NSOpenPanel` `+ Install Mod...` (`.zip`, folders, `.dxil`/`.hlsl`, `.ini`, loose files), enable/disable, priority Up/Down, and removal.
+    - Integrates enabled loose-file overrides (`<mod>/files/<rel>`) into `host::host_path` (zero-overhead `AtomicBool` fast path when inactive) and syncs enabled `.dxil` shader mods into `~/Games/calvados/shader-replace/`.
+  - **Permanent rule (`AGENTS.md`):** Added mandatory rule requiring every future Calvados feature/toggle/setting to have a direct connected control in the `F10` Control Center overlay.
+- **Checked:**
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok (zero Objective-C warnings in `appkit.m`, `overlay.m`, `settings_ui.m`).
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline`: **25 passed, 0 failed** (including new `patch::tests::near_data_and_split_survive_seal`, `settings::tests::ini_roundtrip_preserves_every_field`, and `mods::tests::install_toggle_reorder_and_override_resolution`).
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: all probes passed (RT build, RayQuery, R32->R9 alias, mesh_ring_uav, sparse_buf, R9G9B9E5_UAV, R32G32B32_SRV, MetalFX SR/SR67/FG).
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: **21/21 passed** each.
+  - `scripts/calvados-check-imports.sh`: imports ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, `settings.ini` loaded, 115 ultrawide patches on split 16 KiB `HUD_MEM`, `alias_page_table` on RW `near_data`, `6 CLZERO + 8 CLWB + 4 MONITORX/MWAITX` pre-patched, zero warnings.
+- **Open / next run:** User runs GTA VI into the world to verify: (1) clean boot past `XMemAllocatePhysicalPages` into gameplay with all `6d5325c` meshbatch/R32G32B32/low-latency fixes active, (2) zero Rosetta `handle_jit_breakpoint` crashes, and (3) pressing `F10` (or `Cmd+,`) in-game opens the new Control Center cleanly with live adjustments across Graphics, Upscaler/FG, RT/Shaders, Audio, Input/Rumble/Keybindings, and Mods Manager.

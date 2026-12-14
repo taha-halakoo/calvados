@@ -127,6 +127,8 @@ pub fn settle() -> bool {
     patches::GATE.settle()
 }
 
+pub use patches::{HUD_DATA_SIZE, HUD_MEM};
+
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale` (4K proportions: at least 3840x2160 in both directions, so
 /// 3840x2400 at 16:10), which the Series S UI plane's target is sized to:

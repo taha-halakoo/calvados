@@ -5,6 +5,7 @@ pub mod convert_check;
 pub mod d3dmetal;
 pub mod overlay;
 pub mod platform;
+pub mod settings_ui;
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
@@ -24,6 +25,56 @@ unsafe extern "C" {
     fn calvados_layer_next_drawable(layer: *mut c_void) -> *mut c_void;
     fn calvados_main_display(width: *mut u32, height: *mut u32, hz: *mut u32);
     fn calvados_gpu_name(out: *mut c_char, size: usize);
+    fn calvados_display_set_vsync(on: i32);
+    fn calvados_display_get_vsync() -> i32;
+    fn calvados_display_set_max_drawables(count: u32);
+    fn calvados_display_get_max_drawables() -> u32;
+    fn calvados_display_set_fullscreen(on: i32);
+    fn calvados_display_is_fullscreen() -> i32;
+    fn calvados_overlay_set_state(visible: i32, mode: u32, corner: u32);
+    fn calvados_overlay_get_state(visible: *mut i32, mode: *mut u32, corner: *mut u32);
+}
+
+pub fn set_vsync(on: bool) {
+    // SAFETY: dispatches safely to main thread in `appkit.m`.
+    unsafe { calvados_display_set_vsync(i32::from(on)) };
+}
+
+pub fn get_vsync() -> bool {
+    // SAFETY: safe getter in `appkit.m`.
+    unsafe { calvados_display_get_vsync() != 0 }
+}
+
+pub fn set_max_drawables(count: u32) {
+    // SAFETY: dispatches safely to main thread in `appkit.m`.
+    unsafe { calvados_display_set_max_drawables(count) };
+}
+
+pub fn get_max_drawables() -> u32 {
+    // SAFETY: safe getter in `appkit.m`.
+    unsafe { calvados_display_get_max_drawables() }
+}
+
+pub fn set_fullscreen(on: bool) {
+    // SAFETY: dispatches safely to main thread in `appkit.m`.
+    unsafe { calvados_display_set_fullscreen(i32::from(on)) };
+}
+
+pub fn is_fullscreen() -> bool {
+    // SAFETY: safe getter in `appkit.m`.
+    unsafe { calvados_display_is_fullscreen() != 0 }
+}
+
+pub fn set_overlay_state(visible: bool, mode: u32, corner: u32) {
+    // SAFETY: dispatches safely to main thread in `overlay.m`.
+    unsafe { calvados_overlay_set_state(i32::from(visible), mode, corner) };
+}
+
+pub fn get_overlay_state() -> (bool, u32, u32) {
+    let (mut v, mut m, mut c) = (1, 0, 0);
+    // SAFETY: three valid out pointers.
+    unsafe { calvados_overlay_get_state(&mut v, &mut m, &mut c) };
+    (v != 0, m, c)
 }
 
 /// A window of the title: its handle (the title's HWND) and the AppKit objects behind it.
@@ -101,6 +152,10 @@ pub fn create_window(hwnd: usize, width: i32, height: i32) -> Window {
         Window { hwnd, view: calvados_window_view(w) as usize, layer: calvados_window_layer(w) as usize, native: w as usize }
     };
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push(win);
+    let s = crate::settings::snapshot();
+    set_vsync(s.vsync);
+    set_max_drawables(s.max_drawables);
+    set_overlay_state(s.overlay_visible, s.overlay_mode, s.overlay_corner);
     win
 }
 

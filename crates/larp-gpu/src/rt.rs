@@ -197,6 +197,26 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// Live ray-query toggle (from the Control Center): when `true`, ray-query shaders bind
+/// `ready.empty` (zero-cost empty TLAS) on the next frame without touching built BVHs, and
+/// flipping back to `false` immediately restores real hardware ray queries.
+static LIVE_TRACE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables (`true`) or bypasses (`false`, binds empty TLAS) hardware ray queries live.
+pub fn set_live_trace(enabled: bool) {
+    LIVE_TRACE_EMPTY.store(!enabled, Ordering::Relaxed);
+}
+
+/// True when live ray queries bind real TLAS structures (false when bypassed or `LARP_RT=off`).
+pub fn live_trace() -> bool {
+    !off() && !LIVE_TRACE_EMPTY.load(Ordering::Relaxed)
+}
+
+/// True when startup BVH building is enabled (`LARP_RT` is not `off`).
+pub fn bvh_enabled() -> bool {
+    !off()
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -1390,7 +1410,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title
+    if !LIVE_TRACE_EMPTY.load(Ordering::Relaxed)
+        && let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);

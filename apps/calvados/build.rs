@@ -18,8 +18,9 @@ fn main() {
         _ => "x86_64",
     };
     println!("cargo:rerun-if-changed=src/gpu/overlay.m");
+    println!("cargo:rerun-if-changed=src/gpu/settings_ui.m");
     let mut objs = Vec::new();
-    for src in ["appkit", "overlay"] {
+    for src in ["appkit", "overlay", "settings_ui"] {
         let obj = out.join(format!("{src}.o"));
         let status = Command::new("clang")
             .args(["-arch", arch, "-fno-objc-arc", "-O2", "-Wall", "-c", &format!("src/gpu/{src}.m"), "-o"])
@@ -35,7 +36,7 @@ fn main() {
     assert!(status.success(), "archiving appkit.o failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=calvados_appkit");
-    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "CoreText", "Foundation", "GameController", "AudioToolbox", "IOKit"] {
+    for f in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "CoreText", "CoreHaptics", "Foundation", "GameController", "AudioToolbox", "IOKit"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
 }

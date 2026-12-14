@@ -1025,8 +1025,63 @@ extern "win64" fn device_status(this: *const Device) -> u32 {
     let device = unsafe { &*this };
     if device.hub().state().slots[device.index].connected { STATUS_CONNECTED } else { 0 }
 }
-// shortcut: rumble is taken and not felt (GameController's haptics are not wired yet).
-extern "win64" fn set_rumble(_: *const Device, _params: *const [f32; 4]) {}
+unsafe extern "C" {
+    fn calvados_input_set_rumble(low: f32, high: f32);
+}
+
+static VIBRATION_ENABLED: AtomicBool = AtomicBool::new(true);
+static VIBRATION_INTENSITY_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+pub fn set_vibration_enabled(on: bool) {
+    VIBRATION_ENABLED.store(on, Ordering::Relaxed);
+    if !on {
+        // SAFETY: safe C entry point in `appkit.m`.
+        unsafe { calvados_input_set_rumble(0.0, 0.0) };
+    }
+}
+
+pub fn vibration_enabled() -> bool {
+    VIBRATION_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_vibration_intensity(intensity: f32) {
+    let v = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 1.0 };
+    VIBRATION_INTENSITY_BITS.store(v.to_bits(), Ordering::Relaxed);
+}
+
+pub fn vibration_intensity() -> f32 {
+    f32::from_bits(VIBRATION_INTENSITY_BITS.load(Ordering::Relaxed))
+}
+
+/// Fires a short test rumble pulse on any connected controller (from the Control Center).
+pub fn test_rumble() {
+    let scale = if vibration_enabled() { vibration_intensity() } else { 0.0 };
+    if scale <= 0.0 {
+        return;
+    }
+    // SAFETY: safe C entry point in `appkit.m`.
+    unsafe { calvados_input_set_rumble(0.65 * scale, 0.50 * scale) };
+    let _ = std::thread::Builder::new().name("calvados: rumble-test".into()).spawn(|| {
+        std::thread::sleep(Duration::from_millis(220));
+        // SAFETY: safe C entry point in `appkit.m`.
+        unsafe { calvados_input_set_rumble(0.0, 0.0) };
+    });
+}
+
+extern "win64" fn set_rumble(_: *const Device, params: *const [f32; 4]) {
+    if params.is_null() || !VIBRATION_ENABLED.load(Ordering::Relaxed) {
+        // SAFETY: safe C entry point in `appkit.m`.
+        unsafe { calvados_input_set_rumble(0.0, 0.0) };
+        return;
+    }
+    // SAFETY: GameInput passes `const GameInputRumbleParams*` (4 floats: low, high, leftTrigger, rightTrigger).
+    let p = unsafe { *params };
+    let scale = f32::from_bits(VIBRATION_INTENSITY_BITS.load(Ordering::Relaxed));
+    let low = (p[0].max(p[2] * 0.5) * scale).clamp(0.0, 1.0);
+    let high = (p[1].max(p[3] * 0.5) * scale).clamp(0.0, 1.0);
+    // SAFETY: safe C entry point in `appkit.m`.
+    unsafe { calvados_input_set_rumble(low, high) };
+}
 extern "win64" fn unsupported(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }

@@ -51,6 +51,39 @@ const VT_LPWSTR: u16 = 31;
 pub(crate) const VT_BLOB: u16 = 65;
 
 pub(crate) const DEFAULT_RATE: u32 = 48_000;
+
+/// Global live audio controls (wired to the F10 Control Center overlay; lock-free on CoreAudio thread).
+static MASTER_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static MASTER_MUTED: AtomicBool = AtomicBool::new(false);
+static TOTAL_CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SAMPLE_RATE: AtomicU32 = AtomicU32::new(DEFAULT_RATE);
+
+pub fn set_master_volume(vol: f32) {
+    let clamped = if vol.is_finite() { vol.clamp(0.0, 2.0) } else { 1.0 };
+    MASTER_VOLUME_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+pub fn master_volume() -> f32 {
+    f32::from_bits(MASTER_VOLUME_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_muted(muted: bool) {
+    MASTER_MUTED.store(muted, Ordering::Relaxed);
+}
+
+pub fn is_muted() -> bool {
+    MASTER_MUTED.load(Ordering::Relaxed)
+}
+
+/// Live CoreAudio telemetry: `(sample_rate_hz, callbacks, underruns)`.
+pub fn audio_stats() -> (u32, u64, u64) {
+    (
+        ACTIVE_SAMPLE_RATE.load(Ordering::Relaxed),
+        TOTAL_CALLBACKS.load(Ordering::Relaxed),
+        TOTAL_UNDERRUNS.load(Ordering::Relaxed),
+    )
+}
 const DEFAULT_PERIOD_HNS: i64 = 100_000; // 10 ms in 100 ns units
 const MIN_PERIOD_HNS: i64 = 30_000; // 3 ms
 const DEVICE_ID: &str = "{0.0.0.00000000}.{calvados-default-output}";
@@ -464,6 +497,7 @@ unsafe extern "C" fn coreaudio_render(
     // SAFETY: `ref_con` is `&AudioRing` kept alive by `CoreAudioOutput` until after dispose.
     let ring = unsafe { &*(ref_con as *const AudioRing) };
     ring.callbacks.fetch_add(1, Ordering::Relaxed);
+    TOTAL_CALLBACKS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: CoreAudio passes a valid `AudioBufferList` with at least 1 buffer for interleaved stereo.
     let abl = unsafe { &mut *data };
     if abl.number_buffers == 0 {
@@ -476,9 +510,23 @@ unsafe extern "C" fn coreaudio_render(
     let total_floats = (number_frames as usize * 2).min((ab.data_byte_size as usize) / 4);
     // SAFETY: `ab.data` holds `ab.data_byte_size` writable bytes of float32 stereo PCM.
     let out = unsafe { std::slice::from_raw_parts_mut(ab.data as *mut f32, total_floats) };
-    let (_, audible) = ring.pull_stereo(out);
+    let (pulled, audible) = ring.pull_stereo(out);
+    if pulled < (number_frames as usize) && ring.coreaudio_live.load(Ordering::Relaxed) && audible {
+        TOTAL_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+    }
     if audible && ring.coreaudio_live.load(Ordering::Relaxed) {
         crate::progress::mark_sound_heard();
+    }
+    // Live master volume & mute from the Control Center overlay (lock-free, real-time safe).
+    if MASTER_MUTED.load(Ordering::Relaxed) {
+        out.fill(0.0);
+    } else {
+        let gain = f32::from_bits(MASTER_VOLUME_BITS.load(Ordering::Relaxed));
+        if (gain - 1.0).abs() > 1e-4 {
+            for s in out.iter_mut() {
+                *s = (*s * gain).clamp(-1.0, 1.0);
+            }
+        }
     }
     0
 }
@@ -578,6 +626,7 @@ impl AudioOutput {
         event: Arc<AtomicUsize>,
         require_full_period: bool,
     ) -> Self {
+        ACTIVE_SAMPLE_RATE.store(sample_rate, Ordering::Relaxed);
         let unit = Self::open_unit(&ring, sample_rate);
         if !unit.is_null() {
             ring.coreaudio_live.store(true, Ordering::Release);

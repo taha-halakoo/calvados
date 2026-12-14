@@ -122,6 +122,21 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+
+/// Live-enables (`true`) or bypasses (`false`, binds empty TLAS) hardware ray queries on the next frame.
+pub fn rt_set_live_trace(enabled: bool) {
+    rt::set_live_trace(enabled);
+}
+
+/// True when live hardware ray queries are active (not bypassed and `LARP_RT` is not `off`).
+pub fn rt_live_trace() -> bool {
+    rt::live_trace()
+}
+
+/// True when startup hardware BVH building is enabled (`LARP_RT` is not `off`).
+pub fn rt_bvh_enabled() -> bool {
+    rt::bvh_enabled()
+}
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

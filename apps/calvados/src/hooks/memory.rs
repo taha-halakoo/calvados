@@ -42,8 +42,10 @@ pub fn capacities(hash: &str, base: usize) -> Result<String, String> {
             Err(e) => eprintln!("calvados: hooks: write-combined heap size at title+{rva:#x} not patched: {e}"),
         }
     }
-    // The page table: ours, beside the image (within a RIP-relative reach).
-    let table = crate::patch::near(base + c.alias_page_table, ALIAS_PAGES as usize * 8).map_err(|e| e.to_string())?;
+    // The page table: writable data of ours, beside the image (within RIP-relative reach).
+    // Uses `patch::near_data` (PROT_READ | PROT_WRITE) so `patch::seal` never makes it read-only
+    // when GTA VI passes it to `XMemAllocatePhysicalPages`.
+    let table = crate::patch::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8).map_err(|e| e.to_string())?;
     let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
         let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
         let mut code = [0u8; 7];

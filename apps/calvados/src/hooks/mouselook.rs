@@ -62,6 +62,7 @@ impl AtomicPair {
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOOK_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(true);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static RAW_DELTA16: AtomicPair = AtomicPair::new();
@@ -76,9 +77,33 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+    if !on {
+        RAW_DELTA16.clear();
+    }
+}
+
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn set_sensitivity(rad: f32) {
     let c = if rad.is_finite() { rad } else { DEFAULT_SENS }.clamp(0.00005, 0.05);
     SENS_BITS.store(c.to_bits(), Ordering::Relaxed);
+}
+
+pub fn sensitivity() -> f32 {
+    let bits = SENS_BITS.load(Ordering::Relaxed);
+    if bits == 0 { DEFAULT_SENS } else { f32::from_bits(bits) }
+}
+
+pub fn set_invert_y(invert: bool) {
+    INVERT_Y.store(invert, Ordering::Relaxed);
+}
+
+pub fn invert_y() -> bool {
+    INVERT_Y.load(Ordering::Relaxed)
 }
 
 /// Pushes raw 1/16-point mouse deltas from AppKit into the 1:1 native look accumulator.
@@ -121,7 +146,7 @@ pub fn should_capture() -> bool {
 /// True when 1:1 mouse aiming is actively consuming mouse deltas (so `mnk` does not also inject
 /// right-stick movement).
 pub fn native_look_active() -> bool {
-    installed() && !crate::host::mnk::user_unlocked() && should_capture()
+    installed() && ENABLED.load(Ordering::Relaxed) && !crate::host::mnk::user_unlocked() && should_capture()
 }
 
 /// Detour around `look_pull` (`title+0xe4e3d0`): runs the title's own look function first,
@@ -151,7 +176,7 @@ extern "win64" fn look_pull_hook(block: usize, a1: usize, a2: usize, a3: usize, 
         let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
-    if block_locked || crate::host::mnk::user_unlocked() {
+    if block_locked || !ENABLED.load(Ordering::Relaxed) || crate::host::mnk::user_unlocked() {
         RAW_DELTA16.clear();
         return ret;
     }
@@ -196,14 +221,14 @@ extern "win64" fn look_pull_hook(block: usize, a1: usize, a2: usize, a3: usize, 
     ret
 }
 
-/// Installs the 1:1 native mouse aiming hook for build `b99f876b` when MnK + `NativeAim` are on.
+/// Installs the 1:1 native mouse aiming hook for build `b99f876b` so it can be toggled
+/// live from the Control Center even if initially disabled.
 pub fn install(hash: &str, base: usize) -> Result<Option<String>, String> {
-    if !crate::host::mnk::enabled() || !crate::host::mnk::native_aim() {
-        return Ok(None);
-    }
     if hash != BUILD {
         return Ok(None);
     }
+    let on = crate::host::mnk::enabled() && crate::host::mnk::native_aim();
+    ENABLED.store(on, Ordering::Relaxed);
     let sens = crate::host::mnk::aim_sensitivity();
     set_sensitivity(sens);
     INVERT_Y.store(crate::host::mnk::invert_y(), Ordering::Relaxed);

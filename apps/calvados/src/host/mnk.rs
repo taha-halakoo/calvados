@@ -408,12 +408,39 @@ fn current_bindings() -> Option<Arc<Bindings>> {
     Some(Arc::clone(&s.bindings.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
+/// Runtime live overrides from the Control Center overlay (`0`=unset, `1`=off, `2`=on).
+static LIVE_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LIVE_NATIVE_AIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LIVE_INVERT_Y: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub fn enabled() -> bool {
-    store().is_some()
+    match LIVE_ENABLED.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => store().is_some(),
+    }
+}
+
+pub fn set_enabled(on: bool) {
+    LIVE_ENABLED.store(if on { 2 } else { 1 }, Relaxed);
+    if !on {
+        crate::hooks::mouselook::set_enabled(false);
+    } else {
+        crate::hooks::mouselook::set_enabled(native_aim());
+    }
 }
 
 pub fn native_aim() -> bool {
-    current_bindings().is_some_and(|b| b.native_aim)
+    match LIVE_NATIVE_AIM.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => current_bindings().is_some_and(|b| b.native_aim),
+    }
+}
+
+pub fn set_native_aim(on: bool) {
+    LIVE_NATIVE_AIM.store(if on { 2 } else { 1 }, Relaxed);
+    crate::hooks::mouselook::set_enabled(enabled() && on);
 }
 
 pub fn aim_sensitivity() -> f32 {
@@ -424,8 +451,77 @@ pub fn aim_sensitivity() -> f32 {
     current_bindings().map_or(0.0015, |b| b.aim_sensitivity)
 }
 
+pub fn set_aim_sensitivity(rad: f32) {
+    let c = if rad.is_finite() { rad.clamp(0.00005, 0.05) } else { 0.0015 };
+    SENS_OVERRIDE_BITS.store(c.to_bits(), Relaxed);
+    crate::hooks::mouselook::set_sensitivity(c);
+}
+
 pub fn invert_y() -> bool {
-    current_bindings().is_some_and(|b| b.invert_y)
+    match LIVE_INVERT_Y.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => current_bindings().is_some_and(|b| b.invert_y),
+    }
+}
+
+pub fn set_invert_y(on: bool) {
+    LIVE_INVERT_Y.store(if on { 2 } else { 1 }, Relaxed);
+    crate::hooks::mouselook::set_invert_y(on);
+}
+
+pub fn set_user_unlocked(unlocked: bool) {
+    USER_UNLOCKED.store(unlocked, Relaxed);
+}
+
+/// Public accessor for the active `bindings.ini` path.
+pub fn config_path() -> PathBuf {
+    bindings_path()
+}
+
+/// Forces an immediate reload of `bindings.ini` from disk and updates live prompt glyphs.
+pub fn reload_now() -> Result<(), String> {
+    let path = bindings_path();
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed = parse(&text)?;
+    if let Some(s) = store() {
+        *s.bindings.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(parsed.clone());
+        if let Ok(m) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            *s.mtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+        }
+    }
+    larp_game::prompts::use_bound_keys(bound_keys_from(&parsed));
+    eprintln!("calvados: mouse and keyboard: reloaded {}", path.display());
+    Ok(())
+}
+
+/// Reads the raw text of `bindings.ini` (creating the default file if missing).
+pub fn read_bindings_text() -> String {
+    let path = bindings_path();
+    std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_BINDINGS_INI.to_owned())
+}
+
+/// Validates, writes, and live-reloads new `bindings.ini` content.
+pub fn save_bindings_text(text: &str) -> Result<(), String> {
+    let parsed = parse(text)?;
+    let path = bindings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    if let Some(s) = store() {
+        *s.bindings.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(parsed.clone());
+        if let Ok(m) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            *s.mtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+        }
+    }
+    larp_game::prompts::use_bound_keys(bound_keys_from(&parsed));
+    Ok(())
+}
+
+/// Restores the default VODKA/GTA VI `bindings.ini` and live-reloads it.
+pub fn reset_default_bindings() -> Result<(), String> {
+    save_bindings_text(DEFAULT_BINDINGS_INI)
 }
 
 pub fn prompt_mode() -> PromptMode {
@@ -563,6 +659,9 @@ pub(crate) fn poll_pad(
     wheel_delta: i32,
     native_look_active: bool,
 ) -> (PadState, bool) {
+    if !enabled() {
+        return (PadState::default(), false);
+    }
     let Some(b) = current_bindings() else {
         return (PadState::default(), false);
     };

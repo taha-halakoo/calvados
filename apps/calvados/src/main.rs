@@ -15,11 +15,13 @@ mod gpu;
 mod hooks;
 mod host;
 mod image;
+mod mods;
 mod modules;
 mod noops;
 mod patch;
 mod progress;
 mod seh;
+mod settings;
 mod stubs;
 mod symbols;
 mod thread;
@@ -120,6 +122,8 @@ fn main() -> Result<()> {
         host::implemented()
     );
     progress::stage(progress::LOADED);
+    settings::init_early();
+    mods::init_early();
     gpu_caches();
     // larp's title hooks and static Zen-2 console-instruction pre-patches, before any title code
     // runs; then seal all patched `.text` and trampoline pages back to `PROT_READ | PROT_EXEC`

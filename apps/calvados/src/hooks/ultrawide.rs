@@ -2,6 +2,33 @@
 //! applied directly to the mapped title image before title code runs.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Base address of the writable 16 KiB HUD data page (`tids[8]` at `+0x00`, scaled UI
+/// `(w, h)` at `+0x20`, live switch byte at `+0x28`: `0`=scaled, `1`=native, `2`=HUD-only).
+static HUD_DATA_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+/// Live-updates the ultrawide HUD scaling mode (`0` = scaled 4K-proportioned UI, `1` = native
+/// unscaled UI, `2` = HUD/minimap only) without restarting. Returns `true` if HUD stubs are active.
+pub fn set_live_hud_mode(mode: u8) -> bool {
+    let base = HUD_DATA_ADDR.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `base` is our 16 KiB RW `HUD_DATA_SIZE` page; `+0x28` is the switch byte read by `hud_stubs`.
+    unsafe { ((base + 0x28) as *mut u8).write_volatile(mode.min(2)) };
+    true
+}
+
+/// Returns the current live HUD scaling mode (`0..=2`), or `None` if ultrawide HUD stubs are not active.
+pub fn live_hud_mode() -> Option<u8> {
+    let base = HUD_DATA_ADDR.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base + 0x28` is our 16 KiB RW switch byte.
+    Some(unsafe { ((base + 0x28) as *const u8).read_volatile() })
+}
 
 /// Applies VI-Ultrawide's resolution, aspect-ratio, camera FOV, and 4K-proportion HUD/menu
 /// scaling patches to the title image mapped at `base` (size `image_size`) when the chosen
@@ -41,9 +68,24 @@ pub fn install(base: usize, image_size: usize) -> Result<Option<String>, String>
         Some(slice.to_vec())
     };
     let alloc_near = |bytes: usize| -> Option<usize> {
-        let addr = crate::patch::near(base, bytes).ok()?;
+        // Split `HUD_MEM` on Apple Silicon's 16 KiB hardware page boundary:
+        // `[0..HUD_DATA_SIZE)` is sealed `PROT_READ | PROT_WRITE` (holds runtime `tids`, `gs`,
+        // `off`), while `[HUD_DATA_SIZE..bytes)` is sealed `PROT_READ | PROT_EXEC` (code only).
+        let addr = if bytes == larp_ultrawide::HUD_MEM {
+            crate::patch::near_split(
+                base,
+                larp_ultrawide::HUD_DATA_SIZE,
+                bytes - larp_ultrawide::HUD_DATA_SIZE,
+            )
+            .ok()?
+        } else {
+            crate::patch::near(base, bytes).ok()?
+        };
         let rva = addr.checked_sub(base)?;
         near_range.set(Some((rva, bytes.next_multiple_of(16))));
+        if bytes == larp_ultrawide::HUD_MEM {
+            HUD_DATA_ADDR.store(addr, Ordering::Release);
+        }
         Some(addr)
     };
     let write = |rva: usize, old: &[u8], new: &[u8]| -> Result<(), String> {

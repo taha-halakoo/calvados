@@ -678,3 +678,29 @@ void calvados_overlay_toggle_compact(void) {
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"CalvadosOverlayMode"];
     if (hud) { place(); [hud setNeedsDisplay:YES]; }
 }
+
+// Any thread: sets HUD visibility, layout mode (0..2), and corner (0..3) live from the F10 Control Center.
+void calvados_overlay_set_state(int visible, uint32_t new_mode, uint32_t new_corner) {
+    void (^work)(void) = ^{
+        mode = (int)(new_mode % 3);
+        corner = (int)(new_corner & 3);
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setInteger:mode forKey:@"CalvadosOverlayMode"];
+        [d setInteger:corner forKey:@"CalvadosOverlayCorner"];
+        if (hud) {
+            hud.hidden = (visible == 0);
+            hud.alphaValue = 1.0;
+            place();
+            [hud setNeedsDisplay:YES];
+        }
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+// Any thread: reads current HUD visibility, mode, and corner.
+void calvados_overlay_get_state(int *visible, uint32_t *out_mode, uint32_t *out_corner) {
+    if (visible) *visible = hud ? (hud.hidden ? 0 : 1) : 1;
+    if (out_mode) *out_mode = (uint32_t)(mode >= 0 && mode <= 2 ? mode : 0);
+    if (out_corner) *out_corner = (uint32_t)(corner & 3);
+}

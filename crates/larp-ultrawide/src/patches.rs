@@ -484,7 +484,11 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
 const UI_SIZE: usize = 0x92D7924;
 const HUD_UPDATE: usize = 0x590C90; // per-wrapper update (rcx = wrapper): viewport re-apply, Advance, display
 const HUD_HASHES: [u32; 2] = [0x944FA9D9, 0x3D88F3F5]; // joaat("hud"), joaat("minimap") at [[wrapper+0xb0]]
-pub const HUD_MEM: usize = 0x2000;
+/// Size of the writable data prefix of `HUD_MEM` (aligned to Apple Silicon's 16 KiB hardware
+/// page size so runtime writes to `tids` never share a page with executable HUD stub code).
+pub const HUD_DATA_SIZE: usize = 0x4000;
+/// Total size of `HUD_MEM`: 16 KiB writable data (`tids`, `gs`, `off`) + 16 KiB RX code.
+pub const HUD_MEM: usize = HUD_DATA_SIZE + 0x4000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
@@ -547,7 +551,7 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
-    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
+    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(HUD_DATA_SIZE, 0);
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
     for i in 0..8 { a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y"); }

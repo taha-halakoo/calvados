@@ -3,6 +3,7 @@
 // Built without ARC: drawables are handed out at +0, as Wine's macdrv does for D3DMetal.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <GameController/GameController.h>
@@ -37,15 +38,20 @@ static _Atomic int cursor_locked;   // 1 when game wants cursor capture for 1:1 
 static _Atomic int cursor_engaged;  // 1 only after clicking inside the game canvas (released on resign/Cmd/F6/Esc)
 static _Atomic int cursor_actually_locked; // 1 while CGAssociateMouse(false) + NSCursor hide is active
 static NSWindow *title_window;
+static CAMetalLayer *title_layer;
 void calvados_overlay_attach(NSWindow *window);
 void calvados_overlay_toggle(void);
 void calvados_overlay_next_corner(void);
 void calvados_overlay_toggle_compact(void);
+void calvados_settings_ui_attach(NSWindow *window);
+void calvados_settings_ui_toggle(void);
+void calvados_settings_ui_close(void);
+int calvados_settings_ui_is_open(void);
 
 static void apply_cursor_lock_on_main(int want) {
     static int currently_locked = 0;
     BOOL active = [NSApp isActive] && title_window && [title_window isKeyWindow] && [title_window isVisible] &&
-                  !title_window.miniaturized;
+                  !title_window.miniaturized && !calvados_settings_ui_is_open();
     int lock = (want != 0 && active && atomic_load(&cursor_engaged) != 0) ? 1 : 0;
     if (lock == currently_locked) return;
     currently_locked = lock;
@@ -105,6 +111,25 @@ static void input_monitor(void) {
                        NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
                        NSEventMaskScrollWheel;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
+        // Control Center global hotkeys: F10 (keyCode 109) or Cmd+, (keyCode 43) work whether
+        // the game window or the Control Center panel is focused.
+        if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
+            if (e.keyCode == 109 || ((e.modifierFlags & NSEventModifierFlagCommand) && e.keyCode == 43)) {
+                calvados_settings_ui_toggle();
+                return nil;
+            }
+            if (calvados_settings_ui_is_open() && e.keyCode == 53) {
+                // Close Control Center on Esc unless typing inside the bindings text editor.
+                id fr = [e.window firstResponder];
+                if (![fr isKindOfClass:[NSTextView class]]) {
+                    calvados_settings_ui_close();
+                    return nil;
+                }
+            }
+        }
+        if (calvados_settings_ui_is_open()) {
+            return e;
+        }
         if (e.window != title_window || !title_window) return e;
         switch (e.type) {
         case NSEventTypeKeyDown:
@@ -280,7 +305,7 @@ static void input_monitor(void) {
 // mouse buttons (bit 0 left, 1 right, 2 middle, 3 Mouse4, 4 Mouse5) and movement since the
 // last call (1/16-point units, y down). 0 (and nothing held) while the window is not key.
 int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx16, int64_t *dy16) {
-    int key = (window_key != 0 && app_active != 0) ? 1 : 0;
+    int key = (window_key != 0 && app_active != 0 && !calvados_settings_ui_is_open()) ? 1 : 0;
     for (int i = 0; i < 128; i++) held[i] = key ? held_keys[i] : 0;
     *buttons = key ? mouse_buttons : 0;
     *dx16 = atomic_exchange(&mouse_dx16, 0);
@@ -292,7 +317,7 @@ int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx16, int
 // Any thread: drains pending scroll-wheel delta (Windows 120-per-notch units) and returns
 // the last normalized cursor position inside the title window (0..1, top-left origin).
 void calvados_input_mouse_extra(int32_t *wheel, float *norm_x, float *norm_y) {
-    int key = (window_key != 0 && app_active != 0) ? 1 : 0;
+    int key = (window_key != 0 && app_active != 0 && !calvados_settings_ui_is_open()) ? 1 : 0;
     int32_t w = atomic_exchange(&mouse_wheel, 0);
     if (wheel) *wheel = key ? w : 0;
     uint32_t bx = atomic_load(&cursor_norm_x_bits);
@@ -383,6 +408,144 @@ int calvados_input_pad(int slot, CalvadosPad *out) {
     return found;
 }
 
+// Any thread: writes the first connected controller's display name into `out` (or empty if none).
+void calvados_input_pad_name(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    @autoreleasepool {
+        for (GCController *c in [GCController controllers]) {
+            if (!c.extendedGamepad) continue;
+            NSString *name = c.vendorName.length > 0 ? c.vendorName : c.productCategory;
+            if (name.length > 0) {
+                strncpy(out, name.UTF8String, cap - 1);
+                out[cap - 1] = '\0';
+            }
+            break;
+        }
+    }
+}
+
+// CoreHaptics controller rumble (DualSense / Xbox Wireless Controller on macOS).
+static CHHapticEngine *g_haptic_engine = nil;
+static id<CHHapticAdvancedPatternPlayer> g_haptic_player = nil;
+static GCController *g_haptic_controller = nil;
+
+void calvados_input_set_rumble(float low, float high) {
+    float intensity = low > high ? low : high;
+    float sharpness = (low + high > 0.001f) ? (high / (low + high)) : 0.3f;
+    if (intensity < 0.0f) intensity = 0.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            GCController *pad = nil;
+            for (GCController *c in [GCController controllers]) {
+                if (c.extendedGamepad && c.haptics) { pad = c; break; }
+            }
+            if (!pad) return;
+            if (pad != g_haptic_controller) {
+                [g_haptic_player stopAtTime:CHHapticTimeImmediate error:nil];
+                [g_haptic_player release]; g_haptic_player = nil;
+                [g_haptic_engine stopWithCompletionHandler:nil];
+                [g_haptic_engine release]; g_haptic_engine = nil;
+                g_haptic_controller = pad;
+                if (@available(macOS 11.0, *)) {
+                    g_haptic_engine = [[pad.haptics createEngineWithLocality:GCHapticsLocalityDefault] retain];
+                    [g_haptic_engine startAndReturnError:nil];
+                }
+            }
+            if (!g_haptic_engine) return;
+            if (intensity <= 0.01f) {
+                if (g_haptic_player) {
+                    [g_haptic_player stopAtTime:CHHapticTimeImmediate error:nil];
+                    [g_haptic_player release];
+                    g_haptic_player = nil;
+                }
+                return;
+            }
+            NSError *err = nil;
+            if (!g_haptic_player) {
+                CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
+                CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
+                CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[pInt, pShp] relativeTime:0 duration:60.0];
+                CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+                [pInt release]; [pShp release]; [ev release];
+                if (pat) {
+                    g_haptic_player = [[g_haptic_engine createAdvancedPlayerWithPattern:pat error:&err] retain];
+                    [g_haptic_player startAtTime:CHHapticTimeImmediate error:&err];
+                    [pat release];
+                }
+            } else {
+                CHHapticDynamicParameter *dInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:intensity relativeTime:0];
+                CHHapticDynamicParameter *dShp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:sharpness relativeTime:0];
+                [g_haptic_player sendParameters:@[dInt, dShp] atTime:CHHapticTimeImmediate error:&err];
+                [dInt release]; [dShp release];
+            }
+        }
+    });
+}
+
+// Live display controls (wired to the F10 Control Center).
+void calvados_display_set_vsync(int on) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (title_layer && [title_layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+            title_layer.displaySyncEnabled = (on != 0);
+        }
+    });
+}
+
+int calvados_display_get_vsync(void) {
+    if (!title_layer) return 0;
+    __block int v = 0;
+    void (^read)(void) = ^{
+        if (title_layer && [title_layer respondsToSelector:@selector(displaySyncEnabled)]) {
+            v = title_layer.displaySyncEnabled ? 1 : 0;
+        }
+    };
+    if ([NSThread isMainThread]) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return v;
+}
+
+void calvados_display_set_max_drawables(uint32_t count) {
+    NSUInteger c = (count >= 3) ? 3 : 2;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (title_layer) title_layer.maximumDrawableCount = c;
+    });
+}
+
+uint32_t calvados_display_get_max_drawables(void) {
+    if (!title_layer) return 2;
+    __block uint32_t v = 2;
+    void (^read)(void) = ^{
+        if (title_layer) v = (uint32_t)title_layer.maximumDrawableCount;
+    };
+    if ([NSThread isMainThread]) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return v;
+}
+
+void calvados_display_set_fullscreen(int on) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!title_window) return;
+        BOOL is_fs = (title_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if ((on != 0) != is_fs) {
+            if (on != 0) title_window.contentAspectRatio = NSMakeSize(0, 0);
+            [title_window toggleFullScreen:nil];
+        }
+    });
+}
+
+int calvados_display_is_fullscreen(void) {
+    if (!title_window) return 0;
+    __block int v = 0;
+    void (^read)(void) = ^{
+        if (title_window) v = ((title_window.styleMask & NSWindowStyleMaskFullScreen) != 0) ? 1 : 0;
+    };
+    if ([NSThread isMainThread]) read();
+    else dispatch_sync(dispatch_get_main_queue(), read);
+    return v;
+}
+
 typedef struct {
     NSWindow *window;
     NSView *view;
@@ -461,6 +624,7 @@ void *calvados_window_create(const char *title, int width, int height) {
         layer.contentsGravity = kCAGravityResizeAspect;
         view.layer = layer;
         title_window = win;
+        title_layer = layer;
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         // Allow entering macOS fullscreen anytime via the green title-bar button, while
@@ -471,6 +635,7 @@ void *calvados_window_create(const char *title, int width, int height) {
             [win toggleFullScreen:nil];
         }
         calvados_overlay_attach(win);
+        calvados_settings_ui_attach(win);
         cw->window = win;
         cw->view = [view retain];
         cw->layer = [layer retain];

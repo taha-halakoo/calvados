@@ -28,11 +28,14 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// Pages made writable before entry (`writable`) and trampoline chunks (`near`), sealed
-/// back to `PROT_READ | PROT_EXEC` by [`seal`] before any title code runs so Rosetta 2
-/// never tracks `.text` or trampolines as self-modifying code.
+/// Pages made writable before entry (`writable`), trampoline chunks (`near`), and
+/// split data-only pages (`near_split`). [`seal`] restores exact PE section permissions
+/// on the title image, seals `NEAR_CHUNKS` to `PROT_READ | PROT_EXEC`, and seals
+/// `NEAR_DATA_CHUNKS` to `PROT_READ | PROT_WRITE` (never RX!) before any title code runs
+/// so Rosetta 2 never tracks `.text` or trampolines as self-modifying code.
 static PATCHED_PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static NEAR_CHUNKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static NEAR_DATA_CHUNKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
@@ -64,15 +67,41 @@ pub unsafe fn write_pre_entry(at: usize, code: &[u8]) {
     }
 }
 
+fn seal_near_chunks() -> (usize, usize) {
+    let mut chunks = NEAR_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data_chunks = NEAR_DATA_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sealed_rx = 0usize;
+    for (chunk, len) in chunks.drain(..) {
+        // SAFETY: anonymous trampoline chunks allocated by `near`/`near_split` before entry.
+        unsafe {
+            sys_icache_invalidate(chunk as *mut libc::c_void, len);
+            libc::mprotect(chunk as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_EXEC);
+        }
+        sealed_rx += 1;
+    }
+    let mut sealed_rw = 0usize;
+    for (chunk, len) in data_chunks.drain(..) {
+        // SAFETY: anonymous writable-data prefix chunks allocated by `near_split` before entry.
+        unsafe {
+            libc::mprotect(chunk as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE);
+        }
+        sealed_rw += 1;
+    }
+    // Reset `NEAR` cursor so any unexpected post-seal allocation takes a fresh page
+    // rather than writing into a sealed RX chunk.
+    *NEAR.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    (sealed_rx, sealed_rw)
+}
+
 /// Seals every patched image section back to its original PE protection (via
 /// [`crate::image::protect`]: `.text` → `RX`, `.rdata` → `R`, `.data` → `RW`, never
 /// stripping `PROT_WRITE` from writable data sections), seals every trampoline chunk
-/// allocated by [`near`] to `PROT_READ | PROT_EXEC`, and flushes the instruction cache
-/// before title execution begins. Prevents Rosetta 2 from tracking `.text` or trampolines
-/// as self-modifying code (`TranslationCacheJit.cpp:197 handle_jit_breakpoint`).
+/// allocated by [`near`] to `PROT_READ | PROT_EXEC`, seals data prefixes of [`near_split`]
+/// to `PROT_READ | PROT_WRITE`, and flushes the instruction cache before title execution
+/// begins. Prevents Rosetta 2 from tracking `.text` or trampolines as self-modifying code
+/// (`TranslationCacheJit.cpp:197 handle_jit_breakpoint`).
 pub fn seal(exe: &crate::modules::Module) {
     let mut pages = PATCHED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut chunks = NEAR_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
     for (page, len) in pages.drain(..) {
         // SAFETY: ranges recorded from mapped title pages before entry.
         unsafe { sys_icache_invalidate(page as *mut libc::c_void, len) };
@@ -80,20 +109,9 @@ pub fn seal(exe: &crate::modules::Module) {
     if let Err(e) = crate::image::protect(&exe.m) {
         eprintln!("calvados: patch: restoring PE section protections failed: {e}");
     }
-    let mut sealed = 0usize;
-    for (chunk, len) in chunks.drain(..) {
-        // SAFETY: anonymous trampoline chunks allocated by `near` before entry.
-        unsafe {
-            sys_icache_invalidate(chunk as *mut libc::c_void, len);
-            libc::mprotect(chunk as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_EXEC);
-        }
-        sealed += 1;
-    }
-    // Reset `NEAR` cursor so any unexpected post-seal allocation takes a fresh page
-    // rather than writing into a sealed RX chunk.
-    *NEAR.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
-    if sealed > 0 {
-        tracing::debug!(sealed, "patch: sealed trampoline chunks to PROT_READ|PROT_EXEC");
+    let (sealed_rx, sealed_rw) = seal_near_chunks();
+    if sealed_rx > 0 || sealed_rw > 0 {
+        tracing::debug!(sealed_rx, sealed_rw, "patch: sealed near chunks (RX code / RW data)");
     }
 }
 
@@ -198,6 +216,76 @@ pub fn near(near: usize, size: usize) -> Result<usize, Refused> {
     Ok(at)
 }
 
+/// `size` bytes of writable, non-executable (`PROT_READ | PROT_WRITE`) data memory within
+/// RIP-relative reach of `near` (e.g. the enlarged alias page table filled by
+/// `XMemAllocatePhysicalPages`). Never sealed to `PROT_READ | PROT_EXEC` by [`seal`].
+pub fn near_data(near: usize, size: usize) -> Result<usize, Refused> {
+    const PAGE16K: usize = 0x4000;
+    let len = size.max(PAGE16K).next_multiple_of(PAGE16K);
+    let reach = |p: usize| (p as i64 - near as i64).unsigned_abs() < (1 << 31) - len as u64;
+    let hint = (near + (256 << 20)) & !0xffff;
+    // SAFETY: anonymous writable data mapping placed by the kernel at or above the hint.
+    let p = unsafe {
+        libc::mmap(
+            hint as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED || !reach(p as usize) {
+        if p != libc::MAP_FAILED {
+            // SAFETY: mapping just created, out of reach.
+            unsafe { libc::munmap(p, len) };
+        }
+        return Err(Refused::NoRoom);
+    }
+    Ok(p as usize)
+}
+
+/// Contiguous near mapping split on Apple Silicon's 16 KiB hardware page boundary into a
+/// writable-data prefix `[base, base + data_size)` and an executable-code suffix
+/// `[base + data_size, base + data_size + code_size)`.
+///
+/// Mapped `RWX` while pre-entry patches write both halves; [`seal`] drops `PROT_EXEC` on
+/// the data prefix (`RW`) and drops `PROT_WRITE` on the code suffix (`RX`) so runtime
+/// writes (e.g. `larp-ultrawide` HUD thread-ID slots) never touch an executable 16 KiB
+/// page and never trigger Rosetta 2's self-modifying-code trap.
+pub fn near_split(near: usize, data_size: usize, code_size: usize) -> Result<usize, Refused> {
+    const PAGE16K: usize = 0x4000;
+    if data_size == 0 || data_size % PAGE16K != 0 || code_size == 0 {
+        return Err(Refused::Length(data_size + code_size));
+    }
+    let code_len = code_size.next_multiple_of(PAGE16K);
+    let total = data_size + code_len;
+    let reach = |p: usize| (p as i64 - near as i64).unsigned_abs() < (1 << 31) - total as u64;
+    let hint = (near + (256 << 20)) & !0xffff;
+    // SAFETY: anonymous mapping placed by the kernel at or above the hint (always page-aligned).
+    let p = unsafe {
+        libc::mmap(
+            hint as *mut libc::c_void,
+            total,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED || !reach(p as usize) || (p as usize) % PAGE16K != 0 {
+        if p != libc::MAP_FAILED {
+            // SAFETY: mapping just created, out of reach or misaligned.
+            unsafe { libc::munmap(p, total) };
+        }
+        return Err(Refused::NoRoom);
+    }
+    let base = p as usize;
+    NEAR_DATA_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).push((base, data_size));
+    NEAR_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).push((base + data_size, code_len));
+    Ok(base)
+}
+
 /// A stub near `at` that jumps to `hook`: `jmp [rip+0]` and the address.
 fn stub(at: usize, hook: usize) -> Result<usize, Refused> {
     let s = near(at, 16)?;
@@ -243,8 +331,10 @@ pub unsafe fn detour(at: usize, entry: &[u8], rip_relative: &[usize], hook: usiz
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
     extern "win64" fn hook(a: u64, b: u64) -> u64 {
@@ -257,6 +347,7 @@ mod tests {
     /// and reaches the function as it was through the copy of its first two instructions.
     #[test]
     fn detour_calls_the_original() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let code = [0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xc3];
         let at = super::near(0x1_4000_0000, 64).expect("memory");
         // SAFETY: our own executable memory, 64 bytes.
@@ -269,6 +360,37 @@ mod tests {
         assert_eq!(f(2, 3), 105);
         // Another build's bytes are refused, and nothing changes.
         assert!(matches!(unsafe { super::detour(at, &code[..6], &[], 0) }, Err(super::Refused::OtherCode(..))));
+    }
+
+    /// Regression test for the `XMemAllocatePhysicalPages` crash: `near_data` (used for
+    /// GTA VI's enlarged `alias_page_table`) and the data prefix of `near_split` (used for
+    /// `larp-ultrawide`'s HUD thread-ID slots) MUST remain writable after `seal_near_chunks`,
+    /// while the code suffix of `near_split` remains executable (`PROT_READ | PROT_EXEC`).
+    #[test]
+    fn near_data_and_split_survive_seal() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = super::near_data(0x1_4000_0000, 0x4_0000).expect("near_data");
+        let split = super::near_split(0x1_4000_0000, 0x4000, 0x4000).expect("near_split");
+        // Write a tiny `mov eax, 42; ret` function into the code page of `near_split`.
+        let code = [0xb8u8, 42, 0, 0, 0, 0xc3];
+        // SAFETY: `split + 0x4000` is the freshly mapped code page before seal.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (split + 0x4000) as *mut u8, code.len()) };
+
+        let (rx, rw) = super::seal_near_chunks();
+        assert!(rx >= 1 && rw >= 1);
+
+        // Both `near_data` and the `near_split` data prefix must still be writable!
+        // SAFETY: `data` has 256 KiB RW; `split` has 16 KiB RW.
+        unsafe {
+            (data as *mut u64).write_volatile(0xDEAD_BEEF_CAFE_BABE);
+            assert_eq!((data as *const u64).read_volatile(), 0xDEAD_BEEF_CAFE_BABE);
+            (split as *mut u32).write_volatile(0x1234_5678);
+            assert_eq!((split as *const u32).read_volatile(), 0x1234_5678);
+        }
+        // And the code page of `near_split` must still execute!
+        // SAFETY: `split + 0x4000` is sealed `PROT_READ | PROT_EXEC` with `mov eax, 42; ret`.
+        let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(split + 0x4000) };
+        assert_eq!(f(), 42);
     }
 }
 

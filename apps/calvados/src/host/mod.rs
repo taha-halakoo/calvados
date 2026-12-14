@@ -192,14 +192,14 @@ pub fn host_path(win: &str) -> std::path::PathBuf {
         let drive = (bytes[0] as char).to_ascii_uppercase();
         let rest = p[2..].trim_start_matches('/');
         return match drive {
-            'G' => crate::modules::title_dir().join(rest),
+            'G' => crate::mods::resolve_game_file(rest).unwrap_or_else(|| crate::modules::title_dir().join(rest)),
             d => drives_root().join(d.to_string()).join(rest),
         };
     }
     if p.starts_with('/') {
         return p.into();
     }
-    crate::modules::title_dir().join(p)
+    crate::mods::resolve_game_file(&p).unwrap_or_else(|| crate::modules::title_dir().join(p))
 }
 
 /// `GetCurrentProcess()` / `GetCurrentThread()` pseudo handles.

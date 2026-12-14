@@ -1,0 +1,1160 @@
+// Calvados Control Center (`F10` / `Cmd+,`): dedicated real-time settings & Mods Manager
+// overlay, completely separate from the `F12` performance HUD (`overlay.m`).
+// Built without ARC (`-fno-objc-arc -Wall`).
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    char resolution[32];
+    int32_t ultrawide;
+    int32_t fullscreen;
+    int32_t vsync;
+    uint32_t max_drawables;
+    int32_t hdr;
+    double fov_scale;
+    double hud_scale;
+    uint32_t hud_mode;
+
+    uint32_t upscaler;
+    double render_scale;
+    double sharpen_strength;
+    uint32_t sharpen_mode;
+    uint32_t frame_gen;
+
+    int32_t rt_live_trace;
+    int32_t rt_bvh_startup;
+    int32_t mesh_batch;
+    uint32_t texture_mip_drop;
+    uint32_t vram_budget_gb;
+    int32_t postfx_dof;
+    int32_t postfx_vignette;
+    int32_t postfx_dark_edges;
+    int32_t postfx_heat_haze;
+
+    int32_t overlay_visible;
+    uint32_t overlay_mode;
+    uint32_t overlay_corner;
+
+    float master_volume;
+    int32_t muted;
+
+    int32_t mnk_enabled;
+    int32_t native_aim;
+    float aim_sensitivity;
+    int32_t invert_y;
+    uint32_t prompt_mode;
+    int32_t vibration_enabled;
+    float vibration_intensity;
+
+    int32_t watchdog_fed;
+    int32_t convert_check;
+    char guard_mode[16];
+} CalvadosCSettings;
+
+typedef struct {
+    uint32_t audio_rate;
+    uint64_t audio_callbacks;
+    uint64_t audio_underruns;
+    uint64_t mesh_pipelines;
+    uint64_t mesh_dispatches;
+    uint64_t mesh_batches;
+    int32_t rt_bvh_active;
+    int32_t cursor_unlocked;
+    uint32_t mods_enabled;
+    uint32_t mods_total;
+} CalvadosLiveStats;
+
+typedef struct {
+    char id[96];
+    char name[96];
+    char kind[24];
+    int32_t enabled;
+    uint32_t file_count;
+} CalvadosModEntry;
+
+typedef struct {
+    double fps, low1_fps, frame_ms, last_ms, worst_ms;
+    uint64_t frames, generated;
+    uint32_t width, height;
+} CalvadosFramesSnap;
+
+extern void calvados_settings_get(CalvadosCSettings *out);
+extern void calvados_settings_apply(const CalvadosCSettings *in_s);
+extern void calvados_settings_reset_defaults(void);
+extern void calvados_settings_apply_preset(int32_t preset);
+extern void calvados_settings_live_stats(CalvadosLiveStats *out);
+extern void calvados_settings_test_rumble(void);
+extern int32_t calvados_settings_toggle_cursor_lock(void);
+
+extern size_t calvados_bindings_read(char *out, size_t cap);
+extern int32_t calvados_bindings_save(const char *text, char *err_out, size_t err_cap);
+extern int32_t calvados_bindings_reload(void);
+extern int32_t calvados_bindings_reset(void);
+
+extern uint32_t calvados_mods_count(void);
+extern int32_t calvados_mods_get(uint32_t index, CalvadosModEntry *out);
+extern uint32_t calvados_mods_rescan(void);
+extern int32_t calvados_mods_set_enabled(const char *id, int32_t enabled);
+extern int32_t calvados_mods_move(const char *id, int32_t delta);
+extern int32_t calvados_mods_remove(const char *id);
+extern int32_t calvados_mods_install(const char *path, char *err_out, size_t err_cap);
+extern void calvados_open_path(int32_t which);
+
+extern void calvados_overlay_frames(CalvadosFramesSnap *out);
+extern void calvados_input_force_unlock(void);
+extern void calvados_input_pad_name(char *out, size_t cap);
+
+static _Atomic int g_panel_open = 0;
+static NSWindow *g_parent_window = nil;
+
+// Flipped container so layout flows naturally top-to-bottom.
+@interface CalvadosFlippedView : NSView
+@end
+@implementation CalvadosFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+// Sidebar tab button with crisp accent highlight.
+@interface CalvadosTabButton : NSButton
+@property (nonatomic, assign) BOOL activeTab;
+@end
+@implementation CalvadosTabButton
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    if (self.activeTab) {
+        [[NSColor colorWithRed:0.20 green:0.55 blue:0.96 alpha:0.26] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 6, 2) xRadius:7 yRadius:7] fill];
+        [[NSColor colorWithRed:0.35 green:0.70 blue:1.0 alpha:0.95] setFill];
+        NSRect bar = NSMakeRect(6, 7, 3, b.size.height - 14);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.5 yRadius:1.5] fill];
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:self.activeTab ? NSFontWeightSemibold : NSFontWeightMedium],
+        NSForegroundColorAttributeName: self.activeTab
+            ? [NSColor colorWithWhite:0.98 alpha:1.0]
+            : [NSColor colorWithWhite:0.76 alpha:1.0],
+    };
+    NSSize sz = [self.title sizeWithAttributes:attrs];
+    [self.title drawAtPoint:NSMakePoint(18, (b.size.height - sz.height) * 0.5) withAttributes:attrs];
+}
+@end
+
+static NSColor *col_text(void)   { return [NSColor colorWithWhite:0.95 alpha:1.0]; }
+static NSColor *col_dim(void)    { return [NSColor colorWithWhite:0.65 alpha:1.0]; }
+static NSColor *col_accent(void) { return [NSColor colorWithRed:0.38 green:0.74 blue:1.0 alpha:1.0]; }
+static NSColor *col_live(void)   { return [NSColor colorWithRed:0.32 green:0.86 blue:0.54 alpha:1.0]; }
+static NSColor *col_warn(void)   { return [NSColor colorWithRed:0.98 green:0.76 blue:0.30 alpha:1.0]; }
+
+static NSTextField *make_label(NSRect frame, NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *tf = [[[NSTextField alloc] initWithFrame:frame] autorelease];
+    tf.stringValue = text ?: @"";
+    tf.editable = NO;
+    tf.bordered = NO;
+    tf.selectable = NO;
+    tf.drawsBackground = NO;
+    tf.font = [NSFont systemFontOfSize:size weight:weight];
+    tf.textColor = color ?: col_text();
+    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    return tf;
+}
+
+static NSTextField *make_badge(NSRect frame, NSString *text, NSColor *color) {
+    NSTextField *tf = make_label(frame, text, 9.5, NSFontWeightBold, color);
+    tf.alignment = NSTextAlignmentRight;
+    return tf;
+}
+
+static NSView *make_card(NSRect frame) {
+    CalvadosFlippedView *v = [[[CalvadosFlippedView alloc] initWithFrame:frame] autorelease];
+    v.wantsLayer = YES;
+    v.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.055].CGColor;
+    v.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    v.layer.borderWidth = 1.0;
+    v.layer.cornerRadius = 9.0;
+    return v;
+}
+
+static NSButton *make_btn(NSRect frame, NSString *title, id target, SEL action, NSInteger tag) {
+    NSButton *b = [[[NSButton alloc] initWithFrame:frame] autorelease];
+    b.title = title;
+    b.bezelStyle = NSBezelStyleRounded;
+    b.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    b.target = target;
+    b.action = action;
+    b.tag = tag;
+    return b;
+}
+
+static NSButton *make_check(NSRect frame, NSString *title, BOOL state, id target, SEL action, NSInteger tag) {
+    NSButton *b = [[[NSButton alloc] initWithFrame:frame] autorelease];
+    b.buttonType = NSButtonTypeSwitch;
+    b.title = title;
+    b.state = state ? NSControlStateValueOn : NSControlStateValueOff;
+    b.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    b.target = target;
+    b.action = action;
+    b.tag = tag;
+    return b;
+}
+
+static NSPopUpButton *make_popup(NSRect frame, NSArray<NSString *> *items, NSInteger sel, id target, SEL action, NSInteger tag) {
+    NSPopUpButton *p = [[[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO] autorelease];
+    p.font = [NSFont systemFontOfSize:12.0];
+    for (NSString *it in items) [p addItemWithTitle:it];
+    if (sel >= 0 && sel < (NSInteger)items.count) [p selectItemAtIndex:sel];
+    p.target = target;
+    p.action = action;
+    p.tag = tag;
+    return p;
+}
+
+static NSSlider *make_slider(NSRect frame, double minV, double maxV, double cur, id target, SEL action, NSInteger tag) {
+    NSSlider *s = [[[NSSlider alloc] initWithFrame:frame] autorelease];
+    s.minValue = minV;
+    s.maxValue = maxV;
+    s.doubleValue = cur;
+    s.continuous = YES;
+    s.target = target;
+    s.action = action;
+    s.tag = tag;
+    return s;
+}
+
+// Control tags
+enum {
+    TAG_VSYNC = 100,
+    TAG_MAX_DRAWABLES,
+    TAG_FULLSCREEN,
+    TAG_HDR,
+    TAG_HUD_MODE,
+    TAG_RESOLUTION,
+    TAG_ULTRAWIDE,
+    TAG_FOV_SCALE,
+    TAG_HUD_SCALE,
+
+    TAG_UPSCALER = 200,
+    TAG_RENDER_SCALE,
+    TAG_SCALE_PRESET_BASE, // +0..5
+    TAG_SHARPEN_MODE = 220,
+    TAG_SHARPEN_STRENGTH,
+    TAG_FRAME_GEN,
+
+    TAG_RT_LIVE = 300,
+    TAG_RT_BVH,
+    TAG_MESH_BATCH,
+    TAG_MIP_DROP,
+    TAG_VRAM_BUDGET,
+    TAG_POSTFX_DOF,
+    TAG_POSTFX_VIG,
+    TAG_POSTFX_EDGES,
+    TAG_POSTFX_HAZE,
+
+    TAG_AUDIO_VOL = 400,
+    TAG_AUDIO_MUTE,
+
+    TAG_MNK_ENABLED = 500,
+    TAG_NATIVE_AIM,
+    TAG_AIM_SENS,
+    TAG_INVERT_Y,
+    TAG_PROMPT_MODE,
+    TAG_VIB_ENABLED,
+    TAG_VIB_INTENSITY,
+    TAG_CURSOR_LOCK,
+    TAG_TEST_RUMBLE,
+
+    TAG_OV_VISIBLE = 600,
+    TAG_OV_MODE,
+    TAG_OV_CORNER,
+    TAG_WATCHDOG,
+    TAG_CONVERT_CHECK,
+    TAG_GUARD_MODE,
+};
+
+static const char *kResPresets[] = {
+    "auto", "native", "3440x1440", "2560x1440", "2560x1080", "1920x1080", "1280x720"
+};
+static const int kResCount = 7;
+
+static const uint32_t kVramValues[] = { 0, 8, 12, 16, 20, 24 };
+static const int kVramCount = 6;
+
+@interface CalvadosControlCenter : NSObject <NSWindowDelegate> {
+    NSPanel *_panel;
+    NSMutableArray<CalvadosTabButton *> *_tabButtons;
+    NSScrollView *_scroll;
+    NSTextField *_statusLabel;
+    NSTextField *_liveSummaryLabel;
+    NSTextView *_bindingsTextView;
+    NSTimer *_refreshTimer;
+    NSInteger _activeTab;
+    CalvadosCSettings _cfg;
+    // Live value labels updated while dragging sliders
+    NSMutableDictionary<NSNumber *, NSTextField *> *_valLabels;
+}
+@end
+
+static CalvadosControlCenter *g_cc = nil;
+
+@implementation CalvadosControlCenter
+
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _activeTab = 0;
+    _tabButtons = [[NSMutableArray alloc] init];
+    _valLabels = [[NSMutableDictionary alloc] init];
+    calvados_settings_get(&_cfg);
+
+    NSRect rect = NSMakeRect(0, 0, 900, 620);
+    _panel = [[NSPanel alloc]
+        initWithContentRect:rect
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskUtilityWindow
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    _panel.title = @"Calvados Control Center";
+    _panel.titlebarAppearsTransparent = YES;
+    _panel.titleVisibility = NSWindowTitleHidden;
+    _panel.floatingPanel = YES;
+    _panel.becomesKeyOnlyIfNeeded = NO;
+    _panel.hidesOnDeactivate = NO;
+    _panel.releasedWhenClosed = NO;
+    _panel.level = NSFloatingWindowLevel;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    _panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _panel.delegate = self;
+    _panel.backgroundColor = [NSColor clearColor];
+    _panel.opaque = NO;
+
+    NSVisualEffectView *bg = [[[NSVisualEffectView alloc] initWithFrame:rect] autorelease];
+    bg.material = NSVisualEffectMaterialHUDWindow;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+    bg.wantsLayer = YES;
+    bg.layer.cornerRadius = 12.0;
+    bg.layer.masksToBounds = YES;
+    bg.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    bg.layer.borderWidth = 1.0;
+    _panel.contentView = bg;
+
+    // Header bar
+    NSView *header = [[[NSView alloc] initWithFrame:NSMakeRect(0, rect.size.height - 54, rect.size.width, 54)] autorelease];
+    header.wantsLayer = YES;
+    header.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.25].CGColor;
+    [bg addSubview:header];
+
+    [header addSubview:make_label(NSMakeRect(76, 22, 300, 22), @"Calvados Control Center", 15.5, NSFontWeightBold, col_text())];
+    [header addSubview:make_label(NSMakeRect(76, 6, 420, 16), @"Real-time engine, GPU, Ray Tracing, Audio, Input & Mods  •  F10 / Esc", 10.5, NSFontWeightRegular, col_dim())];
+
+    _liveSummaryLabel = [make_label(NSMakeRect(510, 14, 370, 26), @"", 11.0, NSFontWeightMedium, col_accent()) retain];
+    _liveSummaryLabel.alignment = NSTextAlignmentRight;
+    [header addSubview:_liveSummaryLabel];
+
+    // Sidebar
+    CGFloat sideW = 198.0;
+    CGFloat bodyH = rect.size.height - 54 - 46;
+    NSView *sidebar = [[[CalvadosFlippedView alloc] initWithFrame:NSMakeRect(0, 46, sideW, bodyH)] autorelease];
+    sidebar.wantsLayer = YES;
+    sidebar.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.22].CGColor;
+    [bg addSubview:sidebar];
+
+    NSArray<NSString *> *tabs = @[
+        @"Overview & Presets",
+        @"Display & Graphics",
+        @"Upscaler & Frame Gen",
+        @"Ray Tracing & Shaders",
+        @"Audio",
+        @"Input & Keybindings",
+        @"Mods Manager",
+        @"HUD & System"
+    ];
+    for (NSInteger i = 0; i < (NSInteger)tabs.count; i++) {
+        CalvadosTabButton *tb = [[[CalvadosTabButton alloc] initWithFrame:NSMakeRect(0, 10 + i * 38, sideW, 34)] autorelease];
+        tb.title = tabs[i];
+        tb.bordered = NO;
+        tb.tag = i;
+        tb.target = self;
+        tb.action = @selector(selectTabAction:);
+        tb.activeTab = (i == 0);
+        [sidebar addSubview:tb];
+        [_tabButtons addObject:tb];
+    }
+
+    // Content scroll view
+    _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(sideW + 1, 46, rect.size.width - sideW - 1, bodyH)];
+    _scroll.hasVerticalScroller = YES;
+    _scroll.drawsBackground = NO;
+    _scroll.borderType = NSNoBorder;
+    [bg addSubview:_scroll];
+
+    // Footer bar
+    NSView *footer = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width, 46)] autorelease];
+    footer.wantsLayer = YES;
+    footer.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.30].CGColor;
+    [bg addSubview:footer];
+
+    _statusLabel = [make_label(NSMakeRect(16, 14, 520, 18), @"Ready  •  Changes auto-save to ~/Games/calvados/settings.ini", 11.0, NSFontWeightRegular, col_dim()) retain];
+    [footer addSubview:_statusLabel];
+
+    [footer addSubview:make_btn(NSMakeRect(560, 10, 120, 26), @"Reset Defaults", self, @selector(resetDefaultsAction:), 0)];
+    [footer addSubview:make_btn(NSMakeRect(690, 10, 95, 26), @"Open Folder", self, @selector(openPathAction:), 0)];
+    [footer addSubview:make_btn(NSMakeRect(795, 10, 90, 26), @"Close (F10)", self, @selector(closeAction:), 0)];
+
+    [self rebuildTabContent];
+    return self;
+}
+
+- (void)setStatus:(NSString *)msg isError:(BOOL)err {
+    _statusLabel.stringValue = msg ?: @"";
+    _statusLabel.textColor = err ? [NSColor colorWithRed:1.0 green:0.42 blue:0.42 alpha:1.0] : col_live();
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    (void)note;
+    atomic_store(&g_panel_open, 0);
+    [_refreshTimer invalidate];
+    [_refreshTimer release];
+    _refreshTimer = nil;
+    if (g_parent_window) {
+        [g_parent_window makeKeyAndOrderFront:nil];
+    }
+}
+
+- (void)showPanel {
+    calvados_settings_get(&_cfg);
+    atomic_store(&g_panel_open, 1);
+    calvados_input_force_unlock();
+    [self rebuildTabContent];
+    [self updateLiveTelemetry];
+    if (g_parent_window) {
+        NSRect pf = g_parent_window.frame;
+        NSRect sf = _panel.frame;
+        CGFloat x = pf.origin.x + (pf.size.width - sf.size.width) * 0.5;
+        CGFloat y = pf.origin.y + (pf.size.height - sf.size.height) * 0.5;
+        [_panel setFrameOrigin:NSMakePoint(x, y)];
+    } else {
+        [_panel center];
+    }
+    [_panel makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_refreshTimer invalidate];
+    [_refreshTimer release];
+    _refreshTimer = [[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        if (atomic_load(&g_panel_open)) [self updateLiveTelemetry];
+    }] retain];
+}
+
+- (void)hidePanel {
+    atomic_store(&g_panel_open, 0);
+    [_refreshTimer invalidate];
+    [_refreshTimer release];
+    _refreshTimer = nil;
+    [_panel orderOut:nil];
+    if (g_parent_window) {
+        [g_parent_window makeKeyAndOrderFront:nil];
+    }
+}
+
+- (void)togglePanel {
+    if (atomic_load(&g_panel_open)) [self hidePanel];
+    else [self showPanel];
+}
+
+- (void)closeAction:(id)sender { (void)sender; [self hidePanel]; }
+
+- (void)selectTabAction:(id)sender {
+    NSInteger idx = ((NSButton *)sender).tag;
+    _activeTab = idx;
+    for (NSInteger i = 0; i < (NSInteger)_tabButtons.count; i++) {
+        _tabButtons[i].activeTab = (i == idx);
+        [_tabButtons[i] setNeedsDisplay:YES];
+    }
+    calvados_settings_get(&_cfg);
+    [self rebuildTabContent];
+}
+
+- (void)updateLiveTelemetry {
+    CalvadosFramesSnap fr;
+    memset(&fr, 0, sizeof fr);
+    calvados_overlay_frames(&fr);
+    CalvadosLiveStats st;
+    memset(&st, 0, sizeof st);
+    calvados_settings_live_stats(&st);
+    _liveSummaryLabel.stringValue = [NSString stringWithFormat:@"%.1f FPS (1%% %.1f)  •  %ux%u  •  Mods %u/%u",
+        fr.fps, fr.low1_fps, fr.width, fr.height, st.mods_enabled, st.mods_total];
+    // Refresh dynamic live labels inside Overview / RT / Audio tabs if present
+    NSTextField *ovStats = _valLabels[@9001];
+    if (ovStats) {
+        char padName[96] = {0};
+        calvados_input_pad_name(padName, sizeof padName);
+        ovStats.stringValue = [NSString stringWithFormat:
+            @"FPS: %.1f (1%% low: %.1f)   |   Frame: %.1f ms (worst %.1f ms)   |   Output: %ux%u\n"
+            @"Mesh Batch: %s (%llu dispatches / %llu batches)   |   BVH RT: %s   |   Mods: %u active / %u total\n"
+            @"Audio: %u Hz (%llu callbacks, %llu underruns)   |   Controller: %s",
+            fr.fps, fr.low1_fps, fr.frame_ms, fr.worst_ms, fr.width, fr.height,
+            _cfg.mesh_batch ? "ON" : "OFF",
+            (unsigned long long)st.mesh_dispatches, (unsigned long long)st.mesh_batches,
+            st.rt_bvh_active ? (_cfg.rt_live_trace ? "ON (Live)" : "BYPASSED (Empty TLAS)") : "OFF (Startup)",
+            st.mods_enabled, st.mods_total,
+            st.audio_rate, (unsigned long long)st.audio_callbacks, (unsigned long long)st.audio_underruns,
+            padName[0] ? padName : "None"];
+    }
+    NSTextField *audioLbl = _valLabels[@9002];
+    if (audioLbl) {
+        audioLbl.stringValue = [NSString stringWithFormat:@"CoreAudio DefaultOutput  •  %u Hz  •  %llu callbacks  •  %llu underruns",
+            st.audio_rate, (unsigned long long)st.audio_callbacks, (unsigned long long)st.audio_underruns];
+    }
+    NSTextField *meshLbl = _valLabels[@9003];
+    if (meshLbl) {
+        meshLbl.stringValue = [NSString stringWithFormat:@"Mesh Fallback: %llu pipelines  •  %llu dispatches  •  %llu batched passes",
+            (unsigned long long)st.mesh_pipelines, (unsigned long long)st.mesh_dispatches, (unsigned long long)st.mesh_batches];
+    }
+}
+
+- (void)commitConfigWithNote:(NSString *)note {
+    calvados_settings_apply(&_cfg);
+    [self setStatus:note isError:NO];
+    [self updateLiveTelemetry];
+}
+
+// ---- Actions ----
+
+- (void)checkChanged:(NSButton *)sender {
+    BOOL on = (sender.state == NSControlStateValueOn);
+    switch (sender.tag) {
+    case TAG_VSYNC:         _cfg.vsync = on; [self commitConfigWithNote:on ? @"VSync ON (live)" : @"VSync OFF — lowest latency (live)"]; break;
+    case TAG_FULLSCREEN:    _cfg.fullscreen = on; [self commitConfigWithNote:on ? @"Switched to Fullscreen (live)" : @"Switched to Windowed (live)"]; break;
+    case TAG_HDR:           _cfg.hdr = on; [self commitConfigWithNote:on ? @"HDR requested (live)" : @"HDR off (live)"]; break;
+    case TAG_ULTRAWIDE:     _cfg.ultrawide = on; [self commitConfigWithNote:@"Ultrawide auto-patches updated (applies on next launch)"]; break;
+    case TAG_RT_LIVE:       _cfg.rt_live_trace = on; [self commitConfigWithNote:on ? @"Hardware Ray Queries ON (live)" : @"Ray Queries BYPASSED — empty TLAS (live)"]; break;
+    case TAG_RT_BVH:        _cfg.rt_bvh_startup = on; [self commitConfigWithNote:@"Startup BVH building saved (applies on next launch)"]; break;
+    case TAG_MESH_BATCH:    _cfg.mesh_batch = on; [self commitConfigWithNote:on ? @"Mesh Fallback Batching ON (live)" : @"Mesh Fallback Batching OFF (live)"]; break;
+    case TAG_POSTFX_DOF:    _cfg.postfx_dof = on; [self commitConfigWithNote:@"Depth of Field saved (applies on next launch)"]; break;
+    case TAG_POSTFX_VIG:    _cfg.postfx_vignette = on; [self commitConfigWithNote:@"Vignette saved (applies on next launch)"]; break;
+    case TAG_POSTFX_EDGES:  _cfg.postfx_dark_edges = on; [self commitConfigWithNote:@"Dark Edges saved (applies on next launch)"]; break;
+    case TAG_POSTFX_HAZE:   _cfg.postfx_heat_haze = on; [self commitConfigWithNote:@"Heat Haze saved (applies on next launch)"]; break;
+    case TAG_AUDIO_MUTE:    _cfg.muted = on; [self commitConfigWithNote:on ? @"Audio Muted (live)" : @"Audio Unmuted (live)"]; break;
+    case TAG_MNK_ENABLED:   _cfg.mnk_enabled = on; [self commitConfigWithNote:on ? @"Mouse & Keyboard ON (live)" : @"Mouse & Keyboard OFF (live)"]; break;
+    case TAG_NATIVE_AIM:    _cfg.native_aim = on; [self commitConfigWithNote:on ? @"1:1 Native Mouse Aim ON (live)" : @"1:1 Native Mouse Aim OFF (live)"]; break;
+    case TAG_INVERT_Y:      _cfg.invert_y = on; [self commitConfigWithNote:on ? @"Invert Y-Axis ON (live)" : @"Invert Y-Axis OFF (live)"]; break;
+    case TAG_VIB_ENABLED:   _cfg.vibration_enabled = on; [self commitConfigWithNote:on ? @"Controller Vibration ON (live)" : @"Controller Vibration OFF (live)"]; break;
+    case TAG_OV_VISIBLE:    _cfg.overlay_visible = on; [self commitConfigWithNote:on ? @"F12 HUD Visible (live)" : @"F12 HUD Hidden (live)"]; break;
+    case TAG_WATCHDOG:      _cfg.watchdog_fed = on; [self commitConfigWithNote:@"Watchdog mode saved (applies on next launch)"]; break;
+    case TAG_CONVERT_CHECK: _cfg.convert_check = on; [self commitConfigWithNote:@"Convert Check saved (applies on next launch)"]; break;
+    default: break;
+    }
+}
+
+- (void)popupChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    switch (sender.tag) {
+    case TAG_MAX_DRAWABLES:
+        _cfg.max_drawables = (idx == 1) ? 3 : 2;
+        [self commitConfigWithNote:_cfg.max_drawables == 2 ? @"Max Drawables = 2 (lowest latency, live)" : @"Max Drawables = 3 (triple-buffered, live)"];
+        break;
+    case TAG_HUD_MODE:
+        _cfg.hud_mode = (uint32_t)idx;
+        [self commitConfigWithNote:@"Ultrawide HUD scaling mode updated (live)"];
+        break;
+    case TAG_RESOLUTION:
+        if (idx >= 0 && idx < kResCount) {
+            strncpy(_cfg.resolution, kResPresets[idx], sizeof(_cfg.resolution) - 1);
+            _cfg.resolution[sizeof(_cfg.resolution) - 1] = 0;
+            [self commitConfigWithNote:[NSString stringWithFormat:@"Resolution set to %s (applies on next launch)", kResPresets[idx]]];
+        }
+        break;
+    case TAG_UPSCALER:
+        _cfg.upscaler = (idx == 0) ? 1 : 0;
+        [self commitConfigWithNote:_cfg.upscaler ? @"Upscaler: MetalFX Temporal Scaler (live)" : @"Upscaler: Game TAA2 (live)"];
+        break;
+    case TAG_SHARPEN_MODE:
+        _cfg.sharpen_mode = (uint32_t)idx;
+        [self commitConfigWithNote:idx == 0 ? @"Sharpening filter: AMD RCAS (live)" : @"Sharpening filter: AMD CAS (live)"];
+        break;
+    case TAG_FRAME_GEN:
+        _cfg.frame_gen = (uint32_t)idx;
+        [self commitConfigWithNote:idx == 0 ? @"Frame Gen OFF — minimum latency (live)" : @"Frame Gen 2x MVFI/MetalFX ON (live)"];
+        break;
+    case TAG_MIP_DROP:
+        _cfg.texture_mip_drop = (uint32_t)idx;
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Texture Mip Drop = %ld (live)", (long)idx]];
+        break;
+    case TAG_VRAM_BUDGET:
+        if (idx >= 0 && idx < kVramCount) {
+            _cfg.vram_budget_gb = kVramValues[idx];
+            [self commitConfigWithNote:_cfg.vram_budget_gb == 0 ? @"VRAM Budget: Auto (live)" : [NSString stringWithFormat:@"VRAM Budget capped to %u GB (live)", _cfg.vram_budget_gb]];
+        }
+        break;
+    case TAG_PROMPT_MODE:
+        _cfg.prompt_mode = (uint32_t)idx;
+        [self commitConfigWithNote:@"On-screen button prompts switched (live)"];
+        break;
+    case TAG_OV_MODE:
+        _cfg.overlay_mode = (uint32_t)idx;
+        [self commitConfigWithNote:@"Performance HUD mode updated (live)"];
+        break;
+    case TAG_OV_CORNER:
+        _cfg.overlay_corner = (uint32_t)idx;
+        [self commitConfigWithNote:@"Performance HUD corner moved (live)"];
+        break;
+    case TAG_GUARD_MODE: {
+        const char *modes[] = { "arena", "off", "all" };
+        if (idx >= 0 && idx < 3) {
+            strncpy(_cfg.guard_mode, modes[idx], sizeof(_cfg.guard_mode) - 1);
+            [self commitConfigWithNote:[NSString stringWithFormat:@"XMem Guard = %s (applies on next launch)", modes[idx]]];
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+- (void)sliderChanged:(NSSlider *)sender {
+    double v = sender.doubleValue;
+    NSTextField *lbl = _valLabels[@(sender.tag)];
+    switch (sender.tag) {
+    case TAG_FOV_SCALE:
+        _cfg.fov_scale = v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.2fx", v];
+        [self commitConfigWithNote:@"Camera FOV saved (applies on next launch)"];
+        break;
+    case TAG_HUD_SCALE:
+        _cfg.hud_scale = v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.2fx", v];
+        [self commitConfigWithNote:@"HUD scale saved (applies on next launch)"];
+        break;
+    case TAG_RENDER_SCALE:
+        _cfg.render_scale = v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Render Scale = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_SHARPEN_STRENGTH:
+        _cfg.sharpen_strength = v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.2f", v];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Sharpening = %.2f (live)", v]];
+        break;
+    case TAG_AUDIO_VOL:
+        _cfg.master_volume = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Master Volume = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_AIM_SENS:
+        _cfg.aim_sensitivity = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.4f", v];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Mouse Aim Sensitivity = %.4f (live)", v]];
+        break;
+    case TAG_VIB_INTENSITY:
+        _cfg.vibration_intensity = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Vibration Intensity = %.0f%% (live)", v * 100.0]];
+        break;
+    default: break;
+    }
+}
+
+- (void)scalePresetAction:(NSButton *)sender {
+    const double presets[] = { 0.33, 0.50, 0.58, 0.67, 0.77, 1.00 };
+    NSInteger i = sender.tag - TAG_SCALE_PRESET_BASE;
+    if (i >= 0 && i < 6) {
+        _cfg.render_scale = presets[i];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"Render Scale set to %.0f%% (live)", presets[i] * 100.0]];
+        [self rebuildTabContent];
+    }
+}
+
+- (void)presetProfileAction:(NSButton *)sender {
+    calvados_settings_apply_preset((int32_t)sender.tag);
+    calvados_settings_get(&_cfg);
+    const char *names[] = { "Competitive Max FPS", "Balanced Ultrawide", "Quality" };
+    NSInteger idx = sender.tag;
+    [self setStatus:[NSString stringWithFormat:@"Applied preset: %s (live + saved)", (idx >= 0 && idx < 3) ? names[idx] : "Preset"] isError:NO];
+    [self rebuildTabContent];
+}
+
+- (void)resetDefaultsAction:(id)sender {
+    (void)sender;
+    calvados_settings_reset_defaults();
+    calvados_settings_get(&_cfg);
+    [self setStatus:@"All settings reset to defaults (live + saved)" isError:NO];
+    [self rebuildTabContent];
+}
+
+- (void)openPathAction:(NSButton *)sender {
+    calvados_open_path((int32_t)sender.tag);
+}
+
+- (void)testRumbleAction:(id)sender {
+    (void)sender;
+    calvados_settings_test_rumble();
+    [self setStatus:@"Sent test rumble pulse to controller" isError:NO];
+}
+
+- (void)toggleCursorLockAction:(id)sender {
+    (void)sender;
+    int32_t unlocked = calvados_settings_toggle_cursor_lock();
+    [self setStatus:unlocked ? @"Cursor lock OFF (F6) — cursor stays free" : @"Cursor lock AUTO (F6) — click canvas in-world to aim" isError:NO];
+    [self rebuildTabContent];
+}
+
+// ---- Keybindings Actions ----
+
+- (void)saveBindingsAction:(id)sender {
+    (void)sender;
+    if (!_bindingsTextView) return;
+    const char *utf8 = [_bindingsTextView.string UTF8String];
+    char err[256] = {0};
+    if (calvados_bindings_save(utf8, err, sizeof err)) {
+        [self setStatus:@"Saved & live-reloaded bindings.ini (+ updated keyboard prompt glyphs)" isError:NO];
+    } else {
+        [self setStatus:[NSString stringWithFormat:@"bindings.ini error: %s", err] isError:YES];
+    }
+}
+
+- (void)reloadBindingsAction:(id)sender {
+    (void)sender;
+    if (calvados_bindings_reload()) {
+        [self setStatus:@"Reloaded bindings.ini from disk" isError:NO];
+        [self rebuildTabContent];
+    } else {
+        [self setStatus:@"Failed to reload bindings.ini" isError:YES];
+    }
+}
+
+- (void)resetBindingsAction:(id)sender {
+    (void)sender;
+    if (calvados_bindings_reset()) {
+        [self setStatus:@"Restored default GTA VI bindings.ini (live)" isError:NO];
+        [self rebuildTabContent];
+    }
+}
+
+// ---- Mods Manager Actions ----
+
+- (void)installModAction:(id)sender {
+    (void)sender;
+    NSOpenPanel *op = [NSOpenPanel openPanel];
+    op.title = @"Install Calvados Mod";
+    op.message = @"Select a .zip archive, mod folder, .dxil/.hlsl shader, bindings .ini, or loose game file";
+    op.canChooseFiles = YES;
+    op.canChooseDirectories = YES;
+    op.allowsMultipleSelection = YES;
+    if ([op runModal] == NSModalResponseOK) {
+        int okCount = 0;
+        char lastErr[256] = {0};
+        for (NSURL *url in op.URLs) {
+            if (calvados_mods_install(url.path.UTF8String, lastErr, sizeof lastErr)) {
+                okCount++;
+            }
+        }
+        if (okCount > 0) {
+            [self setStatus:[NSString stringWithFormat:@"Installed %d mod(s) into ~/Games/calvados/mods/", okCount] isError:NO];
+        } else {
+            [self setStatus:[NSString stringWithFormat:@"Mod install failed: %s", lastErr] isError:YES];
+        }
+        [self rebuildTabContent];
+        [self updateLiveTelemetry];
+    }
+}
+
+- (void)rescanModsAction:(id)sender {
+    (void)sender;
+    uint32_t n = calvados_mods_rescan();
+    [self setStatus:[NSString stringWithFormat:@"Rescanned ~/Games/calvados/mods/ (%u mod(s))", n] isError:NO];
+    [self rebuildTabContent];
+    [self updateLiveTelemetry];
+}
+
+- (void)modToggleAction:(NSButton *)sender {
+    CalvadosModEntry m;
+    if (calvados_mods_get((uint32_t)sender.tag, &m)) {
+        BOOL on = (sender.state == NSControlStateValueOn);
+        calvados_mods_set_enabled(m.id, on ? 1 : 0);
+        [self setStatus:[NSString stringWithFormat:@"Mod '%s' %s", m.name, on ? "enabled" : "disabled"] isError:NO];
+        [self updateLiveTelemetry];
+    }
+}
+
+- (void)modMoveUpAction:(NSButton *)sender {
+    CalvadosModEntry m;
+    if (calvados_mods_get((uint32_t)sender.tag, &m)) {
+        calvados_mods_move(m.id, -1);
+        [self rebuildTabContent];
+    }
+}
+
+- (void)modMoveDownAction:(NSButton *)sender {
+    CalvadosModEntry m;
+    if (calvados_mods_get((uint32_t)sender.tag, &m)) {
+        calvados_mods_move(m.id, 1);
+        [self rebuildTabContent];
+    }
+}
+
+- (void)modRemoveAction:(NSButton *)sender {
+    CalvadosModEntry m;
+    if (calvados_mods_get((uint32_t)sender.tag, &m)) {
+        if (calvados_mods_remove(m.id)) {
+            [self setStatus:[NSString stringWithFormat:@"Removed mod '%s'", m.name] isError:NO];
+            [self rebuildTabContent];
+            [self updateLiveTelemetry];
+        }
+    }
+}
+
+// ---- Layout Helpers ----
+
+- (CGFloat)addSectionHeader:(NSView *)doc y:(CGFloat)y title:(NSString *)title sub:(NSString *)sub {
+    [doc addSubview:make_label(NSMakeRect(20, y, 640, 22), title, 14.5, NSFontWeightBold, col_text())];
+    y += 22;
+    if (sub) {
+        [doc addSubview:make_label(NSMakeRect(20, y, 640, 16), sub, 11.0, NSFontWeightRegular, col_dim())];
+        y += 20;
+    } else {
+        y += 6;
+    }
+    return y;
+}
+
+- (CGFloat)addToggleRow:(NSView *)card y:(CGFloat)y title:(NSString *)title on:(BOOL)on tag:(NSInteger)tag live:(BOOL)live {
+    [card addSubview:make_check(NSMakeRect(14, y, 470, 22), title, on, self, @selector(checkChanged:), tag)];
+    [card addSubview:make_badge(NSMakeRect(500, y + 3, 130, 16), live ? @"LIVE" : @"NEXT LAUNCH", live ? col_live() : col_warn())];
+    return y + 30;
+}
+
+- (CGFloat)addPopupRow:(NSView *)card y:(CGFloat)y title:(NSString *)title items:(NSArray<NSString *> *)items sel:(NSInteger)sel tag:(NSInteger)tag live:(BOOL)live {
+    [card addSubview:make_label(NSMakeRect(14, y + 4, 240, 18), title, 12.5, NSFontWeightRegular, col_text())];
+    [card addSubview:make_popup(NSMakeRect(260, y, 240, 26), items, sel, self, @selector(popupChanged:), tag)];
+    [card addSubview:make_badge(NSMakeRect(510, y + 5, 120, 16), live ? @"LIVE" : @"NEXT LAUNCH", live ? col_live() : col_warn())];
+    return y + 34;
+}
+
+- (CGFloat)addSliderRow:(NSView *)card y:(CGFloat)y title:(NSString *)title min:(double)minV max:(double)maxV val:(double)cur fmt:(NSString *)valText tag:(NSInteger)tag live:(BOOL)live {
+    [card addSubview:make_label(NSMakeRect(14, y + 3, 210, 18), title, 12.5, NSFontWeightRegular, col_text())];
+    [card addSubview:make_slider(NSMakeRect(225, y + 1, 215, 22), minV, maxV, cur, self, @selector(sliderChanged:), tag)];
+    NSTextField *vl = make_label(NSMakeRect(448, y + 3, 72, 18), valText, 12.0, NSFontWeightSemibold, col_accent());
+    vl.alignment = NSTextAlignmentRight;
+    [card addSubview:vl];
+    _valLabels[@(tag)] = vl;
+    [card addSubview:make_badge(NSMakeRect(525, y + 4, 105, 16), live ? @"LIVE" : @"NEXT LAUNCH", live ? col_live() : col_warn())];
+    return y + 34;
+}
+
+// ---- Tab Content Builder ----
+
+- (void)rebuildTabContent {
+    [_valLabels removeAllObjects];
+    [_bindingsTextView release];
+    _bindingsTextView = nil;
+
+    CGFloat docW = _scroll.frame.size.width - 14;
+    CalvadosFlippedView *doc = [[[CalvadosFlippedView alloc] initWithFrame:NSMakeRect(0, 0, docW, 600)] autorelease];
+    CGFloat y = 16;
+
+    if (_activeTab == 0) {
+        // ---- TAB 0: OVERVIEW & PRESETS ----
+        y = [self addSectionHeader:doc y:y title:@"Overview & Performance Presets" sub:@"Live status and one-click profiles for GTA VI on Apple Silicon."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 86));
+        NSTextField *stLbl = make_label(NSMakeRect(14, 10, docW - 68, 66), @"Loading telemetry...", 11.5, NSFontWeightMedium, col_text());
+        stLbl.lineBreakMode = NSLineBreakByWordWrapping;
+        stLbl.maximumNumberOfLines = 4;
+        [c1 addSubview:stLbl];
+        _valLabels[@9001] = stLbl;
+        [doc addSubview:c1];
+        y += 100;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 124));
+        [c2 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"One-Click Real-Time Profiles", 12.5, NSFontWeightSemibold, col_text())];
+        [c2 addSubview:make_label(NSMakeRect(14, 30, 610, 16), @"Instantly adjusts Render Scale, Sharpening, Frame Gen, RT Ray Queries, Mip Drop & Low-Latency Swapchain.", 11.0, NSFontWeightRegular, col_dim())];
+        [c2 addSubview:make_btn(NSMakeRect(14, 58, 195, 30), @"Competitive / Max FPS", self, @selector(presetProfileAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(220, 58, 195, 30), @"Balanced Ultrawide", self, @selector(presetProfileAction:), 1)];
+        [c2 addSubview:make_btn(NSMakeRect(426, 58, 195, 30), @"High Quality (75%)", self, @selector(presetProfileAction:), 2)];
+        [c2 addSubview:make_label(NSMakeRect(14, 94, 610, 16), @"Max FPS: 38% scale + RT bypass + mip 1   |   Balanced: 50% scale + RT on   |   Quality: 75% scale + RT on", 10.5, NSFontWeightRegular, col_dim())];
+        [doc addSubview:c2];
+        y += 138;
+
+        NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 134));
+        [c3 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"Hotkeys Reference", 12.5, NSFontWeightSemibold, col_text())];
+        NSTextField *hk = make_label(NSMakeRect(14, 34, 610, 90),
+            @"F10  /  Cmd+,      Toggle this Control Center overlay (auto-unlocks cursor)\n"
+            @"F12  /  Ctrl+Opt+O Show or hide the Performance HUD overlay\n"
+            @"Shift+F12 / Opt+F12 Move HUD corner / cycle Bar, Pill, Detailed HUD mode\n"
+            @"F6                 Toggle cursor capture lock (click canvas to re-capture)\n"
+            @"[  /  ]            Decrease / increase 1:1 mouse aim sensitivity live by 10%",
+            11.5, NSFontWeightRegular, col_dim());
+        hk.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+        hk.maximumNumberOfLines = 6;
+        [c3 addSubview:hk];
+        [doc addSubview:c3];
+        y += 148;
+
+    } else if (_activeTab == 1) {
+        // ---- TAB 1: DISPLAY & GRAPHICS ----
+        y = [self addSectionHeader:doc y:y title:@"Display & Graphics" sub:@"Swapchain pacing, window mode, ultrawide resolution, camera FOV, and UI scaling."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 182));
+        CGFloat cy = 12;
+        cy = [self addToggleRow:c1 y:cy title:@"VSync (CAMetalLayer displaySyncEnabled)" on:_cfg.vsync tag:TAG_VSYNC live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"Swapchain Drawables" items:@[@"2 — Double-Buffered (Lowest Latency)", @"3 — Triple-Buffered (Smoother Pacing)"] sel:(_cfg.max_drawables == 3 ? 1 : 0) tag:TAG_MAX_DRAWABLES live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Fullscreen Window" on:_cfg.fullscreen tag:TAG_FULLSCREEN live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"HDR Output (High Dynamic Range)" on:_cfg.hdr tag:TAG_HDR live:YES];
+        [self addPopupRow:c1 y:cy title:@"Ultrawide HUD Layout Mode" items:@[@"Scaled (4K Proportions)", @"Native Screen Size", @"HUD / Minimap Only"] sel:_cfg.hud_mode tag:TAG_HUD_MODE live:YES];
+        [doc addSubview:c1];
+        y += 196;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 152));
+        cy = 12;
+        NSInteger resIdx = 0;
+        for (int i = 0; i < kResCount; i++) {
+            if (strcasecmp(_cfg.resolution, kResPresets[i]) == 0) { resIdx = i; break; }
+        }
+        cy = [self addPopupRow:c2 y:cy title:@"Target Output Resolution" items:@[@"Auto (Display / Ultrawide)", @"Native Display", @"3440x1440 (21:9 UWQHD)", @"2560x1440 (16:9 QHD)", @"2560x1080 (21:9 UWFHD)", @"1920x1080 (16:9 FHD)", @"1280x720 (16:9 HD)"] sel:resIdx tag:TAG_RESOLUTION live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"Auto-Enable Ultrawide Aspect & UI Patches" on:_cfg.ultrawide tag:TAG_ULTRAWIDE live:NO];
+        cy = [self addSliderRow:c2 y:cy title:@"Camera FOV Scale" min:0.50 max:2.00 val:_cfg.fov_scale fmt:[NSString stringWithFormat:@"%.2fx", _cfg.fov_scale] tag:TAG_FOV_SCALE live:NO];
+        [self addSliderRow:c2 y:cy title:@"HUD Scale Multiplier" min:0.80 max:2.00 val:_cfg.hud_scale fmt:[NSString stringWithFormat:@"%.2fx", _cfg.hud_scale] tag:TAG_HUD_SCALE live:NO];
+        [doc addSubview:c2];
+        y += 166;
+
+    } else if (_activeTab == 2) {
+        // ---- TAB 2: UPSCALER & FRAME GENERATION ----
+        y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"Apple MetalFX Temporal Scaler, AMD RCAS/CAS sharpening, and 2x MVFI Frame Generation — all live."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 162));
+        CGFloat cy = 12;
+        cy = [self addPopupRow:c1 y:cy title:@"Upscaler Backend" items:@[@"Apple MetalFX Temporal Scaler", @"Game Built-in TAA2"] sel:(_cfg.upscaler == 0 ? 1 : 0) tag:TAG_UPSCALER live:YES];
+        cy = [self addSliderRow:c1 y:cy title:@"Internal Render Scale" min:0.25 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
+        [c1 addSubview:make_label(NSMakeRect(14, cy + 4, 120, 18), @"Quick Presets:", 11.5, NSFontWeightRegular, col_dim())];
+        NSArray<NSString *> *pLabels = @[@"33% Ultra", @"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"100% Native"];
+        for (NSInteger i = 0; i < 6; i++) {
+            [c1 addSubview:make_btn(NSMakeRect(130 + i * 84, cy, 80, 24), pLabels[i], self, @selector(scalePresetAction:), TAG_SCALE_PRESET_BASE + i)];
+        }
+        cy += 36;
+        [c1 addSubview:make_label(NSMakeRect(14, cy, 610, 20), @"Changing render scale triggers GTA VI's native frame reset cleanly on the render thread.", 11.0, NSFontWeightRegular, col_dim())];
+        [doc addSubview:c1];
+        y += 176;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 128));
+        cy = 12;
+        cy = [self addPopupRow:c2 y:cy title:@"Sharpening Filter" items:@[@"AMD FidelityFX RCAS (Anti-Ringing)", @"AMD FidelityFX CAS (Contrast Adaptive)"] sel:_cfg.sharpen_mode tag:TAG_SHARPEN_MODE live:YES];
+        cy = [self addSliderRow:c2 y:cy title:@"Sharpening Strength" min:0.0 max:1.0 val:_cfg.sharpen_strength fmt:[NSString stringWithFormat:@"%.2f", _cfg.sharpen_strength] tag:TAG_SHARPEN_STRENGTH live:YES];
+        [self addPopupRow:c2 y:cy title:@"Frame Generation" items:@[@"Off (Minimum Input Latency)", @"2x GPU Motion-Vector / MetalFX Frame Gen"] sel:_cfg.frame_gen tag:TAG_FRAME_GEN live:YES];
+        [doc addSubview:c2];
+        y += 142;
+
+    } else if (_activeTab == 3) {
+        // ---- TAB 3: RAY TRACING & SHADERS ----
+        y = [self addSectionHeader:doc y:y title:@"Ray Tracing, Shaders & GPU Memory" sub:@"Hardware DXR ray-query bypass, mesh-fallback batching, mip drop, VRAM cap, and shader strips."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 210));
+        CGFloat cy = 12;
+        cy = [self addToggleRow:c1 y:cy title:@"Live Hardware Ray Queries (Uncheck to bypass with empty TLAS)" on:_cfg.rt_live_trace tag:TAG_RT_LIVE live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Build RT Acceleration Structures at Startup (CALVADOS_RT)" on:_cfg.rt_bvh_startup tag:TAG_RT_BVH live:NO];
+        cy = [self addToggleRow:c1 y:cy title:@"Mesh Fallback Render-Pass Batching (LARP_MESH_BATCH)" on:_cfg.mesh_batch tag:TAG_MESH_BATCH live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"Texture Mip Drop Level" items:@[@"0 — Full Resolution", @"1 — Drop 1 Mip (High)", @"2 — Drop 2 Mips (Medium)", @"3 — Drop 3 Mips (Low)", @"4 — Drop 4 Mips (Ultra Low)"] sel:_cfg.texture_mip_drop tag:TAG_MIP_DROP live:YES];
+        NSInteger vIdx = 0;
+        for (int i = 0; i < kVramCount; i++) if (_cfg.vram_budget_gb == kVramValues[i]) { vIdx = i; break; }
+        cy = [self addPopupRow:c1 y:cy title:@"GPU Memory Budget Cap" items:@[@"Auto (Unified Memory Target)", @"8 GB", @"12 GB", @"16 GB", @"20 GB", @"24 GB"] sel:vIdx tag:TAG_VRAM_BUDGET live:YES];
+        NSTextField *meshLbl = make_label(NSMakeRect(14, cy + 2, 610, 18), @"", 11.0, NSFontWeightMedium, col_accent());
+        [c1 addSubview:meshLbl];
+        _valLabels[@9003] = meshLbl;
+        [doc addSubview:c1];
+        y += 224;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 178));
+        cy = 10;
+        [c2 addSubview:make_label(NSMakeRect(14, cy, 400, 18), @"Post-Processing Shader Strips", 12.5, NSFontWeightSemibold, col_text())];
+        cy += 24;
+        cy = [self addToggleRow:c2 y:cy title:@"Keep Depth of Field" on:_cfg.postfx_dof tag:TAG_POSTFX_DOF live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"Keep Screen Vignette" on:_cfg.postfx_vignette tag:TAG_POSTFX_VIG live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"Keep Dark Screen Edges Gradient" on:_cfg.postfx_dark_edges tag:TAG_POSTFX_EDGES live:NO];
+        [self addToggleRow:c2 y:cy title:@"Keep Heat Haze Shimmer" on:_cfg.postfx_heat_haze tag:TAG_POSTFX_HAZE live:NO];
+        [doc addSubview:c2];
+        y += 192;
+
+        NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
+        [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open shader-replace/", self, @selector(openPathAction:), 2)];
+        [c3 addSubview:make_btn(NSMakeRect(216, 14, 190, 28), @"Open Shader Cache/", self, @selector(openPathAction:), 3)];
+        [c3 addSubview:make_btn(NSMakeRect(418, 14, 200, 28), @"Open convert-check/", self, @selector(openPathAction:), 4)];
+        [doc addSubview:c3];
+        y += 70;
+
+    } else if (_activeTab == 4) {
+        // ---- TAB 4: AUDIO ----
+        y = [self addSectionHeader:doc y:y title:@"Audio (CoreAudio WASAPI / Spatial / XAudio2)" sub:@"Lock-free master gain, mute, and live CoreAudio render stream diagnostics."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 118));
+        CGFloat cy = 14;
+        cy = [self addSliderRow:c1 y:cy title:@"Master Output Volume" min:0.0 max:1.5 val:_cfg.master_volume fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.master_volume * 100.0] tag:TAG_AUDIO_VOL live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Mute All Game Audio" on:_cfg.muted tag:TAG_AUDIO_MUTE live:YES];
+        NSTextField *aLbl = make_label(NSMakeRect(14, cy + 4, 610, 18), @"", 11.5, NSFontWeightMedium, col_accent());
+        [c1 addSubview:aLbl];
+        _valLabels[@9002] = aLbl;
+        [doc addSubview:c1];
+        y += 132;
+
+    } else if (_activeTab == 5) {
+        // ---- TAB 5: INPUT, CONTROLLER, VIBRATION & KEYBINDINGS ----
+        y = [self addSectionHeader:doc y:y title:@"Input, Mouse, Controller & Keybindings" sub:@"1:1 mouse aiming, Scaleform prompt glyphs, CoreHaptics controller rumble, and live bindings.ini editor."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 276));
+        CGFloat cy = 10;
+        cy = [self addToggleRow:c1 y:cy title:@"Enable Mouse & Keyboard Emulation (MnK)" on:_cfg.mnk_enabled tag:TAG_MNK_ENABLED live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"1:1 Native Raw Mouse Aiming" on:_cfg.native_aim tag:TAG_NATIVE_AIM live:YES];
+        cy = [self addSliderRow:c1 y:cy title:@"Mouse Aim Sensitivity" min:0.0002 max:0.0080 val:_cfg.aim_sensitivity fmt:[NSString stringWithFormat:@"%.4f", _cfg.aim_sensitivity] tag:TAG_AIM_SENS live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Invert Mouse Y-Axis" on:_cfg.invert_y tag:TAG_INVERT_Y live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"On-Screen Button Prompts" items:@[@"Auto (Live Switch KBM / PS / Xbox)", @"Keyboard & Mouse Key Caps", @"PlayStation DualSense Symbols", @"Stock Xbox Symbols"] sel:_cfg.prompt_mode tag:TAG_PROMPT_MODE live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Controller Vibration / Rumble (CoreHaptics)" on:_cfg.vibration_enabled tag:TAG_VIB_ENABLED live:YES];
+        cy = [self addSliderRow:c1 y:cy title:@"Vibration Intensity" min:0.0 max:1.0 val:_cfg.vibration_intensity fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.vibration_intensity * 100.0] tag:TAG_VIB_INTENSITY live:YES];
+
+        CalvadosLiveStats st;
+        memset(&st, 0, sizeof st);
+        calvados_settings_live_stats(&st);
+        char padName[96] = {0};
+        calvados_input_pad_name(padName, sizeof padName);
+        [c1 addSubview:make_btn(NSMakeRect(14, cy, 185, 26), st.cursor_unlocked ? @"Cursor Lock: OFF (Enable)" : @"Cursor Lock: AUTO (Unlock)", self, @selector(toggleCursorLockAction:), TAG_CURSOR_LOCK)];
+        [c1 addSubview:make_btn(NSMakeRect(208, cy, 130, 26), @"Test Rumble", self, @selector(testRumbleAction:), TAG_TEST_RUMBLE)];
+        [c1 addSubview:make_label(NSMakeRect(348, cy + 5, 280, 18), [NSString stringWithFormat:@"Pad: %s", padName[0] ? padName : "None connected"], 11.0, NSFontWeightMedium, col_dim())];
+        [doc addSubview:c1];
+        y += 290;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 250));
+        [c2 addSubview:make_label(NSMakeRect(14, 10, 420, 18), @"Keybindings Editor (~/Games/calvados/bindings.ini)", 12.5, NSFontWeightSemibold, col_text())];
+        [c2 addSubview:make_badge(NSMakeRect(500, 11, 130, 16), @"LIVE RELOAD", col_live())];
+
+        NSScrollView *tvScroll = [[[NSScrollView alloc] initWithFrame:NSMakeRect(14, 34, docW - 68, 170)] autorelease];
+        tvScroll.hasVerticalScroller = YES;
+        tvScroll.borderType = NSBezelBorder;
+        NSTextView *tv = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, docW - 84, 170)] autorelease];
+        tv.editable = YES;
+        tv.richText = NO;
+        tv.automaticQuoteSubstitutionEnabled = NO;
+        tv.automaticDashSubstitutionEnabled = NO;
+        tv.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        tv.textColor = col_text();
+        tv.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.95];
+        char buf[16384] = {0};
+        calvados_bindings_read(buf, sizeof buf);
+        tv.string = [NSString stringWithUTF8String:buf] ?: @"";
+        tvScroll.documentView = tv;
+        _bindingsTextView = [tv retain];
+        [c2 addSubview:tvScroll];
+
+        [c2 addSubview:make_btn(NSMakeRect(14, 212, 165, 26), @"Apply & Reload Live", self, @selector(saveBindingsAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(188, 212, 130, 26), @"Reload From Disk", self, @selector(reloadBindingsAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(326, 212, 145, 26), @"Reset Defaults", self, @selector(resetBindingsAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(480, 212, 145, 26), @"Open bindings.ini", self, @selector(openPathAction:), 6)];
+        [doc addSubview:c2];
+        y += 264;
+
+    } else if (_activeTab == 6) {
+        // ---- TAB 6: MODS MANAGER ----
+        y = [self addSectionHeader:doc y:y title:@"Mods Manager" sub:@"Install, toggle, and prioritize file overrides, shader overrides (.dxil/.hlsl), and input presets in ~/Games/calvados/mods/."];
+
+        NSView *bar = make_card(NSMakeRect(20, y, docW - 40, 52));
+        [bar addSubview:make_btn(NSMakeRect(14, 12, 155, 28), @"+ Install Mod...", self, @selector(installModAction:), 0)];
+        [bar addSubview:make_btn(NSMakeRect(180, 12, 110, 28), @"Rescan", self, @selector(rescanModsAction:), 0)];
+        [bar addSubview:make_btn(NSMakeRect(300, 12, 160, 28), @"Open Mods Folder", self, @selector(openPathAction:), 1)];
+        [bar addSubview:make_label(NSMakeRect(470, 17, 165, 18), @"Supports .zip, folder, .dxil, .ini", 10.5, NSFontWeightRegular, col_dim())];
+        [doc addSubview:bar];
+        y += 64;
+
+        uint32_t count = calvados_mods_count();
+        CGFloat listH = (count == 0) ? 92.0 : (16.0 + count * 42.0);
+        NSView *listCard = make_card(NSMakeRect(20, y, docW - 40, listH));
+        if (count == 0) {
+            [listCard addSubview:make_label(NSMakeRect(18, 18, 600, 22), @"No mods installed yet.", 13.0, NSFontWeightSemibold, col_text())];
+            [listCard addSubview:make_label(NSMakeRect(18, 44, 600, 34),
+                @"Click '+ Install Mod...' to pick a .zip, folder, .dxil shader, or bindings.ini preset.\n"
+                @"File mods override G:\\<relative path> via <mod>/files/...; shaders sync into shader-replace/.",
+                11.0, NSFontWeightRegular, col_dim())];
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                CalvadosModEntry m;
+                if (!calvados_mods_get(i, &m)) continue;
+                CGFloat ry = 10.0 + i * 42.0;
+                NSString *title = [NSString stringWithFormat:@"%u. %s", i + 1, m.name];
+                [listCard addSubview:make_check(NSMakeRect(14, ry + 6, 275, 22), title, m.enabled != 0, self, @selector(modToggleAction:), i)];
+                [listCard addSubview:make_label(NSMakeRect(295, ry + 9, 130, 18),
+                    [NSString stringWithFormat:@"%s  •  %u file%s", m.kind, m.file_count, m.file_count == 1 ? "" : "s"],
+                    11.0, NSFontWeightMedium, col_accent())];
+                [listCard addSubview:make_btn(NSMakeRect(435, ry + 4, 42, 26), @"Up", self, @selector(modMoveUpAction:), i)];
+                [listCard addSubview:make_btn(NSMakeRect(481, ry + 4, 52, 26), @"Down", self, @selector(modMoveDownAction:), i)];
+                [listCard addSubview:make_btn(NSMakeRect(540, ry + 4, 86, 26), @"Remove", self, @selector(modRemoveAction:), i)];
+            }
+        }
+        [doc addSubview:listCard];
+        y += listH + 16;
+
+    } else if (_activeTab == 7) {
+        // ---- TAB 7: HUD OVERLAY & SYSTEM ----
+        y = [self addSectionHeader:doc y:y title:@"Performance HUD (F12) & System" sub:@"Configure the separate F12 telemetry HUD, watchdog, pipeline convert check, and diagnostic files."];
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 118));
+        CGFloat cy = 12;
+        cy = [self addToggleRow:c1 y:cy title:@"Show Performance HUD Overlay (F12)" on:_cfg.overlay_visible tag:TAG_OV_VISIBLE live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"HUD Layout Mode" items:@[@"Horizontal Bar (Ultra-Clean)", @"Minimal FPS Pill", @"Detailed Telemetry Card"] sel:_cfg.overlay_mode tag:TAG_OV_MODE live:YES];
+        [self addPopupRow:c1 y:cy title:@"HUD Corner Position" items:@[@"Top-Left", @"Top-Right", @"Bottom-Right", @"Bottom-Left"] sel:_cfg.overlay_corner tag:TAG_OV_CORNER live:YES];
+        [doc addSubview:c1];
+        y += 132;
+
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 116));
+        cy = 12;
+        cy = [self addToggleRow:c2 y:cy title:@"Feed Game Watchdog (CALVADOS_WATCHDOG=fed — prevents compile timeouts)" on:_cfg.watchdog_fed tag:TAG_WATCHDOG live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"D3DMetal Pipeline Convert Check (CALVADOS_CONVERT_CHECK)" on:_cfg.convert_check tag:TAG_CONVERT_CHECK live:NO];
+        NSInteger gIdx = 0;
+        if (strcasecmp(_cfg.guard_mode, "off") == 0) gIdx = 1;
+        else if (strcasecmp(_cfg.guard_mode, "all") == 0) gIdx = 2;
+        [self addPopupRow:c2 y:cy title:@"XMem Memory Guard Mode" items:@[@"arena (Recommended on Rosetta)", @"off (Copy Whole)", @"all (Debug Only)"] sel:gIdx tag:TAG_GUARD_MODE live:NO];
+        [doc addSubview:c2];
+        y += 130;
+
+        NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
+        [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open settings.ini", self, @selector(openPathAction:), 5)];
+        [c3 addSubview:make_btn(NSMakeRect(216, 14, 190, 28), @"Open last-run.log", self, @selector(openPathAction:), 7)];
+        [c3 addSubview:make_btn(NSMakeRect(418, 14, 200, 28), @"Open ~/Games/calvados/", self, @selector(openPathAction:), 0)];
+        [doc addSubview:c3];
+        y += 70;
+    }
+
+    if (y < _scroll.frame.size.height) y = _scroll.frame.size.height;
+    doc.frame = NSMakeRect(0, 0, docW, y);
+    _scroll.documentView = doc;
+    [self updateLiveTelemetry];
+}
+
+@end
+
+// ---- C Entry Points (called from appkit.m and Rust) ----
+
+void calvados_settings_ui_attach(NSWindow *window) {
+    g_parent_window = window;
+    if (!g_cc) {
+        g_cc = [[CalvadosControlCenter alloc] init];
+    }
+}
+
+void calvados_settings_ui_toggle(void) {
+    void (^work)(void) = ^{
+        if (!g_cc) g_cc = [[CalvadosControlCenter alloc] init];
+        [g_cc togglePanel];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+void calvados_settings_ui_close(void) {
+    void (^work)(void) = ^{
+        if (g_cc && atomic_load(&g_panel_open)) [g_cc hidePanel];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+int calvados_settings_ui_is_open(void) {
+    return atomic_load(&g_panel_open);
+}

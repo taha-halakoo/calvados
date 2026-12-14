@@ -19,7 +19,7 @@
 //! uses it; UAV barriers before the dispatch (the last draw has read it) and after it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -33,18 +33,42 @@ const MOST: u64 = 2 << 30;
 static MADE: AtomicU64 = AtomicU64::new(0);
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
+/// `0` = uninitialized (read from `LARP_MESH_BATCH`), `1` = disabled, `2` = enabled.
+static BATCH_STATE: AtomicU8 = AtomicU8::new(0);
 
 /// `LARP_MESH_BATCH` (default on on macOS; `0`/`off` disables): batch consecutive
 /// mesh-fallback compute dispatches into disjoint slices of the ring buffer and flush
 /// their draw halves together behind a single resource-scoped UAV barrier so Apple
 /// Silicon's TBDR GPU stays in one render pass instead of breaking per mesh draw.
 pub(crate) fn batch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_MESH_BATCH").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "false" | "no") => false,
-        Some("1" | "on" | "true" | "yes") => true,
-        _ => cfg!(target_os = "macos"),
-    })
+    match BATCH_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = match std::env::var("LARP_MESH_BATCH").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no") => false,
+                Some("1" | "on" | "true" | "yes") => true,
+                _ => cfg!(target_os = "macos"),
+            };
+            let _ = BATCH_STATE.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed);
+            BATCH_STATE.load(Relaxed) == 2
+        }
+    }
+}
+
+/// Live toggle for `LARP_MESH_BATCH` (takes effect on the next mesh-fallback draw).
+pub fn set_batch_enabled(on: bool) {
+    BATCH_STATE.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+/// Whether mesh-fallback render-pass batching is currently active.
+pub fn is_batch_enabled() -> bool {
+    batch_enabled()
+}
+
+/// Live mesh-fallback counters: `(pipelines_made, dispatches, batches)`.
+pub fn stats() -> (u64, u64, u64) {
+    (MADE.load(Relaxed), DISPATCHED.load(Relaxed), BATCHES.load(Relaxed))
 }
 
 /// Records one flushed mesh-fallback batch of `count` draws.
