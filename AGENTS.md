@@ -170,7 +170,16 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
 | `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); 9 on macOS by default, where Apple's compiler crashes on the larger mesh programs (XPC_ERROR_CONNECTION_INTERRUPTED) |
-| `CALVADOS_RESOLUTION=WxH` | The output size the title renders for (one it lists); default: the largest that fits the display |
+| `CALVADOS_RESOLUTION=WxH` | Output resolution (`WxH` from `640x360` to `7680x4320`, `native`, or `auto`); default auto-detects display including ultrawide (`3440x1440`) |
+| `CALVADOS_ULTRAWIDE=0` | Force 16:9 instead of auto-detecting an ultrawide display |
+| `CALVADOS_FOV=<scale>` | Ultrawide camera FOV multiplier (default `1.0`) |
+| `CALVADOS_HUD_SCALE=<scale>` | Ultrawide HUD scale multiplier (default `1.0`) |
+| `CALVADOS_RENDER_SCALE=<0.25..1.0\|ultra\|quality\|balanced\|performance\|off>` | Internal render scale before Apple MetalFX Temporal Scaler upscaling (default `0.50`, e.g. `1720x720 -> 3440x1440`; `off` disables upscaler) |
+| `CALVADOS_SHARPEN=<0.0..1.0>` | AMD RCAS sharpening strength after MetalFX upscaling (default `0.35`) |
+| `CALVADOS_FRAME_GEN=0\|1\|off` | 2x frame generation via D3DMetal MetalFX Frame Interpolator or GPU Motion-Vector Frame Gen (default `1`) |
+| `CALVADOS_MNK=0` | Disable Mouse & Keyboard emulation and 1:1 mouse aiming |
+| `CALVADOS_MNK_BINDINGS=<path>` | Custom `bindings.ini` path (default `~/Games/calvados/bindings.ini`, live-reloaded; `F6` unlocks cursor, `[`/`]` adjusts sensitivity) |
+| `CALVADOS_PROMPTS=auto\|keys\|playstation\|xbox` | In-game Scaleform button prompt style (default `auto`: live-switches between keyboard key caps, DualSense, and Xbox) |
 | `CALVADOS_FULLSCREEN=1` | Open the title's window fullscreen |
 | `CALVADOS_OVERLAY=0` | Start with the performance overlay hidden (F12 toggles it) |
 | `CALVADOS_GUARD=arena\|all\|off` | Which XMem memory larp-gpu guards instead of copying whole (default `arena`; `all` froze GTA VI under Rosetta) |

@@ -1,17 +1,53 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (02:07), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14 (03:10), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix D3DMetal RT crash (`GetAccelerationStructure` null `this`), port ultrawide/custom resolution + Apple Silicon upscaling/frame gen + full MnK & keyboard prompt glyphs | `crates/larp-gpu/src/rt.rs`, `apps/calvados/src/gpu/`, `apps/calvados/src/host/gameinput.rs`, `apps/calvados/src/hooks/`, `crates/larp-ultrawide/` | 2026-12-14 |
+| *(none)* | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-14 02:07, ready for user's next GTA VI run):**
+**Now (2026-12-14 03:10, ready for user's next GTA VI run):**
+All four requested upgrades on top of the 02:07 fixes are built, verified, and pushed to `macos-port`:
+1. **D3DMetal RT BVH build crash fixed (`9adda44`, `crates/larp-gpu/src/sparse.rs`, `rt.rs`):**
+   - Root cause of `access violation reading 0x1e0` in `D3D12AccelerationStructure::GetAccelerationStructure`
+     during world load: D3DMetal's `CreateReservedResourceCore` always constructs a plain
+     `D3D12Buffer`, never a `D3D12AccelerationStructure` (`Type=2`), even for
+     `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`, whereas placed and committed
+     resources do.
+   - Fix: on macOS, `Sparse::new` returns `None` for ray-tracing acceleration-structure resources,
+     falling back to whole placed/committed buffers. Verified via new `rt::selftest()` in
+     `--gpu-selftest` (`ray tracing structure build: ok (tier 11, sparse=false, stride=1792)`).
+2. **True ultrawide & arbitrary resolutions (`f08857f`, `crates/larp-ultrawide/`, `apps/calvados/src/hooks/ultrawide.rs`, `memory.rs`, `gpu/mod.rs`, `gpu/appkit.m`):**
+   - Ported `larp-ultrawide` (VI-Ultrawide v0.1.9) to macOS; auto-detects ultrawide displays
+     (e.g. `3440x1440` with `5160x2160` UI plane, 115/115 patches + 128 MiB back-buffer budget
+     2/2 verified by `CALVADOS_LOAD_ONLY=1` on GTA VI) and supports arbitrary `CALVADOS_RESOLUTION=WxH`
+     (`640..=7680` × `360..=4320`, `native`, `auto`), `CALVADOS_ULTRAWIDE=0`, `CALVADOS_FOV`, and
+     `CALVADOS_HUD_SCALE`. Windowed by default with native macOS fullscreen button enabled.
+3. **Apple Silicon MetalFX Temporal Upscaler + 2x GPU Motion-Vector Frame Gen (`f63b104`, `crates/larp-gpu/src/dlss.rs`, `fsrfg.rs`, `dlssfg.rs`, `apps/calvados/src/gpu/platform.rs`, `hooks/upscaler.rs`, `gpu/overlay.rs`):**
+   - Wired D3DMetal's native `win64` `NVSDK_NGX_D3D12_*` exports (backed by `MTLFXTemporalScaler`)
+     into `larp-gpu`'s FidelityFX IAT hooks (`CALVADOS_RENDER_SCALE`, default `0.50` = e.g.
+     `1720x720 -> 3440x1440`; `CALVADOS_SHARPEN`, default `0.35` RCAS).
+   - Added macOS frame-generation backend (`CALVADOS_FRAME_GEN`, default `1` = 2x): prefers
+     D3DMetal's `MTLFXFrameInterpolator` when `FrameGeneration.Available == 1` and falls back to
+     a pure D3D12 HLSL compute Motion-Vector + 3×3 Depth-Dilated Frame Interpolator (MVFI 2x) with
+     3×3 color-box disocclusion suppression and separate HUD compositing via `dlssfg`. Verified
+     live on M6 in `--gpu-selftest` (`SR=Ok("ok (640x360->1280x720)")`, `FG=Ok("ok (GPU Motion-Vector Frame Gen (2x), 2 frames evaluated)")`).
+4. **Full Mouse & Keyboard, 1:1 mouse aiming, and live keyboard prompt glyphs (`544624b`, `apps/calvados/src/host/mnk.rs`, `gameinput.rs`, `gpu/appkit.m`, `hooks/mouselook.rs`, `hooks/prompts.rs`, `crates/larp-game/src/prompts/`):**
+   - Ported VODKA's `bindings.ini` MnK engine (`~/Games/calvados/bindings.ini`, live-reloaded,
+     WASD + Mouse1..5 + WheelUp/Down + GTA controls, `F6` cursor lock toggle, `[`/`]` aim
+     sensitivity), native 1:1 camera `look_pull` detour with menu/pause auto-unlock, and live
+     Scaleform in-game button prompt glyph replacement backed by macOS CoreText + CoreGraphics
+     (`CALVADOS_PROMPTS=auto|keys|playstation|xbox`, switching live between KBM, DualSense, and Xbox).
+- Next: user runs GTA VI into the world to confirm the RT crash is gone, verify 3440×1440
+  ultrawide + MetalFX 50% upscaling + 2x frame generation smoothness/visuals, and test MnK +
+  1:1 mouse aiming + live keyboard button prompts in-game.
+
+**Previous (2026-12-14 02:07, verified in user's 02:19 run — reached `✔ in game` / 100% progress bar, 0 MB copies in menus, `mesh fallback: drawn dispatches=1000`, then hit the D3DMetal RT crash fixed in `9adda44` above):**
 Four major fixes are now built and ready to test together (the user's 01:49 log was still the
 pre-fix 94bb904 run):
 1. **Mesh-shader world geometry (`e2b068b`, `crates/larp-gpu/src/draw.rs`, `indirect.rs`):**

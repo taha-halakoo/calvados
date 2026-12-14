@@ -260,6 +260,29 @@ pipeline-linking fix in larp's shader translator (vertex outputs padded to what 
 pixel shader reads, matching widths), which D3DMetal needs and which the run under
 Wine showed.
 
+## macOS Renderer, Ultrawide, Upscaling, and Input Subsystems
+
+- **Ray tracing on D3DMetal (`crates/larp-gpu/src/sparse.rs`, `rt.rs`):** D3DMetal's
+  `CreateReservedResourceCore` does not construct `D3D12AccelerationStructure` objects for
+  `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`, so macOS allocates acceleration
+  structures as whole placed/committed buffers (`Sparse::new` returns `None` for that state).
+  `calvados --gpu-selftest` exercises a live BLAS/TLAS build on D3DMetal.
+- **Ultrawide & custom resolutions (`crates/larp-ultrawide`, `apps/calvados/src/hooks/ultrawide.rs`, `memory.rs`):**
+  Automatically detects ultrawide displays (`aspect > 1.85`, up to 4096 wide) or honours any
+  `CALVADOS_RESOLUTION=WxH`, patching GTA VI's aspect/camera/UI tables (115 patches) and
+  raising the back-buffer budget to 128 MiB.
+- **MetalFX Temporal Upscaler & 2x Frame Generation (`apps/calvados/src/hooks/upscaler.rs`, `gpu/platform.rs`, `crates/larp-gpu/src/dlss.rs`, `fsrfg.rs`, `dlssfg.rs`):**
+  Routes `_nvngx.dll` to D3DMetal's native `win64` `NVSDK_NGX_D3D12_*` exports (backed by
+  `MTLFXTemporalScaler`), hooking GTA VI's FidelityFX loader so internal rendering runs at
+  `CALVADOS_RENDER_SCALE` (default `0.50`) and upscales cleanly to the full output resolution
+  with RCAS sharpening (`CALVADOS_SHARPEN`). Frame generation (`CALVADOS_FRAME_GEN`, default `1`)
+  prefers D3DMetal's `MTLFXFrameInterpolator` when available and falls back to a D3D12 compute
+  Motion-Vector + 3×3 Depth-Dilated Frame Interpolator (MVFI 2x) with separate HUD compositing.
+- **Full Mouse & Keyboard, 1:1 mouse aiming, and live prompts (`apps/calvados/src/host/mnk.rs`, `hooks/mouselook.rs`, `hooks/prompts.rs`, `crates/larp-game/src/prompts/font.rs`):**
+  Live-reloaded `~/Games/calvados/bindings.ini` engine, native `look_pull` 1:1 camera detour
+  with automatic menu/gameplay cursor lock (`F6` toggles lock, `[`/`]` adjusts sensitivity),
+  and live Scaleform in-game button prompt replacement rendered via CoreText + CoreGraphics.
+
 ## Milestones
 
 1. **Loader.** `calvados` (x86_64-apple-darwin) maps the title image at its

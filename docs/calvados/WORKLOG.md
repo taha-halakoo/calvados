@@ -932,3 +932,61 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   per-frame copies dropping sharply from 6–7 GB (and GPU/copy-back times dropping with them),
   ray-tracing BVH scratch accepted in card-owned Alias Pool, clean crackle-free audio (0 or
   minimal `CoreAudio ring underruns`), and sleek 28 pt top gaming HUD bar.
+
+
+## 2026-12-14 (03:10), Antigravity (Gemini 4 Neon): RT crash fix, ultrawide, MetalFX + 2x MVFI FG, full MnK + live prompts
+- **D3DMetal RT crash (`9adda44`, `crates/larp-gpu/src/sparse.rs`, `rt.rs`, `lib.rs`)**:
+  - Root cause: GTA VI's 02:19 run reached `✔ in game` (`mesh fallback: drawn dispatches=1000`) and
+    then crashed with an access violation reading `0x1e0` inside
+    `D3D12AccelerationStructure::GetAccelerationStructure` called from
+    `BuildRaytracingAccelerationStructure`. Disassembly of `D3DMetal.framework` showed that
+    `D3D12Device::CreateReservedResourceCore` always creates a plain `D3D12Buffer` and never a
+    `D3D12AccelerationStructure` (`Type=2`), even when created with
+    `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` (`0x400000`), whereas
+    `CreatePlacedResourceCore` and `CreateCommittedResourceCore` do.
+  - Fix: on macOS, `Sparse::new` returns `None` for `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE`
+    so acceleration structures allocate as whole placed/committed buffers. Added `rt::selftest()`
+    to `--gpu-selftest` (reproduced SIGSEGV exit 139 before the fix; passes after).
+- **True ultrawide & arbitrary resolutions (`f08857f`, `crates/larp-ultrawide/`, `apps/calvados/src/hooks/ultrawide.rs`, `memory.rs`, `gpu/mod.rs`, `gpu/appkit.m`)**:
+  - Made `larp-ultrawide` (VI-Ultrawide v0.1.9) build on macOS (`miniz_oxide` and Windows-only
+    modules gated behind `#[cfg(windows)]`; exposed `apply_to_mapped_image` / `ui_size` / `apply_in_place`).
+  - `gpu::output_size()` accepts any `WxH` (`640..=7680` × `360..=4320`), `native`, or `auto`,
+    and auto-detects ultrawide displays (`aspect > 1.85`, `<= 4096` wide; `CALVADOS_ULTRAWIDE=0`
+    forces 16:9). Added `CALVADOS_FOV`, `CALVADOS_HUD_SCALE`, back-buffer budget patching to
+    128 MiB at ultrawide, and enabled `NSWindowCollectionBehaviorFullScreenPrimary` while staying
+    windowed by default.
+- **Apple Silicon MetalFX Temporal Upscaler + 2x Frame Generation (`f63b104`, `crates/larp-gpu/src/dlss.rs`, `fsrfg.rs`, `dlssfg.rs`, `apps/calvados/src/gpu/platform.rs`, `hooks/upscaler.rs`, `gpu/overlay.rs`)**:
+  - Discovered `D3DMetal.framework` exports Apple's full Microsoft-x64 (`extern "win64"`)
+    `NVSDK_NGX_D3D12_*` API backed natively by `MTLFXTemporalScaler`. Routed `_nvngx.dll` to
+    `D3DMetal.framework`, switched NGX function/vtable/callback declarations to `extern "win64"`,
+    and ported VODKA's FidelityFX IAT hooks (`CALVADOS_RENDER_SCALE`, default `0.50` Performance;
+    `CALVADOS_SHARPEN`, default `0.35` AMD RCAS).
+  - Added macOS frame-generation backend (`CALVADOS_FRAME_GEN`, default `1` = 2x): prefers
+    D3DMetal's `MTLFXFrameInterpolator` when `FrameGeneration.Available == 1` and falls back to
+    a pure D3D12 HLSL compute Motion-Vector + 3×3 Depth-Dilated Frame Interpolator (MVFI 2x) with
+    3×3 local color-box disocclusion suppression and separate HUD plane compositing via `dlssfg`.
+    Wired `dlssfg::generated_total()` into the overlay HUD.
+- **Full Mouse & Keyboard, 1:1 mouse aiming, and live keyboard prompt glyphs (`544624b`, `apps/calvados/src/host/mnk.rs`, `gameinput.rs`, `gpu/appkit.m`, `hooks/mouselook.rs`, `hooks/prompts.rs`, `crates/larp-game/src/prompts/`)**:
+  - Extended `appkit.m` with scroll wheel (120/notch Windows units), 5 mouse buttons, 1/16-point
+    relative deltas, PlayStation DualSense/DualShock detection, and `CGAssociateMouseAndMouseCursorPosition`
+    cursor lock/hide (auto-unlocked on resign key or `F6`).
+  - Ported VODKA's `bindings.ini` MnK engine (`~/Games/calvados/bindings.ini`, live-reloaded,
+    `F6` cursor unlock, `[`/`]` sensitivity) and `look_pull` 1:1 mouse-aim detour (`title+0xe4e3d0`
+    on build `b99f876b`) with automatic gameplay/menu capture detection.
+  - Added macOS CoreText + CoreGraphics glyph outline extraction in `crates/larp-game/src/prompts/font.rs`,
+    switched Scaleform prompt hooks to `extern "win64"`, and wired live auto-switching prompts
+    (`CALVADOS_PROMPTS=auto|keys|playstation|xbox`) driven by `mnk::bound_keys()`.
+- Checked:
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok.
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline`: 22 passed, 0 failed.
+  - `cargo test -p larp-ultrawide --target x86_64-apple-darwin --offline`: 21 passed, 0 failed.
+  - `cargo test -p larp-game --target x86_64-apple-darwin --offline prompts`: 60 passed, 0 failed.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: passed (`ray tracing structure build: ok (tier 11, sparse=false, stride=1792)`, `SR=Ok("ok (640x360->1280x720)")`, `FG=Ok("ok (GPU Motion-Vector Frame Gen (2x), 2 frames evaluated)")`).
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21 passed, 0 failed each.
+  - `scripts/calvados-check-imports.sh`: imports ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound; verified `back-buffer budget 128 MiB (2 of 2)`, `ultrawide 3440x1440 (UI 5160x2160, 115 patches)`, `upscaler hooks verified (scale 50%, sharpen 0.35, FG 2x)`, `1:1 mouse look (sens 0.0015, F6 cursor unlock)`, `live auto prompts (KBM / PlayStation / Xbox)`.
+- Expected in next GTA VI run: no `GetAccelerationStructure` crash on world entry, native
+  3440×1440 ultrawide presentation rendered internally at 1720×720 (50%) and upscaled by
+  MetalFX Temporal Scaler + 2x MVFI frame generation (overlay showing real + generated frames),
+  responsive WASD + 1:1 mouse aiming (`F6` frees cursor), and live keyboard key-cap prompts in
+  the UI switching seamlessly if a controller is touched.
