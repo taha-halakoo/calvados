@@ -117,7 +117,10 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
     crate::trace::dump(60);
     crate::progress::panel(&format!("{name} at {}", place(rip)));
     crate::host::ucrt::flush_all();
-    std::process::exit(4);
+    // Use `_exit` (async-signal-safe) instead of `std::process::exit` so C++/Obj-C `atexit`
+    // handlers never deadlock when a host thread faults.
+    // SAFETY: immediate process termination after reporting the fault.
+    unsafe { libc::_exit(4) };
 }
 
 /// The word at `at`, if its page is mapped and readable.

@@ -118,29 +118,85 @@ static NSWindow *g_parent_window = nil;
 - (BOOL)isFlipped { return YES; }
 @end
 
-// Sidebar tab button with crisp accent highlight.
-@interface CalvadosTabButton : NSButton
+// Sidebar tab item using pure CALayer + NSTextField (no custom -drawRect: override on NSButton,
+// avoiding macOS 26/27 AppKit Swift Observation/NSViewDrawRect exceptions inside NSVisualEffectView).
+@interface CalvadosTabButton : NSView {
+    NSView *_bar;
+    NSTextField *_label;
+    id _target;
+    SEL _action;
+    NSInteger _tag;
+}
 @property (nonatomic, assign) BOOL activeTab;
+@property (nonatomic, copy) NSString *title;
+- (void)setTarget:(id)t action:(SEL)a tag:(NSInteger)tag;
+- (NSInteger)tag;
+- (void)updateAppearance;
 @end
+
 @implementation CalvadosTabButton
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    NSRect b = self.bounds;
-    if (self.activeTab) {
-        [[NSColor colorWithRed:0.20 green:0.55 blue:0.96 alpha:0.26] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 6, 2) xRadius:7 yRadius:7] fill];
-        [[NSColor colorWithRed:0.35 green:0.70 blue:1.0 alpha:0.95] setFill];
-        NSRect bar = NSMakeRect(6, 7, 3, b.size.height - 14);
-        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.5 yRadius:1.5] fill];
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 7.0;
+        _bar = [[NSView alloc] initWithFrame:NSMakeRect(2, 6, 3, frame.size.height - 12)];
+        _bar.wantsLayer = YES;
+        _bar.layer.cornerRadius = 1.5;
+        _bar.layer.backgroundColor = [NSColor colorWithRed:0.35 green:0.70 blue:1.0 alpha:0.95].CGColor;
+        _bar.hidden = YES;
+        [self addSubview:_bar];
+
+        _label = [[NSTextField alloc] initWithFrame:NSMakeRect(14, (frame.size.height - 18) * 0.5, frame.size.width - 20, 18)];
+        _label.editable = NO;
+        _label.bordered = NO;
+        _label.selectable = NO;
+        _label.drawsBackground = NO;
+        _label.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self addSubview:_label];
     }
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:self.activeTab ? NSFontWeightSemibold : NSFontWeightMedium],
-        NSForegroundColorAttributeName: self.activeTab
-            ? [NSColor colorWithWhite:0.98 alpha:1.0]
-            : [NSColor colorWithWhite:0.76 alpha:1.0],
-    };
-    NSSize sz = [self.title sizeWithAttributes:attrs];
-    [self.title drawAtPoint:NSMakePoint(18, (b.size.height - sz.height) * 0.5) withAttributes:attrs];
+    return self;
+}
+- (void)dealloc {
+    [_bar release];
+    [_label release];
+    [_title release];
+    [super dealloc];
+}
+- (void)setTarget:(id)t action:(SEL)a tag:(NSInteger)tag { _target = t; _action = a; _tag = tag; }
+- (NSInteger)tag { return _tag; }
+- (void)setTitle:(NSString *)title {
+    if (_title != title) {
+        [_title release];
+        _title = [title copy];
+    }
+    _label.stringValue = _title ?: @"";
+}
+- (void)setActiveTab:(BOOL)activeTab {
+    _activeTab = activeTab;
+    [self updateAppearance];
+}
+- (void)updateAppearance {
+    self.layer.backgroundColor = _activeTab
+        ? [NSColor colorWithRed:0.20 green:0.55 blue:0.96 alpha:0.28].CGColor
+        : [NSColor clearColor].CGColor;
+    _bar.hidden = !_activeTab;
+    _label.font = [NSFont systemFontOfSize:12.5 weight:_activeTab ? NSFontWeightSemibold : NSFontWeightMedium];
+    _label.textColor = _activeTab
+        ? [NSColor colorWithWhite:0.98 alpha:1.0]
+        : [NSColor colorWithWhite:0.76 alpha:1.0];
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (_target && _action) {
+        [_target performSelector:_action withObject:self];
+    }
+}
+- (void)performClick:(id)sender {
+    (void)sender;
+    if (_target && _action) {
+        [_target performSelector:_action withObject:self];
+    }
 }
 @end
 
@@ -334,11 +390,6 @@ static CalvadosControlCenter *g_cc = nil;
     bg.material = NSVisualEffectMaterialHUDWindow;
     bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     bg.state = NSVisualEffectStateActive;
-    bg.wantsLayer = YES;
-    bg.layer.cornerRadius = 12.0;
-    bg.layer.masksToBounds = YES;
-    bg.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
-    bg.layer.borderWidth = 1.0;
     _panel.contentView = bg;
 
     // Header bar
@@ -348,7 +399,7 @@ static CalvadosControlCenter *g_cc = nil;
     [bg addSubview:header];
 
     [header addSubview:make_label(NSMakeRect(76, 22, 300, 22), @"Calvados Control Center", 15.5, NSFontWeightBold, col_text())];
-    [header addSubview:make_label(NSMakeRect(76, 6, 420, 16), @"Real-time engine, GPU, Ray Tracing, Audio, Input & Mods  •  F10 / Esc", 10.5, NSFontWeightRegular, col_dim())];
+    [header addSubview:make_label(NSMakeRect(76, 6, 440, 16), @"Real-time GPU, Ray Tracing, Audio, Input & Mods  •  Home / Ins / Cmd+, / F10", 10.5, NSFontWeightRegular, col_dim())];
 
     _liveSummaryLabel = [make_label(NSMakeRect(510, 14, 370, 26), @"", 11.0, NSFontWeightMedium, col_accent()) retain];
     _liveSummaryLabel.alignment = NSTextAlignmentRight;
@@ -373,12 +424,9 @@ static CalvadosControlCenter *g_cc = nil;
         @"HUD & System"
     ];
     for (NSInteger i = 0; i < (NSInteger)tabs.count; i++) {
-        CalvadosTabButton *tb = [[[CalvadosTabButton alloc] initWithFrame:NSMakeRect(0, 10 + i * 38, sideW, 34)] autorelease];
+        CalvadosTabButton *tb = [[[CalvadosTabButton alloc] initWithFrame:NSMakeRect(6, 10 + i * 38, sideW - 12, 32)] autorelease];
         tb.title = tabs[i];
-        tb.bordered = NO;
-        tb.tag = i;
-        tb.target = self;
-        tb.action = @selector(selectTabAction:);
+        [tb setTarget:self action:@selector(selectTabAction:) tag:i];
         tb.activeTab = (i == 0);
         [sidebar addSubview:tb];
         [_tabButtons addObject:tb];
@@ -467,15 +515,22 @@ static CalvadosControlCenter *g_cc = nil;
 
 - (void)closeAction:(id)sender { (void)sender; [self hidePanel]; }
 
+- (void)scheduleRebuild {
+    // Defer replacing _scroll.documentView to the next runloop turn so AppKit never tears down
+    // the clicked NSButton/NSControl while its mouse-tracking / display pass is still active.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self rebuildTabContent];
+    });
+}
+
 - (void)selectTabAction:(id)sender {
-    NSInteger idx = ((NSButton *)sender).tag;
+    NSInteger idx = [sender tag];
     _activeTab = idx;
     for (NSInteger i = 0; i < (NSInteger)_tabButtons.count; i++) {
         _tabButtons[i].activeTab = (i == idx);
-        [_tabButtons[i] setNeedsDisplay:YES];
     }
     calvados_settings_get(&_cfg);
-    [self rebuildTabContent];
+    [self scheduleRebuild];
 }
 
 - (void)updateLiveTelemetry {
@@ -663,7 +718,7 @@ static CalvadosControlCenter *g_cc = nil;
     if (i >= 0 && i < 6) {
         _cfg.render_scale = presets[i];
         [self commitConfigWithNote:[NSString stringWithFormat:@"Render Scale set to %.0f%% (live)", presets[i] * 100.0]];
-        [self rebuildTabContent];
+        [self scheduleRebuild];
     }
 }
 
@@ -673,7 +728,7 @@ static CalvadosControlCenter *g_cc = nil;
     const char *names[] = { "Competitive Max FPS", "Balanced Ultrawide", "Quality" };
     NSInteger idx = sender.tag;
     [self setStatus:[NSString stringWithFormat:@"Applied preset: %s (live + saved)", (idx >= 0 && idx < 3) ? names[idx] : "Preset"] isError:NO];
-    [self rebuildTabContent];
+    [self scheduleRebuild];
 }
 
 - (void)resetDefaultsAction:(id)sender {
@@ -681,7 +736,7 @@ static CalvadosControlCenter *g_cc = nil;
     calvados_settings_reset_defaults();
     calvados_settings_get(&_cfg);
     [self setStatus:@"All settings reset to defaults (live + saved)" isError:NO];
-    [self rebuildTabContent];
+    [self scheduleRebuild];
 }
 
 - (void)openPathAction:(NSButton *)sender {
@@ -698,7 +753,7 @@ static CalvadosControlCenter *g_cc = nil;
     (void)sender;
     int32_t unlocked = calvados_settings_toggle_cursor_lock();
     [self setStatus:unlocked ? @"Cursor lock OFF (F6) — cursor stays free" : @"Cursor lock AUTO (F6) — click canvas in-world to aim" isError:NO];
-    [self rebuildTabContent];
+    [self scheduleRebuild];
 }
 
 // ---- Keybindings Actions ----
@@ -719,7 +774,7 @@ static CalvadosControlCenter *g_cc = nil;
     (void)sender;
     if (calvados_bindings_reload()) {
         [self setStatus:@"Reloaded bindings.ini from disk" isError:NO];
-        [self rebuildTabContent];
+        [self scheduleRebuild];
     } else {
         [self setStatus:@"Failed to reload bindings.ini" isError:YES];
     }
@@ -729,7 +784,7 @@ static CalvadosControlCenter *g_cc = nil;
     (void)sender;
     if (calvados_bindings_reset()) {
         [self setStatus:@"Restored default GTA VI bindings.ini (live)" isError:NO];
-        [self rebuildTabContent];
+        [self scheduleRebuild];
     }
 }
 
@@ -756,7 +811,7 @@ static CalvadosControlCenter *g_cc = nil;
         } else {
             [self setStatus:[NSString stringWithFormat:@"Mod install failed: %s", lastErr] isError:YES];
         }
-        [self rebuildTabContent];
+        [self scheduleRebuild];
         [self updateLiveTelemetry];
     }
 }
@@ -765,7 +820,7 @@ static CalvadosControlCenter *g_cc = nil;
     (void)sender;
     uint32_t n = calvados_mods_rescan();
     [self setStatus:[NSString stringWithFormat:@"Rescanned ~/Games/calvados/mods/ (%u mod(s))", n] isError:NO];
-    [self rebuildTabContent];
+    [self scheduleRebuild];
     [self updateLiveTelemetry];
 }
 
@@ -783,7 +838,7 @@ static CalvadosControlCenter *g_cc = nil;
     CalvadosModEntry m;
     if (calvados_mods_get((uint32_t)sender.tag, &m)) {
         calvados_mods_move(m.id, -1);
-        [self rebuildTabContent];
+        [self scheduleRebuild];
     }
 }
 
@@ -791,7 +846,7 @@ static CalvadosControlCenter *g_cc = nil;
     CalvadosModEntry m;
     if (calvados_mods_get((uint32_t)sender.tag, &m)) {
         calvados_mods_move(m.id, 1);
-        [self rebuildTabContent];
+        [self scheduleRebuild];
     }
 }
 
@@ -800,7 +855,7 @@ static CalvadosControlCenter *g_cc = nil;
     if (calvados_mods_get((uint32_t)sender.tag, &m)) {
         if (calvados_mods_remove(m.id)) {
             [self setStatus:[NSString stringWithFormat:@"Removed mod '%s'", m.name] isError:NO];
-            [self rebuildTabContent];
+            [self scheduleRebuild];
             [self updateLiveTelemetry];
         }
     }
@@ -847,6 +902,7 @@ static CalvadosControlCenter *g_cc = nil;
 // ---- Tab Content Builder ----
 
 - (void)rebuildTabContent {
+    @try {
     [_valLabels removeAllObjects];
     [_bindingsTextView release];
     _bindingsTextView = nil;
@@ -881,8 +937,8 @@ static CalvadosControlCenter *g_cc = nil;
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 134));
         [c3 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"Hotkeys Reference", 12.5, NSFontWeightSemibold, col_text())];
         NSTextField *hk = make_label(NSMakeRect(14, 34, 610, 90),
-            @"F10  /  Cmd+,      Toggle this Control Center overlay (auto-unlocks cursor)\n"
-            @"F12  /  Ctrl+Opt+O Show or hide the Performance HUD overlay\n"
+            @"Home / Ins / Cmd+, Toggle this Control Center overlay (also Fn+F10, Esc closes)\n"
+            @"F12  /  Ctrl+Opt+O Show or hide the Performance HUD overlay (Fn+F12 on Mac keyboards)\n"
             @"Shift+F12 / Opt+F12 Move HUD corner / cycle Bar, Pill, Detailed HUD mode\n"
             @"F6                 Toggle cursor capture lock (click canvas to re-capture)\n"
             @"[  /  ]            Decrease / increase 1:1 mouse aim sensitivity live by 10%",
@@ -1125,6 +1181,10 @@ static CalvadosControlCenter *g_cc = nil;
     doc.frame = NSMakeRect(0, 0, docW, y);
     _scroll.documentView = doc;
     [self updateLiveTelemetry];
+    } @catch (NSException *ex) {
+        fprintf(stderr, "calvados: Control Center UI exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+        [self setStatus:[NSString stringWithFormat:@"UI error: %@", ex.reason] isError:YES];
+    }
 }
 
 @end

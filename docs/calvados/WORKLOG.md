@@ -1092,3 +1092,17 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: imports ok.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, `settings.ini` loaded, 115 ultrawide patches on split 16 KiB `HUD_MEM`, `alias_page_table` on RW `near_data`, `6 CLZERO + 8 CLWB + 4 MONITORX/MWAITX` pre-patched, zero warnings.
 - **Open / next run:** User runs GTA VI into the world to verify: (1) clean boot past `XMemAllocatePhysicalPages` into gameplay with all `6d5325c` meshbatch/R32G32B32/low-latency fixes active, (2) zero Rosetta `handle_jit_breakpoint` crashes, and (3) pressing `F10` (or `Cmd+,`) in-game opens the new Control Center cleanly with live adjustments across Graphics, Upscaler/FG, RT/Shaders, Audio, Input/Rumble/Keybindings, and Mods Manager.
+
+## 2026-12-14 (13:06), Antigravity (Gemini 4 Neon): fix AppKit NSViewDrawRect crash in Control Center & add Home/Ins/Menu hotkeys
+- **Done (`apps/calvados/src/gpu/settings_ui.m`, `gpu/appkit.m`, `crash.rs`):**
+  - Replaced `CalvadosTabButton` (`NSButton` overriding `-drawRect:`, which hit macOS 27.2 AppKit Swift Observation `NSViewDrawRect` → `+[NSApplication _crashOnException:]`) with a pure `NSView` + `CALayer` + `NSTextField` implementation (zero `-drawRect:` override).
+  - Deferred `rebuildTabContent` via `dispatch_async(dispatch_get_main_queue(), ...)` (`scheduleRebuild`) so `_scroll.documentView` is never torn down mid-click while AppKit tracks/redraws controls; removed root `NSVisualEffectView` `wantsLayer`/`cornerRadius` overrides; wrapped `rebuildTabContent` in `@try/@catch` and installed `NSSetUncaughtExceptionHandler` logging to `stderr`.
+  - Changed `crash.rs` `on_fault` termination from `std::process::exit(4)` to async-signal-safe `libc::_exit(4)` so a host fault never deadlocks `atexit` and freezes the window.
+  - Added single-key **`Home`** and **`Ins`** Control Center hotkeys (no `Fn` needed on Mac-mode TKL keyboards, alongside `Fn+F10` and `Cmd+,`) plus a native macOS **Calvados → Control Center** menu bar item.
+- **Checked:**
+  - Standalone `-Wall` Obj-C stress test clicking all 8 tabs + RunLoop display pass: `ALL 8 TABS STRESS-TESTED OK`.
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `scripts/calvados-check-imports.sh`: ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: 1152/1186 bound, 0 warnings.
+- **Open:** User runs GTA VI into gameplay and tests opening/navigating the Control Center via `Home` / `Ins` / `Cmd+,` / menu bar.

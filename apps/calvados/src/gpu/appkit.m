@@ -11,9 +11,29 @@
 
 static void (*close_callback)(void);
 
+static void calvados_uncaught_ns_exception(NSException *e) {
+    fprintf(stderr, "calvados: uncaught Objective-C exception: %s: %s\n%s\n",
+            e.name.UTF8String ?: "(null)",
+            e.reason.UTF8String ?: "(null)",
+            e.callStackSymbols.description.UTF8String ?: "");
+    fflush(stderr);
+}
+
 @interface CalvadosWindowDelegate : NSObject <NSWindowDelegate>
+- (void)menuOpenControlCenter:(id)sender;
+- (void)menuToggleOverlay:(id)sender;
 @end
 @implementation CalvadosWindowDelegate
+- (void)menuOpenControlCenter:(id)sender {
+    (void)sender;
+    extern void calvados_settings_ui_toggle(void);
+    calvados_settings_ui_toggle();
+}
+- (void)menuToggleOverlay:(id)sender {
+    (void)sender;
+    extern void calvados_overlay_toggle(void);
+    calvados_overlay_toggle();
+}
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
     extern void calvados_input_force_unlock(void);
@@ -111,20 +131,21 @@ static void input_monitor(void) {
                        NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
                        NSEventMaskScrollWheel;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
-        // Control Center global hotkeys: F10 (keyCode 109) or Cmd+, (keyCode 43) work whether
-        // the game window or the Control Center panel is focused.
+        // Control Center global hotkeys: Home (115), Ins/Help (114), F10 (109), or Cmd+, (43)
+        // work whether the game window or Control Center is focused (Home/Ins need no Fn key).
         if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
-            if (e.keyCode == 109 || ((e.modifierFlags & NSEventModifierFlagCommand) && e.keyCode == 43)) {
+            BOOL editing_text = calvados_settings_ui_is_open() &&
+                                [[e.window firstResponder] isKindOfClass:[NSTextView class]];
+            BOOL is_cc_key = (e.keyCode == 109) ||
+                             ((e.modifierFlags & NSEventModifierFlagCommand) && e.keyCode == 43) ||
+                             (!editing_text && (e.keyCode == 115 || e.keyCode == 114));
+            if (is_cc_key) {
                 calvados_settings_ui_toggle();
                 return nil;
             }
-            if (calvados_settings_ui_is_open() && e.keyCode == 53) {
-                // Close Control Center on Esc unless typing inside the bindings text editor.
-                id fr = [e.window firstResponder];
-                if (![fr isKindOfClass:[NSTextView class]]) {
-                    calvados_settings_ui_close();
-                    return nil;
-                }
+            if (calvados_settings_ui_is_open() && e.keyCode == 53 && !editing_text) {
+                calvados_settings_ui_close();
+                return nil;
             }
         }
         if (calvados_settings_ui_is_open()) {
@@ -559,10 +580,32 @@ static void on_main(void (^block)(void)) {
 
 // Main thread, before the title starts: an application with no Dock icon until a window opens.
 void calvados_app_init(void (*on_close)(void)) {
+    NSSetUncaughtExceptionHandler(calvados_uncaught_ns_exception);
     close_callback = on_close;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     delegate = [CalvadosWindowDelegate new];
+
+    // Native macOS menu bar with one-click Control Center & HUD actions.
+    NSMenu *menubar = [[[NSMenu alloc] init] autorelease];
+    NSMenuItem *appItem = [[[NSMenuItem alloc] init] autorelease];
+    [menubar addItem:appItem];
+    NSMenu *appMenu = [[[NSMenu alloc] initWithTitle:@"Calvados"] autorelease];
+    NSMenuItem *ccItem = [[[NSMenuItem alloc] initWithTitle:@"Control Center (Home / ⌘,)"
+                                                     action:@selector(menuOpenControlCenter:)
+                                              keyEquivalent:@","] autorelease];
+    ccItem.target = delegate;
+    [appMenu addItem:ccItem];
+    NSMenuItem *hudItem = [[[NSMenuItem alloc] initWithTitle:@"Toggle Performance HUD (Fn+F12)"
+                                                      action:@selector(menuToggleOverlay:)
+                                               keyEquivalent:@""] autorelease];
+    hudItem.target = delegate;
+    [appMenu addItem:hudItem];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit Calvados" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [NSApp setMainMenu:menubar];
+
     input_monitor();
 }
 
