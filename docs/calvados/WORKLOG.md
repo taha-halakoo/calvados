@@ -1119,3 +1119,17 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: ok.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: 1152/1186 bound, 0 warnings.
 - **Open:** User runs GTA VI into gameplay (hits 100% progress bar once in-world + audio live) and tests the `Home` / `Ins` Control Center; if macOS 27.2 AppKit still throws any internal `NSException`, `last-run.log` now captures its exact reason without crashing or freezing the game.
+
+## 2026-12-14 13:45, Antigravity (Gemini 4 Neon, then Claude Opus)
+- Done: audited `last-run.log` of the `28d74b6` run (in game, no crash; black band, black
+  3D scene, unmet value waits at present, 1.3/2.5 s relay waits, then
+  `MTL4CommandQueueErrorDomain error 1`). Added three M6 hardware probes to
+  `--gpu-selftest` (`crates/larp-gpu/src/lib.rs`): `mesh_ring_reuse`, `rcas_r9_3440`,
+  `async_compute`.
+- Why: to rule the suspects in or out on the real GPU before changing game code.
+- Checked: all three OK (`8/8 clean`, `rgb=[0.797,0.396,0.197]`, `0xcafebabe`); build ok;
+  `scripts/calvados-check-imports.sh` ok; `scripts/calvados-tests.sh` 21/21.
+- Open: no fix yet. Top suspect: the single process-wide mesh-fallback ring reused from
+  offset 0 by every list, with several lists in flight (barriers only order within a list).
+  Then async compute run past unmet waits, then RT. Three A/B run commands and fix ideas in
+  `HANDOFF.md` (newest section).

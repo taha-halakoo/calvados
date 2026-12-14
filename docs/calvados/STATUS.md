@@ -7,9 +7,14 @@ Last updated: 2026-12-14 (13:16), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Diagnose & fix black 3D world/bars, MTL4CommandQueueErrorDomain error 1, queue ValueWait stalls, and heapfeed/prep stalls | `crates/larp-gpu/src/{draw,meshfallback,dlss,sharpen,queues,heapfeed,host}.rs`, `apps/calvados/src/{settings,gpu/settings_ui}.{rs,m}` | 2026-12-14 |
+| *(none)* | | | |
 
 ## Where GTA VI stands
+
+**Now (2026-12-14 13:45): in game with no crash, but black band / black 3D scene, a GPU
+hang (`MTL4CommandQueueErrorDomain error 1`) and 8-18 fps. Not fixed yet. Read the newest
+section of [`HANDOFF.md`](HANDOFF.md) first: suspects in order, probes already run (all OK),
+and the three A/B run commands that will name the culprit.**
 
 **Now (2026-12-14 12:50, ready for user's next GTA VI run):**
 1. **Fixed the `6d5325c` startup crash (`access violation writing 0x154fb0030 at XMemAllocatePhysicalPages+0x20b`) + eliminated Rosetta SMC trap on `HUD_MEM` (`apps/calvados/src/patch.rs`, `hooks/memory.rs`, `hooks/ultrawide.rs`, `crates/larp-ultrawide/`):**

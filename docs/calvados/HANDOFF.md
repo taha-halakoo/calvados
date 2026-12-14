@@ -1,3 +1,67 @@
+# Handoff: Antigravity → next agent, 2026-12-14 13:45 (newest; read first)
+
+Usage ran out mid-investigation. **No game-code fix was made in this session**: only new
+hardware probes in `--gpu-selftest` (`crates/larp-gpu/src/lib.rs`, `hardware_probes_selftest`).
+
+## The run being investigated (user's run on `28d74b6`, `~/Games/calvados/last-run.log`)
+- Reached `stage 8/8: in game`, **no crash** (Rosetta SMC and AppKit crashes are fixed).
+- Peak 18.4 fps / 8.8 ms GPU, then 8-12 fps with `prep_ms` 20-80, `heapfeed_ms` 10-36,
+  `thin_wait_ms` 10-63; `0.0 ms on the GPU` while 600-800 draws/frame.
+- Screens: a thick **black horizontal band** across the lower half (`NINE MONTHS AGO`), then a
+  **fully black 3D scene** under a correct HUD/subtitles.
+- `WARN queues: a wait for a memory value was not met at a present` (≈16, several queues),
+  `a queue still held a submission at a present`.
+- Then `card wait ended what="the relay" ms=1284`, `ms=2450`, and finally
+  `Error: command buffer exited with error status ... (MTL4CommandQueueErrorDomain error 1.)
+  <MTL3On4CommandBuffer>` = **a GPU hang/fault killed a command buffer** (the multi-second
+  relay waits right before it look like a hang, not a slow frame).
+
+## What the new probes proved on the M6 (all OK, so these are NOT the cause in isolation)
+`target/x86_64-apple-darwin/release/calvados --gpu-selftest`, last line:
+- `mesh_ring_reuse=ok (8/8 clean)`: mesh-fallback batch 1 → scoped UAV barrier → batch 2
+  overwriting ring offset 0 in **the same list**, 4096 tris, 256x256: no corruption.
+- `rcas_r9_3440=ok (3440x1440 f67 rgb=[0.797,0.396,0.197])`: `sharpen::record_from`
+  (AMD RCAS HDR) on R9G9B9E5 at the user's full size is correct.
+- `async_compute=ok (0xcafebabe)`: a COMPUTE-type queue + enhanced global barrier +
+  cross-queue fence wait works.
+
+## Top suspects, in order (not yet verified)
+1. **The mesh-fallback ring is ONE process-wide 512 MiB buffer** (`meshfallback::ring_buffer`)
+   and every host list starts at offset 0 (`State::alloc_mesh_slice`, `flush_mesh_batch`
+   resets `mesh_ring_off = 0`, `State::replay`/`clear` too). Lists are recorded in parallel
+   (`list/thin.rs`, up to 32 `larp-list-*` threads) and several are in flight on the card at
+   once; their UAV barriers only order work **inside** one list. Two lists in flight both
+   writing/reading offset 0 = overwritten vertices (black/stretched bands) and, with a bad
+   vertex count, a GPU hang. Fix idea: per-list (or per-flight) ring sub-ranges handed out by
+   an atomic cursor with a fence-tracked tail, or a small pool of ring buffers kept by
+   `list.keep` and recycled only when the list's fence has passed. Probe it: same as
+   `mesh_ring_reuse` but two lists, both offset 0, executed in one `ExecuteCommandLists`.
+2. **Async compute** (`LARP_ASYNC_COMPUTE`, default ON, `queues.rs`) with the unmet value
+   waits at present: the queues are forced to run past waits (`drain_held(all=true)`), i.e.
+   compute work runs out of order with graphics → lighting/GI read garbage (black scene).
+3. Ray tracing builds/queries on the card (`CALVADOS_RT=off` turns tracing off).
+
+## Fastest way forward: A/B runs (the user runs; the agent reads `last-run.log`)
+Same command each time, one switch changed:
+```sh
+LARP_MESH_BATCH=0 CALVADOS_WATCHDOG=fed CALVADOS_LOG=info /Users/taha/Projects/calvados-gemini/target/x86_64-apple-darwin/release/calvados "/Volumes/E-SSD/GTA6/Grand Theft Auto VI/game/game_scarlett_master.exe" 2>&1 | tee ~/Games/calvados/last-run.log
+LARP_ASYNC_COMPUTE=0 CALVADOS_WATCHDOG=fed CALVADOS_LOG=info /Users/taha/Projects/calvados-gemini/target/x86_64-apple-darwin/release/calvados "/Volumes/E-SSD/GTA6/Grand Theft Auto VI/game/game_scarlett_master.exe" 2>&1 | tee ~/Games/calvados/last-run.log
+CALVADOS_RT=off CALVADOS_WATCHDOG=fed CALVADOS_LOG=info /Users/taha/Projects/calvados-gemini/target/x86_64-apple-darwin/release/calvados "/Volumes/E-SSD/GTA6/Grand Theft Auto VI/game/game_scarlett_master.exe" 2>&1 | tee ~/Games/calvados/last-run.log
+```
+Whichever removes the black band/scene and the `MTL4CommandQueueErrorDomain` line names the
+culprit. Then fix it for real (no permanent "just turn it off"), and per `AGENTS.md` wire any
+new switch (e.g. Async Compute) into the Control Center (`Home`/`Ins`/`F10`).
+
+## Also open
+- `heapfeed_ms` 10-36 ms: `heapfeed.rs::writers_done` sleeps 1 ms per spin after 320 spins
+  while title threads copy (`LARP_OPT_FEED_UNLOCKED`); try a condvar/futex wake instead.
+- `thin_wait_ms` 10-63: submission waiting for `larp-list-*` recordings (`thin.rs` ~868,
+  1 ms `wait_timeout`).
+- Port progress shows M6 0% / M7 50% even in game: the progress panel milestones need
+  updating (`apps/calvados/src/progress.rs`).
+
+---
+
 # Handoff: Claude Code (Opus) → Antigravity, 2026-12-14
 
 Claude Code ran out of usage. This page is everything it did in its last sessions, the big
