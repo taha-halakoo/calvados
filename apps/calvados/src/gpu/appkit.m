@@ -7,16 +7,48 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <GameController/GameController.h>
+#import <objc/runtime.h>
 #include <stdatomic.h>
+#include <stdio.h>
 
 static void (*close_callback)(void);
 
+static void calvados_log_ns_exception(const char *where, NSException *e) {
+    static int logged = 0;
+    if (++logged <= 8) {
+        fprintf(stderr, "calvados: %s: %s: %s\n%s\n",
+                where,
+                e.name.UTF8String ?: "(null)",
+                e.reason.UTF8String ?: "(null)",
+                e.callStackSymbols.description.UTF8String ?: "");
+        fflush(stderr);
+    }
+}
+
 static void calvados_uncaught_ns_exception(NSException *e) {
-    fprintf(stderr, "calvados: uncaught Objective-C exception: %s: %s\n%s\n",
-            e.name.UTF8String ?: "(null)",
-            e.reason.UTF8String ?: "(null)",
-            e.callStackSymbols.description.UTF8String ?: "");
-    fflush(stderr);
+    calvados_log_ns_exception("uncaught Objective-C exception", e);
+}
+
+@interface CalvadosApplication : NSApplication
+@end
+@implementation CalvadosApplication
+- (void)reportException:(NSException *)exception {
+    calvados_log_ns_exception("AppKit reportException", exception);
+}
++ (void)calvados_loggedCrashOnException:(NSException *)exception {
+    calvados_log_ns_exception("AppKit _crashOnException (intercepted)", exception);
+}
+@end
+
+static void install_appkit_exception_guard(void) {
+    // macOS AppKit calls +[NSApplication _crashOnException:] directly from NSViewDrawRect
+    // (executing ud2/SIGILL without printing to stderr). Swizzle it to log the exact
+    // NSException name/reason/stack to stderr instead of killing the game session.
+    Method orig = class_getClassMethod([NSApplication class], NSSelectorFromString(@"_crashOnException:"));
+    Method repl = class_getClassMethod([CalvadosApplication class], @selector(calvados_loggedCrashOnException:));
+    if (orig && repl) {
+        method_exchangeImplementations(orig, repl);
+    }
 }
 
 @interface CalvadosWindowDelegate : NSObject <NSWindowDelegate>
@@ -140,11 +172,11 @@ static void input_monitor(void) {
                              ((e.modifierFlags & NSEventModifierFlagCommand) && e.keyCode == 43) ||
                              (!editing_text && (e.keyCode == 115 || e.keyCode == 114));
             if (is_cc_key) {
-                calvados_settings_ui_toggle();
+                dispatch_async(dispatch_get_main_queue(), ^{ calvados_settings_ui_toggle(); });
                 return nil;
             }
             if (calvados_settings_ui_is_open() && e.keyCode == 53 && !editing_text) {
-                calvados_settings_ui_close();
+                dispatch_async(dispatch_get_main_queue(), ^{ calvados_settings_ui_close(); });
                 return nil;
             }
         }
@@ -581,8 +613,9 @@ static void on_main(void (^block)(void)) {
 // Main thread, before the title starts: an application with no Dock icon until a window opens.
 void calvados_app_init(void (*on_close)(void)) {
     NSSetUncaughtExceptionHandler(calvados_uncaught_ns_exception);
+    install_appkit_exception_guard();
     close_callback = on_close;
-    [NSApplication sharedApplication];
+    [CalvadosApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     delegate = [CalvadosWindowDelegate new];
 

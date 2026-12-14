@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (13:06), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14 (13:16), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 

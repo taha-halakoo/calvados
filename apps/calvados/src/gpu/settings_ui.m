@@ -340,7 +340,7 @@ static const uint32_t kVramValues[] = { 0, 8, 12, 16, 20, 24 };
 static const int kVramCount = 6;
 
 @interface CalvadosControlCenter : NSObject <NSWindowDelegate> {
-    NSPanel *_panel;
+    NSWindow *_panel;
     NSMutableArray<CalvadosTabButton *> *_tabButtons;
     NSScrollView *_scroll;
     NSTextField *_statusLabel;
@@ -367,39 +367,35 @@ static CalvadosControlCenter *g_cc = nil;
     calvados_settings_get(&_cfg);
 
     NSRect rect = NSMakeRect(0, 0, 900, 620);
-    _panel = [[NSPanel alloc]
+    // Standard solid dark NSWindow (no transparent NSPanel / NSVisualEffectView / FullSizeContentView,
+    // avoiding macOS 27.2 Liquid Glass NSViewDrawRect exceptions during compositing).
+    _panel = [[NSWindow alloc]
         initWithContentRect:rect
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskUtilityWindow
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                     backing:NSBackingStoreBuffered
                       defer:NO];
     _panel.title = @"Calvados Control Center";
-    _panel.titlebarAppearsTransparent = YES;
-    _panel.titleVisibility = NSWindowTitleHidden;
-    _panel.floatingPanel = YES;
-    _panel.becomesKeyOnlyIfNeeded = NO;
-    _panel.hidesOnDeactivate = NO;
     _panel.releasedWhenClosed = NO;
     _panel.level = NSFloatingWindowLevel;
     _panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     _panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _panel.delegate = self;
-    _panel.backgroundColor = [NSColor clearColor];
-    _panel.opaque = NO;
+    _panel.backgroundColor = [NSColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:1.0];
+    _panel.opaque = YES;
 
-    NSVisualEffectView *bg = [[[NSVisualEffectView alloc] initWithFrame:rect] autorelease];
-    bg.material = NSVisualEffectMaterialHUDWindow;
-    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    bg.state = NSVisualEffectStateActive;
+    NSView *bg = [[[NSView alloc] initWithFrame:rect] autorelease];
+    bg.wantsLayer = YES;
+    bg.layer.backgroundColor = [NSColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:1.0].CGColor;
     _panel.contentView = bg;
 
     // Header bar
     NSView *header = [[[NSView alloc] initWithFrame:NSMakeRect(0, rect.size.height - 54, rect.size.width, 54)] autorelease];
     header.wantsLayer = YES;
-    header.layer.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.25].CGColor;
+    header.layer.backgroundColor = [NSColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:1.0].CGColor;
     [bg addSubview:header];
 
-    [header addSubview:make_label(NSMakeRect(76, 22, 300, 22), @"Calvados Control Center", 15.5, NSFontWeightBold, col_text())];
-    [header addSubview:make_label(NSMakeRect(76, 6, 440, 16), @"Real-time GPU, Ray Tracing, Audio, Input & Mods  •  Home / Ins / Cmd+, / F10", 10.5, NSFontWeightRegular, col_dim())];
+    [header addSubview:make_label(NSMakeRect(18, 24, 300, 22), @"Calvados Control Center", 15.5, NSFontWeightBold, col_text())];
+    [header addSubview:make_label(NSMakeRect(18, 6, 480, 16), @"Real-time GPU, Ray Tracing, Audio, Input & Mods  •  Home / Ins / Cmd+, / F10", 10.5, NSFontWeightRegular, col_dim())];
 
     _liveSummaryLabel = [make_label(NSMakeRect(510, 14, 370, 26), @"", 11.0, NSFontWeightMedium, col_accent()) retain];
     _liveSummaryLabel.alignment = NSTextAlignmentRight;
@@ -1192,16 +1188,22 @@ static CalvadosControlCenter *g_cc = nil;
 // ---- C Entry Points (called from appkit.m and Rust) ----
 
 void calvados_settings_ui_attach(NSWindow *window) {
+    // Record the parent game window; instantiate the Control Center lazily on first open so
+    // it adds zero AppKit views during startup / pipeline compilation.
     g_parent_window = window;
-    if (!g_cc) {
-        g_cc = [[CalvadosControlCenter alloc] init];
-    }
 }
 
 void calvados_settings_ui_toggle(void) {
     void (^work)(void) = ^{
-        if (!g_cc) g_cc = [[CalvadosControlCenter alloc] init];
-        [g_cc togglePanel];
+        @try {
+            if (!g_cc) g_cc = [[CalvadosControlCenter alloc] init];
+            [g_cc togglePanel];
+            fprintf(stderr, "calvados: Control Center %s\n", atomic_load(&g_panel_open) ? "opened" : "closed");
+            fflush(stderr);
+        } @catch (NSException *ex) {
+            fprintf(stderr, "calvados: Control Center toggle exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
+            fflush(stderr);
+        }
     };
     if ([NSThread isMainThread]) work();
     else dispatch_async(dispatch_get_main_queue(), work);

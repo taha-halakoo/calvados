@@ -584,7 +584,18 @@ static void draw_hud(NSRect bounds) {
 @end
 @implementation CalvadosHUD
 - (BOOL)isFlipped { return YES; }
-- (void)drawRect:(NSRect)r { (void)r; draw_hud(self.bounds); }
+- (void)drawRect:(NSRect)r {
+    (void)r;
+    @try {
+        draw_hud(self.bounds);
+    } @catch (NSException *ex) {
+        static int logged = 0;
+        if (++logged <= 3) {
+            fprintf(stderr, "calvados: HUD drawRect exception: %s: %s\n",
+                    ex.name.UTF8String ?: "(null)", ex.reason.UTF8String ?: "(null)");
+        }
+    }
+}
 @end
 
 static void gather(BOOL system) {

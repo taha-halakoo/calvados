@@ -1106,3 +1106,16 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: ok.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: 1152/1186 bound, 0 warnings.
 - **Open:** User runs GTA VI into gameplay and tests opening/navigating the Control Center via `Home` / `Ins` / `Cmd+,` / menu bar.
+
+## 2026-12-14 (13:16), Antigravity (Gemini 4 Neon): harden Control Center & AppKit against macOS 27.2 _crashOnException:
+- **Done (`apps/calvados/src/gpu/appkit.m`, `gpu/settings_ui.m`, `gpu/overlay.m`):**
+  - Replaced transparent `NSPanel` + `NSVisualEffectView` + `FullSizeContentView` + `UtilityWindow` with a solid dark `NSWindow` instantiated lazily on first open (`calvados_settings_ui_attach` only records `g_parent_window`, adding zero AppKit views during startup).
+  - Dispatched `calvados_settings_ui_toggle` and `calvados_settings_ui_close` asynchronously (`dispatch_async(main)`) out of the `NSEvent` local monitor.
+  - Wrapped `CalvadosHUD -drawRect:` in `@try/@catch` and installed `CalvadosApplication : NSApplication` overriding `-reportException:` and swizzling `+[NSApplication _crashOnException:]` so any AppKit `NSException` prints its exact name/reason/callStackSymbols to `stderr` (`last-run.log`) instead of aborting the game with `ud2` (`SIGILL`).
+- **Checked:**
+  - `repro2_pz` (`-Wall -Wl,-pagezero_size,0x10000` background-thread window + overlay + Control Center): `calvados: Control Center opened`, `REPRO2 FINISHED CLEANLY!`.
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `scripts/calvados-check-imports.sh`: ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: 1152/1186 bound, 0 warnings.
+- **Open:** User runs GTA VI into gameplay (hits 100% progress bar once in-world + audio live) and tests the `Home` / `Ins` Control Center; if macOS 27.2 AppKit still throws any internal `NSException`, `last-run.log` now captures its exact reason without crashing or freezing the game.
