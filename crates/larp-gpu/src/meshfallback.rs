@@ -163,11 +163,28 @@ pub(crate) fn dispatched() {
 /// ~300 unnecessary render-pass-to-compute UAV drains per frame). `wrapped` is true
 /// only when the cursor wraps past the end of the ring and the caller must emit a
 /// global UAV barrier before overwriting offset 0.
+/// Ring floor size when mesh batching is active: 1 GiB on macOS systems with >= 24 GiB
+/// unified RAM (32 disjoint 32 MiB indirect slots per wrap, minimizing Metal TBDR
+/// render-pass breaks), 512 MiB otherwise.
+fn batch_ring_floor() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zero-initialized POD struct with `dwLength` set.
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys >= (24u64 << 30) {
+            return 1024u64 << 20;
+        }
+    }
+    512u64 << 20
+}
+
 pub(crate) fn alloc_slice(list: &HostList, min_bytes: u64) -> Option<(u64, ID3D12Resource, bool)> {
     static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64, u64)>> = Mutex::new(None);
     let aligned = min_bytes.max(256).next_multiple_of(256);
     let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    let floor = if batch_enabled() { 512u64 << 20 } else { 64u64 << 20 };
+    let floor = if batch_enabled() { batch_ring_floor() } else { 64u64 << 20 };
     if held.as_ref().is_none_or(|&(_, _, size, _)| size < aligned) {
         if aligned > MOST {
             static SAID: std::sync::Once = std::sync::Once::new();

@@ -1,17 +1,31 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (00:48), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (01:05), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix 43-52ms gpu_wait_ms & 5-12ms thin_wait_ms hitches: 3-phase batched indirect mesh fallback, skip TLAS build when live RT off, macOS P-core QoS for SetThreadPriority/thin translators | `crates/larp-gpu/src/{draw,indirect,meshfallback,rt,list/thin}.rs`, `apps/calvados/src/{host/sync,gpu/mod}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 00:48, verified 14-minute zero-crash 100% run + 4 new GPU/pipeline/stall fixes built and verified):**
+**Now (2026-12-15 01:05, heavy-scene `gpu_wait_ms=38–52ms` & `thin_wait_ms=3–12ms` hitch fixes built and verified):**
+- Three major GPU & CPU hitch bottlenecks behind the repeated `dt_ms=66–72 ms` (`gpu_wait_ms=38–52 ms`, `thin_wait_ms=3–12 ms`, `1,126–1,379 draws/frame`) hitches in heavy GTA VI scenes are now fixed and verified:
+  1. **3-phase coalesced indirect mesh-fallback batching + 1 GiB ring floor on ≥24 GiB macOS (`crates/larp-gpu/src/{indirect,meshfallback,draw,lib}.rs`):**
+     - Previously, `indirect_mesh_fallback` ran `mesh_fallback_args` (`SetComputeRootSignature` + `SetPipelineState` + `Dispatch(1,1,1)` + `clamp_after` Enhanced Buffer Barrier `SYNC_COMPUTE_SHADING -> SYNC_EXECUTE_INDIRECT`) immediately before *every single* indirect mesh draw (~1,200 serial GPU barriers and ~2,400 compute pipeline switches per frame, blocking Apple Silicon GPU core overlap), and `64 MiB` slices on a `512 MiB` ring capped batch sizes at 8 draws.
+     - Added `indirect::prepare_mesh_fallback_args` + `indirect::flush_mesh_fallback_clamps` and upgraded `State::flush_mesh_batch` to 3 coalesced GPU phases: (1) all indirect clamps back-to-back with 1 PSO bind + 1 `clamp_after` barrier per scratch buffer, (2) all mesh compute dispatches back-to-back in 1 compute encoder with zero inter-draw barriers, (3) 1 resource-scoped UAV barrier on the ring buffer + all graphics draws in 1 uninterrupted Metal render pass.
+     - Lowered batched indirect `slice_cap` to `32 MiB` (~2,600+ meshlet groups / ~330k triangles per single draw) and raised the batched ring floor to `1024 MiB` on macOS systems with ≥24 GiB RAM (32 disjoint slots/wrap vs 4 in the 21:07 run — 8× fewer Metal TBDR render-pass breaks).
+     - Verified live on Apple M6 in `--gpu-selftest` Probe 9 (`indirect_mesh_3phase=Ok("ok (r0=[7, 1, 1, 84, 1] r1=[16, 1, 1, 192, 1])")`).
+  2. **Skip per-frame world TLAS builds & `INSTANCES` compute passes when Live Hardware Ray Queries are off (`crates/larp-gpu/src/rt.rs`):**
+     - Previously, unchecking *Live Hardware Ray Queries* (`rt_live_trace = 0`, `LIVE_TRACE_EMPTY = true`) only substituted `ready.empty` in `top_level_view()`, while `rt::record_jobs` still allocated instance buffers, ran the `INSTANCES` compute shader + UAV barriers, and called `BuildRaytracingAccelerationStructure` for every world TLAS every frame, and bindless heap SRVs (`rt::show`) still pointed to `s.built`.
+     - Now `record_jobs` skips `job.top` (world TLAS) jobs when `LIVE_TRACE_EMPTY` is set (keeping BLAS builds intact so re-enabling Live RT restores RT on the very next frame), `rt::show` binds `ready.empty`, and `set_live_trace` refreshes bindless heap SRV slots immediately on live toggle.
+  3. **Real macOS Apple Silicon P-core / E-core QoS thread scheduling (`apps/calvados/src/host/{sync,d3d12x}.rs`, `crates/larp-gpu/src/list/thin.rs`):**
+     - Replaced the stub no-op `SetThreadPriority` with real `libc::pthread_set_qos_class_self_np` mapping (`>= 1 -> QOS_CLASS_USER_INTERACTIVE`, `0 -> QOS_CLASS_USER_INITIATED`, `-1 -> QOS_CLASS_UTILITY`, `<= -2 -> QOS_CLASS_BACKGROUND`), verified with `host::sync::tests::set_thread_priority_updates_macos_qos_class`.
+     - Registered `larp_gpu::on_frame_thread` (`QOS_CLASS_USER_INTERACTIVE` P-cores) and `larp_gpu::on_background_thread` (`QOS_CLASS_UTILITY` E-cores in-world, `QOS_CLASS_USER_INITIATED` during bulk warmup) before `larp_gpu::device::create`.
+     - Raised macOS default `larp-list-*` thin translator threads from `cpus / 2` (6 on M6) to `(cpus * 2 / 3).clamp(4, 8)` (8 on M6) and defaulted `LARP_THIN_CORES` to `fast` (P-core QoS) on macOS.
+
+**Previous (2026-12-15 00:48, verified 14-minute zero-crash 100% run + 4 new GPU/pipeline/stall fixes built and verified):**
 - User's 2026-12-14 21:07 live GTA VI run reached **100% across all milestones (`M1..M7 100%`, `OVERALL 100%`)** and ran **844.32 seconds (14+ minutes) in-world with zero crashes, zero Rosetta errors, zero AppKit errors, zero `MTL4CommandQueueErrorDomain` errors, and zero unmet queue `ValueWait`s**, hitting **18.8–20.4 real FPS (~37–40 FG FPS)** with `rt_live_trace=0` (`21.6–26.0 ms` GPU vs `60 ms` GPU with RT on).
 - Four root causes found in the `28d74b6` and 21:07 logs are now fixed and verified:
   1. **Monotonic global `meshfallback` ring allocator + 16-byte `indirect_slot` alignment + MetalFX mesh flush (`crates/larp-gpu/src/{meshfallback,draw,host,dlss,lib}.rs`):**

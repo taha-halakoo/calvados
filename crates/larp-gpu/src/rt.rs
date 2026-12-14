@@ -202,9 +202,24 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 /// flipping back to `false` immediately restores real hardware ray queries.
 static LIVE_TRACE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Enables (`true`) or bypasses (`false`, binds empty TLAS) hardware ray queries live.
+/// Enables (`true`) or bypasses (`false`, binds empty TLAS & skips per-frame TLAS builds)
+/// hardware ray queries live.
 pub fn set_live_trace(enabled: bool) {
-    LIVE_TRACE_EMPTY.store(!enabled, Ordering::Relaxed);
+    let empty = !enabled;
+    let prev = LIVE_TRACE_EMPTY.swap(empty, Ordering::Relaxed);
+    if prev != empty {
+        // Refresh bindless heap acceleration-structure SRVs so heap-based ray-query
+        // shaders also switch immediately between the live TLAS and `ready.empty`.
+        let entries: Vec<(u64, u64)> = heap_slots()
+            .as_ref()
+            .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+            .unwrap_or_default();
+        for (handle, title) in entries {
+            if crate::descriptor::structure_view_at(handle) == Some(title) {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            }
+        }
+    }
 }
 
 /// True when live ray queries bind real TLAS structures (false when bypassed or `LARP_RT=off`).
@@ -1936,14 +1951,17 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
-            span: None,
-            holds: None,
-        })
-    });
+    let shown = (!LIVE_TRACE_EMPTY.load(Ordering::Relaxed))
+        .then(|| s.built.get(&title).cloned())
+        .flatten()
+        .or_else(|| {
+            made().map(|r| Shown {
+                resource: r.empty.clone(),
+                gpu: r.empty_gpu,
+                span: None,
+                holds: None,
+            })
+        });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));
@@ -3403,6 +3421,12 @@ mod indexed_table_tests {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    if LIVE_TRACE_EMPTY.load(Ordering::Relaxed) {
+        // Live Hardware Ray Queries are off: skip per-frame world TLAS builds and their
+        // `INSTANCES` compute passes + UAV barriers, while keeping BLAS builds intact so
+        // re-enabling Live RT in Control Center restores ray tracing on the next frame.
+        jobs.retain(|j| !j.top);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;

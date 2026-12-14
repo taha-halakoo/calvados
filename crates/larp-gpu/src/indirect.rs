@@ -37,7 +37,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -581,6 +581,71 @@ pub(crate) fn expand_rect_draw(
 /// Bit of the clamp's `has_count`: the mesh fallback's arguments ([`mesh_fallback_args`]).
 const MESH_FALLBACK_ARGS: u32 = 64;
 
+/// One prepared mesh-fallback argument clamp queued for batching in
+/// [`flush_mesh_fallback_clamps`].
+pub(crate) struct MeshFallbackClamp {
+    dst: ID3D12Resource,
+    pass: Pass,
+}
+
+/// Validates and reserves a 16-byte-aligned 28-byte scratch slot in `list` for one
+/// batched indirect mesh-fallback draw without recording the clamp dispatch or barrier yet.
+/// Call [`flush_mesh_fallback_clamps`] once per batch to record all clamps back-to-back
+/// behind a single `clamp_after` barrier per scratch buffer.
+pub(crate) fn prepare_mesh_fallback_args(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    most_groups: u32,
+    group_vertices: u32,
+) -> Option<(MeshFallbackClamp, ID3D12Resource, u64)> {
+    let spec = (10, 12, 1);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let _ = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(28)?;
+    let pass = build_pass(
+        (&dst, at),
+        list.budget()?,
+        src,
+        count,
+        spec,
+        MESH_FALLBACK_ARGS,
+        [most_groups, group_vertices],
+    )?;
+    list.keep(src.0);
+    if let Some((cb, _)) = count {
+        list.keep(cb);
+    }
+    Some((MeshFallbackClamp { dst: dst.clone(), pass }, dst, at))
+}
+
+/// Records all prepared mesh-fallback argument clamps back-to-back with a single compute
+/// pipeline bind, followed by one `clamp_after` barrier per distinct scratch buffer.
+/// Returns `true` if at least one clamp was recorded (caller must clear cached host
+/// compute pipeline/root state).
+pub(crate) fn flush_mesh_fallback_clamps(list: &HostList, clamps: &[&MeshFallbackClamp]) -> bool {
+    if clamps.is_empty() {
+        return false;
+    }
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
+        return false;
+    };
+    let passes: Vec<Pass> = clamps.iter().map(|cl| cl.pass).collect();
+    record_passes(c, &list.list, budget, &passes);
+    list.note_gpu_work();
+    let mut barrier_dsts: Vec<&ID3D12Resource> = Vec::with_capacity(2);
+    for cl in clamps {
+        let raw = cl.dst.as_raw();
+        if !barrier_dsts.iter().any(|d| d.as_raw() == raw) {
+            barrier_dsts.push(&cl.dst);
+        }
+    }
+    for dst in barrier_dsts {
+        crate::barriers::clamp_after(list, dst);
+    }
+    true
+}
+
 /// Records, in `list`, the arguments of one indirect mesh dispatch (the record at `src`,
 /// `count` bounding it) of a pipeline run as the mesh fallback (`crate::meshfallback`): a
 /// dispatch record of its groups, at most `most_groups`, at the returned offset, and a draw
@@ -813,6 +878,58 @@ fn clamp_into_at(
     recorded
 }
 
+/// Validates layout and GPU addresses for one clamp pass without recording it yet.
+#[allow(clippy::too_many_arguments)]
+fn build_pass(
+    (dst, dst_at): (&ID3D12Resource, u64),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    how: u32,
+    extra: [u32; 2],
+) -> Option<Pass> {
+    let bytes = validate_layout(
+        (kind, stride, records),
+        src_offset,
+        count.map(|(_, off)| off),
+    )?;
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => {
+            let rebased = src_base.checked_add(src_offset)?;
+            (rebased, 0)
+        }
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => {
+                    let rebased = base.checked_add(off)?;
+                    (rebased, 1u32, 0u32)
+                }
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset, extra[0], extra[1]];
+    Some((src_gpu, count_gpu, dst_gpu, constants, records))
+}
+
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
 /// with no barrier and no transition ([`record_passes`]). `how`:
 /// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
@@ -822,59 +939,18 @@ fn clamp_into_at(
 fn record_clamp_at(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
-    (dst, dst_at): (&ID3D12Resource, u64),
+    dst: (&ID3D12Resource, u64),
     budget: u64,
-    (src, src_offset): (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-    (kind, stride, records): (u32, u32, u32),
+    spec: (u32, u32, u32),
     how: u32,
     extra: [u32; 2],
 ) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
+    let Some(pass) = build_pass(dst, budget, src, count, spec, how, extra) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset, extra[0], extra[1]];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    record_passes(c, l, budget, &[pass]);
     true
 }
 

@@ -676,12 +676,21 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    #[cfg(target_os = "macos")]
+    {
+        // On Apple Silicon (e.g. 12-core M6), run up to 8 P-core translator threads so
+        // heavy GTA VI scenes (1,100-1,400 draws/frame) drain thin queues without waiting.
+        (cpus * 2 / 3).clamp(4, 8)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
+        // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
+        // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
+        // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
+        // keeps both title and translator threads off each other's cores.
+        (cpus / 2).clamp(2, 8)
+    }
 }
 
 fn start() {
@@ -690,10 +699,24 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    let fast_cores = {
+        #[cfg(target_os = "macos")]
+        {
+            // On Apple Silicon, default translator threads to P-core QoS (`USER_INTERACTIVE`)
+            // via `frame_thread()` unless explicitly opted out.
+            !matches!(
+                std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+                Some("0" | "all" | "off" | "ALL" | "OFF")
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(
+                std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+                Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+            )
+        }
+    };
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);

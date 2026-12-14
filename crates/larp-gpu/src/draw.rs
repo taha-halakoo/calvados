@@ -363,14 +363,22 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
-/// Deferred draw half of a batched mesh-fallback dispatch (`crate::meshfallback`),
-/// replayed inside a single Metal/D3D12 render pass after one resource-scoped UAV barrier.
+/// Queued mesh-fallback draw (`crate::meshfallback`) executed in 3 batched phases inside
+/// [`State::flush_mesh_batch`]:
+///   1. All indirect argument clamps back-to-back behind ONE `clamp_after` barrier
+///   2. All mesh compute dispatches back-to-back in ONE compute encoder (zero inter-draw barriers)
+///   3. All graphics draws behind ONE resource-scoped UAV barrier in ONE Metal render pass
 enum PendingMeshKind {
-    Direct(u32),
+    Direct {
+        groups: u32,
+        vertices: u32,
+    },
     Indirect {
+        clamp: crate::indirect::MeshFallbackClamp,
         records: ID3D12Resource,
         at: u64,
-        sig: ID3D12CommandSignature,
+        dispatch_sig: ID3D12CommandSignature,
+        draw_sig: ID3D12CommandSignature,
     },
 }
 
@@ -5920,7 +5928,7 @@ impl State {
         Some((gpu, buf))
     }
 
-    /// Snapshots the current graphics root/table/pipeline state for a deferred mesh draw.
+    /// Snapshots the current graphics root/table/pipeline state for a deferred 3-phase mesh draw.
     fn snapshot_mesh_draw(&self, mesh_out: u64, kind: PendingMeshKind) -> PendingMeshDraw {
         let tables = self.table_slots[0]
             .iter()
@@ -5937,20 +5945,18 @@ impl State {
         }
     }
 
-    /// Flushes all deferred mesh-fallback draw halves behind a single resource-scoped
-    /// UAV barrier so Apple Silicon executes all batched draws in one Metal render pass.
+    /// Flushes all queued mesh-fallback draws in 3 coalesced GPU phases so Apple Silicon
+    /// overlaps every indirect clamp and mesh compute shader across all cores and draws
+    /// every meshlet in one uninterrupted Metal render pass:
+    ///   Phase 1: all indirect argument clamps + ONE `clamp_after` barrier per scratch buffer
+    ///   Phase 2: all mesh compute dispatches back-to-back (ZERO inter-draw barriers)
+    ///   Phase 3: ONE resource-scoped UAV barrier on the ring buffer + all graphics draws
     pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
         if self.mesh_batch.is_empty() {
             return;
         }
-        let batch = std::mem::take(&mut self.mesh_batch);
-        let count = batch.len() as u64;
+        let mut batch = std::mem::take(&mut self.mesh_batch);
         let ring_buf = self.mesh_ring_buf.clone();
-        crate::meshfallback::barrier(list, ring_buf.as_ref());
-        if self.mesh_roots_stale {
-            self.host_roots[1] = 0;
-            self.mesh_roots_stale = false;
-        }
 
         // Save the live front-end state so flushing leaves `State` unchanged for the caller.
         let saved_pipeline = self.pipeline;
@@ -5964,10 +5970,28 @@ impl State {
         let saved_mesh_out = self.mesh_out;
         let was_topology = self.host_topology;
 
-        for item in batch {
+        // Phase 1: Batch all indirect argument clamps with 1 PSO bind + 1 clamp_after barrier.
+        let clamps: Vec<&crate::indirect::MeshFallbackClamp> = batch
+            .iter()
+            .filter_map(|item| match &item.kind {
+                PendingMeshKind::Indirect { clamp, .. } => Some(clamp),
+                PendingMeshKind::Direct { .. } => None,
+            })
+            .collect();
+        if crate::indirect::flush_mesh_fallback_clamps(list, &clamps) {
+            // The clamp pass bound its own compute pipeline and root signature.
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+
+        // Phase 2: Dispatch all mesh compute shaders back-to-back in ONE compute encoder
+        // (zero inter-draw barriers, full Apple Silicon core overlap).
+        let mut dispatched = vec![false; batch.len()];
+        let mut dispatched_any = false;
+        for (idx, item) in batch.iter_mut().enumerate() {
             self.pipeline = item.pipeline;
             self.heaps = item.heaps;
-            self.graphics = item.graphics;
+            self.graphics = std::mem::take(&mut item.graphics);
             self.quad_mask = item.quad_mask;
             self.quad_classed = None;
             self.mesh_out = Some(item.mesh_out);
@@ -5977,8 +6001,6 @@ impl State {
             for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(item.tables.iter().copied()) {
                 s.table = tbl;
                 s.described = desc;
-                // Always rebuild transient/descriptor lists for each batched draw; never reuse
-                // another draw's `built` or `prior` even when two draws share a table address.
                 s.built.made = false;
                 s.built.prior = false;
                 s.used = true;
@@ -5989,36 +6011,105 @@ impl State {
                 s.built.made = false;
                 s.built.prior = false;
             }
-            // Prepare BEFORE setting TRIANGLELIST topology: `prepare_for` may run
-            // `flush_replay`, which replays `self.topology` and would clobber an earlier
-            // `IASetPrimitiveTopology(4)`.
-            let ran = self.prepare_for(list, false, true);
-            if !ran {
+            let Some(fb) = crate::pipeline::host_pipeline(item.pipeline as This)
+                .and_then(|p| p.mesh_fallback.clone())
+            else {
+                item.graphics = std::mem::take(&mut self.graphics);
+                continue;
+            };
+            self.roots_from_graphics = true;
+            let bound = self.bind(list, &fb.compute, true);
+            self.roots_from_graphics = false;
+            self.mesh_roots_stale = true;
+            item.graphics = std::mem::take(&mut self.graphics);
+            if !bound {
                 #[cfg(target_os = "macos")]
-                said_once("mesh fallback: batched draw half did not prepare".into());
+                said_once("mesh fallback: batched compute half did not bind".into());
                 continue;
             }
-            if self.host_topology != Some(4) {
-                // SAFETY: an open list.
-                unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
-                self.host_topology = Some(4);
-            }
             list.note_gpu_work();
-            list.bump_indirect_epoch();
-            match item.kind {
-                PendingMeshKind::Direct(vertices) => {
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    // SAFETY: an open list with graphics PSO/roots/topology set.
-                    unsafe { list.list.DrawInstanced(vertices, 1, 0, 0) };
-                    inc_drawn();
+            match &item.kind {
+                PendingMeshKind::Direct { groups, .. } => {
+                    // SAFETY: an open list with the mesh compute state set.
+                    unsafe { list.list.Dispatch(*groups, 1, 1) };
                 }
-                PendingMeshKind::Indirect { records, at, sig } => {
-                    // SAFETY: an open list with graphics PSO/roots/topology set; draw record at `at`.
-                    unsafe { list.list.ExecuteIndirect(&sig, 1, &records, at, None, 0) };
+                PendingMeshKind::Indirect { records, at, dispatch_sig, .. } => {
+                    // SAFETY: an open list with the mesh compute state set; clamped record at `at`.
+                    unsafe { list.list.ExecuteIndirect(dispatch_sig, 1, records, *at, None, 0) };
                 }
             }
-            crate::meshfallback::dispatched();
+            dispatched[idx] = true;
+            dispatched_any = true;
+        }
+
+        // Single resource-scoped UAV barrier before Phase 3 (all graphics draws in 1 render pass).
+        let mut drawn_count = 0u64;
+        if dispatched_any {
+            crate::meshfallback::barrier(list, ring_buf.as_ref());
+            if self.mesh_roots_stale {
+                self.host_roots[1] = 0;
+                self.mesh_roots_stale = false;
+            }
+            for (item, ok) in batch.into_iter().zip(dispatched) {
+                if !ok {
+                    continue;
+                }
+                self.pipeline = item.pipeline;
+                self.heaps = item.heaps;
+                self.graphics = item.graphics;
+                self.quad_mask = item.quad_mask;
+                self.quad_classed = None;
+                self.mesh_out = Some(item.mesh_out);
+                if self.table_slots[0].len() < item.tables.len() {
+                    self.table_slots[0].resize_with(item.tables.len(), SlotTable::default);
+                }
+                for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(item.tables.iter().copied()) {
+                    s.table = tbl;
+                    s.described = desc;
+                    // Always rebuild transient/descriptor lists for each batched draw; never reuse
+                    // another draw's `built` or `prior` even when two draws share a table address.
+                    s.built.made = false;
+                    s.built.prior = false;
+                    s.used = true;
+                }
+                for s in self.table_slots[0].iter_mut().skip(item.tables.len()) {
+                    s.table = 0;
+                    s.described = Described::None;
+                    s.built.made = false;
+                    s.built.prior = false;
+                }
+                // Prepare BEFORE setting TRIANGLELIST topology: `prepare_for` may run
+                // `flush_replay`, which replays `self.topology` and would clobber an earlier
+                // `IASetPrimitiveTopology(4)`.
+                let ran = self.prepare_for(list, false, true);
+                if !ran {
+                    #[cfg(target_os = "macos")]
+                    said_once("mesh fallback: batched draw half did not prepare".into());
+                    continue;
+                }
+                if self.host_topology != Some(4) {
+                    // SAFETY: an open list.
+                    unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+                    self.host_topology = Some(4);
+                }
+                list.note_gpu_work();
+                list.bump_indirect_epoch();
+                match item.kind {
+                    PendingMeshKind::Direct { vertices, .. } => {
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| self.program_text("mesh"));
+                        // SAFETY: an open list with graphics PSO/roots/topology set.
+                        unsafe { list.list.DrawInstanced(vertices, 1, 0, 0) };
+                        inc_drawn();
+                    }
+                    PendingMeshKind::Indirect { records, at, draw_sig, .. } => {
+                        // SAFETY: an open list with graphics PSO/roots/topology set; draw record at `at + 12`.
+                        unsafe { list.list.ExecuteIndirect(&draw_sig, 1, &records, at + 12, None, 0) };
+                    }
+                }
+                crate::meshfallback::dispatched();
+                drawn_count += 1;
+            }
         }
 
         // Restore live front-end state.
@@ -6047,19 +6138,22 @@ impl State {
             }
             self.host_topology = was_topology;
         }
-        crate::meshfallback::note_batch(count);
+        if drawn_count > 0 {
+            crate::meshfallback::note_batch(drawn_count);
+        }
     }
 
     /// [`State::dispatch_mesh`] of a pipeline with the mesh fallback
     /// (`crate::meshfallback`): the mesh program as a compute dispatch of `x` groups with
     /// the title's graphics roots, writing to a disjoint slice of the fallback's ring buffer;
-    /// when batchable, the draw half is queued so consecutive mesh draws share one compute
-    /// encoder, one resource-scoped UAV barrier, and one uninterrupted Metal render pass.
+    /// when batchable, both halves are queued for 3-phase execution in [`Self::flush_mesh_batch`]
+    /// so consecutive mesh draws share one compute encoder, one scoped UAV barrier, and one
+    /// uninterrupted Metal render pass.
     fn dispatch_mesh_fallback(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        fb: &crate::pipeline::host::MeshFallback,
+        fb: &std::sync::Arc<crate::pipeline::host::MeshFallback>,
         x: u32,
     ) -> bool {
         let batchable = Self::can_batch_mesh(list, p, fb);
@@ -6073,6 +6167,12 @@ impl State {
             said_once("mesh fallback: direct dropped: no output buffer".into());
             return false;
         };
+        let vertices = (groups * u64::from(fb.layout.max_primitives) * 3).min(u64::from(u32::MAX)) as u32;
+        if batchable {
+            let item = self.snapshot_mesh_draw(gpu, PendingMeshKind::Direct { groups: x, vertices });
+            self.mesh_batch.push(item);
+            return true;
+        }
         self.mesh_out = Some(gpu);
         self.roots_from_graphics = true;
         let bound = self.bind(list, &fb.compute, true);
@@ -6087,13 +6187,6 @@ impl State {
         list.note_gpu_work();
         // SAFETY: an open list with the compute state set.
         unsafe { list.list.Dispatch(x, 1, 1) };
-        let vertices = (groups * u64::from(fb.layout.max_primitives) * 3).min(u64::from(u32::MAX)) as u32;
-        if batchable {
-            let item = self.snapshot_mesh_draw(gpu, PendingMeshKind::Direct(vertices));
-            self.mesh_batch.push(item);
-            self.mesh_out = None;
-            return true;
-        }
         // Unbatched path (UAV-writing shader or active occlusion query): flush immediately.
         self.host_roots[1] = 0;
         self.mesh_roots_stale = false;
@@ -6131,13 +6224,13 @@ impl State {
 
     /// An indirect mesh dispatch (one record at `src`, `count` bounding it) of a pipeline
     /// run as the mesh fallback (`crate::meshfallback`): allocates a disjoint slice in the
-    /// ring buffer and, when batchable, queues its draw half so consecutive indirect mesh
-    /// draws share one compute encoder, one scoped UAV barrier, and one render pass.
+    /// ring buffer and, when batchable, queues clamp + compute + draw for 3-phase execution
+    /// in [`Self::flush_mesh_batch`] (1 clamp barrier + 1 compute encoder + 1 render pass).
     fn indirect_mesh_fallback(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        fb: &crate::pipeline::host::MeshFallback,
+        fb: &std::sync::Arc<crate::pipeline::host::MeshFallback>,
         src: (&ID3D12Resource, u64),
         count: Option<(&ID3D12Resource, u64)>,
         max: u32,
@@ -6150,15 +6243,44 @@ impl State {
         if !batchable {
             self.flush_mesh_batch(list);
         }
+        let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, 12), host_signature_cloned(0, 16)) else {
+            said_once("mesh fallback: indirect dropped: no command signature".into());
+            return false;
+        };
         let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
-        // Reserve 64 MiB per batched indirect draw (8 disjoint slots per 512 MiB ring,
-        // holding ~2,000-4,000+ meshlet groups per draw before wrapping); 512 MiB when unbatched.
-        let slice_cap = if batchable { 64u64 << 20 } else { 512u64 << 20 };
+        // Reserve 32 MiB per batched indirect draw (32 disjoint slots per 1 GiB ring,
+        // holding ~2,600+ meshlet groups / ~330k triangles per single draw before wrapping);
+        // 512 MiB when unbatched.
+        let slice_cap = if batchable { 32u64 << 20 } else { 512u64 << 20 };
         let most = (slice_cap / group_bytes).clamp(1, 65_535) as u32;
         let Some((gpu, buf)) = self.alloc_mesh_slice(list, u64::from(most) * group_bytes) else {
             said_once("mesh fallback: indirect dropped: no output buffer".into());
             return false;
         };
+        if batchable {
+            let Some((clamp, records, at)) = crate::indirect::prepare_mesh_fallback_args(
+                list,
+                src,
+                count,
+                most,
+                fb.layout.max_primitives * 3,
+            ) else {
+                once!("mesh fallback: an indirect mesh execution's arguments could not be rewritten; dropped");
+                return false;
+            };
+            let item = self.snapshot_mesh_draw(
+                gpu,
+                PendingMeshKind::Indirect {
+                    clamp,
+                    records,
+                    at,
+                    dispatch_sig: dispatch,
+                    draw_sig: draw,
+                },
+            );
+            self.mesh_batch.push(item);
+            return true;
+        }
         let Some((records, at)) =
             crate::indirect::mesh_fallback_args(list, src, count, most, fb.layout.max_primitives * 3)
         else {
@@ -6168,10 +6290,6 @@ impl State {
         // (The argument pass bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, 12), host_signature_cloned(0, 16)) else {
-            said_once("mesh fallback: indirect dropped: no command signature".into());
-            return false;
-        };
         self.mesh_out = Some(gpu);
         self.roots_from_graphics = true;
         let bound = self.bind(list, &fb.compute, true);
@@ -6185,15 +6303,6 @@ impl State {
         list.note_gpu_work();
         // SAFETY: an open list with the compute state set; the records just written.
         unsafe { list.list.ExecuteIndirect(&dispatch, 1, &records, at, None, 0) };
-        if batchable {
-            let item = self.snapshot_mesh_draw(
-                gpu,
-                PendingMeshKind::Indirect { records, at: at + 12, sig: draw },
-            );
-            self.mesh_batch.push(item);
-            self.mesh_out = None;
-            return true;
-        }
         self.host_roots[1] = 0;
         self.mesh_roots_stale = false;
         crate::meshfallback::barrier(list, Some(&buf));

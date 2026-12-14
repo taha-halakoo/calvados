@@ -50,6 +50,26 @@ extern "win64" fn D3D12XboxCreateDevice(adapter: usize, params: usize, iid: usiz
     };
     larp_gpu::resource::use_allocator(alloc, free);
     larp_gpu::on_failure(gpu_failed);
+    // Pin larp-gpu frame/translator threads to Apple Silicon P-cores (USER_INTERACTIVE)
+    // and push live in-world background PSO compilers onto E-cores (UTILITY), while
+    // keeping bulk loading-screen warmup on all cores (USER_INITIATED).
+    larp_gpu::on_frame_thread(|| {
+        // SAFETY: sets QoS class on the calling pthread.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    });
+    larp_gpu::on_background_thread(|ecores_only| {
+        let qos = if ecores_only {
+            libc::qos_class_t::QOS_CLASS_UTILITY
+        } else {
+            libc::qos_class_t::QOS_CLASS_USER_INITIATED
+        };
+        // SAFETY: sets QoS class on the calling pthread.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(qos, 0);
+        }
+    });
     // SAFETY: larp-gpu's device entry, with the title's arguments as given.
     let create: extern "win64" fn(usize, usize, usize, usize) -> i32 =
         unsafe { std::mem::transmute(larp_gpu::device::create as *const () as usize) };

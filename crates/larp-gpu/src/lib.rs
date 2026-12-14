@@ -1407,5 +1407,50 @@ Out main(uint vid : SV_VertexID) {
         Ok(format!("ok (disjoint delta={} KiB w=({w1},{w2}) indirect=({a1},{a2}))", (va2 - va1) >> 10))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?}")
+    // Probe 9: Batched indirect mesh-fallback clamps (prepare_mesh_fallback_args + flush_mesh_fallback_clamps)
+    // verifying 2 coalesced clamps behind a single PSO bind + single clamp_after barrier on live M6 hardware.
+    let indirect_mesh_3phase = (|| -> Result<String, String> {
+        let src_up = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            src_up.Map(0, None, Some(&mut p)).map_err(|e| format!("src map: {e}"))?;
+            let w = p as *mut u32;
+            // Record 0 at offset 0: 7 mesh groups, 1, 1 (clamped to most=16, 12 verts/group -> 84 verts)
+            *w.add(0) = 7; *w.add(1) = 1; *w.add(2) = 1;
+            // Record 1 at offset 16: 50 mesh groups, 1, 1 (clamped to most=16, 12 verts/group -> 16 groups, 192 verts)
+            *w.add(4) = 50; *w.add(5) = 1; *w.add(6) = 1;
+            src_up.Unmap(0, None);
+        }
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        let (cl0, dst0, at0) = indirect::prepare_mesh_fallback_args(&list, (&src_up, 0), None, 16, 12)
+            .ok_or("prepare clamp 0 failed")?;
+        let (cl1, dst1, at1) = indirect::prepare_mesh_fallback_args(&list, (&src_up, 16), None, 16, 12)
+            .ok_or("prepare clamp 1 failed")?;
+        if !indirect::flush_mesh_fallback_clamps(&list, &[&cl0, &cl1]) {
+            return Err("flush_mesh_fallback_clamps returned false".into());
+        }
+        unsafe {
+            list.list.CopyBufferRegion(&rb, 0, &dst0, at0, 28);
+            list.list.CopyBufferRegion(&rb, 32, &dst1, at1, 28);
+        }
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let (r0, r1) = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb map: {e}"))?;
+            let w0 = std::slice::from_raw_parts(p as *const u32, 7);
+            let w1 = std::slice::from_raw_parts((p as *const u8).add(32) as *const u32, 7);
+            let res = ([w0[0], w0[1], w0[2], w0[3], w0[4]], [w1[0], w1[1], w1[2], w1[3], w1[4]]);
+            rb.Unmap(0, None);
+            res
+        };
+        if r0 != [7, 1, 1, 84, 1] || r1 != [16, 1, 1, 192, 1] {
+            return Err(format!("mismatch r0={r0:?} r1={r1:?}"));
+        }
+        Ok(format!("ok (r0={r0:?} r1={r1:?})"))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?}")
 }

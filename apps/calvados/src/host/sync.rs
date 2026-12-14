@@ -669,11 +669,42 @@ extern "win64" fn GetExitCodeThread(h: Handle, code: *mut u32) -> Bool {
     .unwrap_or(FALSE)
 }
 
-extern "win64" fn GetThreadPriority(_h: Handle) -> i32 {
-    0
+thread_local! {
+    static THREAD_PRIORITY: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
-extern "win64" fn SetThreadPriority(_h: Handle, _p: i32) -> Bool {
+/// Maps a Win32 thread priority (`THREAD_PRIORITY_*`) to the matching macOS Apple Silicon
+/// QoS class so frame/translator threads land on P-cores (`USER_INTERACTIVE`) and
+/// background compilers/cache threads land on E-cores (`UTILITY` / `BACKGROUND`).
+fn win32_priority_to_qos(p: i32) -> libc::qos_class_t {
+    if p >= 1 {
+        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
+    } else if p == 0 {
+        libc::qos_class_t::QOS_CLASS_USER_INITIATED
+    } else if p == -1 {
+        libc::qos_class_t::QOS_CLASS_UTILITY
+    } else {
+        libc::qos_class_t::QOS_CLASS_BACKGROUND
+    }
+}
+
+extern "win64" fn GetThreadPriority(h: Handle) -> i32 {
+    if h == super::kernel::CURRENT_THREAD {
+        THREAD_PRIORITY.with(|c| c.get())
+    } else {
+        0
+    }
+}
+
+extern "win64" fn SetThreadPriority(h: Handle, p: i32) -> Bool {
+    if h == super::kernel::CURRENT_THREAD {
+        let qos = win32_priority_to_qos(p);
+        // SAFETY: sets QoS class on the calling pthread; 0 relative priority is always valid.
+        let r = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
+        if r == 0 {
+            THREAD_PRIORITY.with(|c| c.set(p));
+        }
+    }
     TRUE
 }
 
@@ -722,3 +753,32 @@ extern "win64" fn SubmitThreadpoolWork(work: usize) {
 extern "win64" fn CloseThreadpoolWork(_work: usize) {}
 
 extern "win64" fn FreeLibraryWhenCallbackReturns(_inst: usize, _module: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_thread_priority_updates_macos_qos_class() {
+        let cur = super::super::kernel::CURRENT_THREAD;
+        assert_eq!(SetThreadPriority(cur, 1), TRUE);
+        assert_eq!(GetThreadPriority(cur), 1);
+        let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut rel = 0i32;
+        // SAFETY: valid pthread handle and out pointers.
+        let rc = unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) };
+        assert_eq!(rc, 0);
+        assert_eq!(qos as u32, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32);
+
+        assert_eq!(SetThreadPriority(cur, -1), TRUE);
+        assert_eq!(GetThreadPriority(cur), -1);
+        // SAFETY: valid pthread handle and out pointers.
+        let rc = unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) };
+        assert_eq!(rc, 0);
+        assert_eq!(qos as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+
+        // Restore normal QoS for the test runner thread.
+        assert_eq!(SetThreadPriority(cur, 0), TRUE);
+        assert_eq!(GetThreadPriority(cur), 0);
+    }
+}

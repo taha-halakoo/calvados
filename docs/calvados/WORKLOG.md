@@ -1172,3 +1172,21 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   instead of 10–36 ms), smoother GPU frame times from eliminating per-batch UAV drains,
   and zero cross-list mesh-ring vertex corruption. If any blackout persists with RT on,
   compare `Async Compute Queue` off vs on directly from Tab 3 of the Control Center.
+
+## 2026-12-15 01:05, Antigravity (Gemini 4 Neon)
+- Done:
+  1. Upgraded mesh-fallback batching to 3 coalesced GPU phases (`crates/larp-gpu/src/{indirect,meshfallback,draw,lib}.rs`):
+     - Added `indirect::prepare_mesh_fallback_args` + `indirect::flush_mesh_fallback_clamps` so all batched indirect mesh argument clamps run back-to-back with 1 compute PSO bind + 1 `clamp_after` barrier per scratch buffer instead of ~1,200 serial barriers and ~2,400 compute pipeline switches per frame.
+     - Updated `State::flush_mesh_batch` to run Phase 1 (coalesced clamps + 1 `clamp_after` barrier) → Phase 2 (all mesh compute dispatches back-to-back with zero inter-draw barriers) → 1 resource-scoped UAV barrier on the ring buffer → Phase 3 (all graphics draws in 1 uninterrupted Metal render pass).
+     - Lowered batched indirect `slice_cap` to `32 MiB` and raised the macOS batched ring floor to `1024 MiB` on ≥24 GiB RAM machines (32 disjoint slots/wrap vs 4 in the 21:07 run).
+     - Added live M6 hardware Probe 9 (`indirect_mesh_3phase`) to `--gpu-selftest`.
+  2. Skipped per-frame world TLAS builds & `INSTANCES` compute passes when Live Hardware Ray Queries are off (`crates/larp-gpu/src/rt.rs`):
+     - `record_jobs` filters out `job.top` (world TLAS) when `LIVE_TRACE_EMPTY` is set while preserving BLAS builds for instant live re-enable.
+     - `rt::show` binds `ready.empty` when `LIVE_TRACE_EMPTY` is set, and `set_live_trace` refreshes bindless heap acceleration-structure SRV slots immediately when toggled live in Control Center.
+  3. Implemented real macOS Apple Silicon P-core / E-core QoS scheduling (`apps/calvados/src/host/{sync,d3d12x}.rs`, `crates/larp-gpu/src/list/thin.rs`):
+     - Replaced no-op `SetThreadPriority` with `libc::pthread_set_qos_class_self_np` (`>= 1` → `USER_INTERACTIVE`, `0` → `USER_INITIATED`, `-1` → `UTILITY`, `<= -2` → `BACKGROUND`) + `GetThreadPriority` tracking and unit test `host::sync::tests::set_thread_priority_updates_macos_qos_class`.
+     - Registered `larp_gpu::on_frame_thread` (`USER_INTERACTIVE` P-cores) and `larp_gpu::on_background_thread` (`UTILITY` E-cores in-world, `USER_INITIATED` bulk warmup) before `larp_gpu::device::create`.
+     - Raised macOS default `larp-list-*` thin translator threads from `cpus / 2` (6 on M6) to `(cpus * 2 / 3).clamp(4, 8)` (8 on M6) with `fast_cores` on by default on macOS.
+- Why: eliminate the real GPU and CPU root causes of the repeated `dt_ms=66–72 ms` (`gpu_wait_ms=38–52 ms`, `thin_wait_ms=3–12 ms`) frame hitches in heavy GTA VI scenes (1,126–1,379 draws/frame) without silencing warnings or faking metrics.
+- Checked: release build ok; `--gpu-selftest` all 9/9 live M6 hardware probes ok (`indirect_mesh_3phase=Ok("ok (r0=[7, 1, 1, 84, 1] r1=[16, 1, 1, 192, 1])")`); `cargo test --release -p calvados` 27/27 passed; `scripts/calvados-check-imports.sh` ok; `scripts/calvados-tests.sh` 21/21 passed (normal & `CALVADOS_TRACE=1`); `CALVADOS_LOAD_ONLY=1` on GTA VI ok (`1152/1186` bound).
+- Open: awaiting user's live GTA VI run to confirm the drop in `gpu_wait_ms`, `thin_wait_ms`, and `hitch:` frequency in 1,100–1,400 draw/frame scenes (expect `mesh fallback: ring output buffer made mb=1024`, `deferred lists: ... threads=8 priority=above_normal cores=fast`, higher `avg_per_batch` in mesh batching, and significantly higher real + FG FPS).
