@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (13:16), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini 4 Neon) | Diagnose & fix black 3D world/bars, MTL4CommandQueueErrorDomain error 1, queue ValueWait stalls, and heapfeed/prep stalls | `crates/larp-gpu/src/{draw,meshfallback,dlss,sharpen,queues,heapfeed,host}.rs`, `apps/calvados/src/{settings,gpu/settings_ui}.{rs,m}` | 2026-12-14 |
 
 ## Where GTA VI stands
 
