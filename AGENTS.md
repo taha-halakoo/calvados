@@ -169,7 +169,8 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_BREAKPOINTS=stop` | Give the title's unhandled breakpoints to its crash reporter instead of stepping over them |
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
-| `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); 9 on macOS by default, where Apple's compiler crashes on the larger mesh programs (XPC_ERROR_CONNECTION_INTERRUPTED) |
+| `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); `all` on macOS by default, with `LARP_MESH_BATCH=1` batching consecutive draws into one compute encoder + one scoped buffer barrier + one render pass |
+| `CALVADOS_RT=off` | Forwarded to `LARP_RT=off`: traces rays against an empty TLAS (optional FPS/diagnostic toggle; hardware RT stays on by default) |
 | `CALVADOS_RESOLUTION=WxH` | Output resolution (`WxH` from `640x360` to `7680x4320`, `native`, or `auto`); default auto-detects display including ultrawide (`3440x1440`) |
 | `CALVADOS_ULTRAWIDE=0` | Force 16:9 instead of auto-detecting an ultrawide display |
 | `CALVADOS_FOV=<scale>` | Ultrawide camera FOV multiplier (default `1.0`) |

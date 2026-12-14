@@ -205,7 +205,10 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list = unsafe { &*this.cast::<List>() };
+    let host = list.host.as_ref()?;
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh_batch(host);
+    Some(host)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -254,6 +257,7 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.flush_mesh_batch(host);
     Some(f(host, &mut state))
 }
 

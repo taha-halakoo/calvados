@@ -32,6 +32,37 @@ const MOST: u64 = 2 << 30;
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_MESH_BATCH` (default on on macOS; `0`/`off` disables): batch consecutive
+/// mesh-fallback compute dispatches into disjoint slices of the ring buffer and flush
+/// their draw halves together behind a single resource-scoped UAV barrier so Apple
+/// Silicon's TBDR GPU stays in one render pass instead of breaking per mesh draw.
+pub(crate) fn batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_MESH_BATCH").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => cfg!(target_os = "macos"),
+    })
+}
+
+/// Records one flushed mesh-fallback batch of `count` draws.
+pub(crate) fn note_batch(count: u64) {
+    if count == 0 {
+        return;
+    }
+    let b = BATCHES.fetch_add(1, Relaxed) + 1;
+    if [1, 100, 1_000, 10_000, 100_000].contains(&b) {
+        let d = DISPATCHED.load(Relaxed);
+        tracing::info!(
+            batches = b,
+            dispatches = d,
+            avg_per_batch = format_args!("{:.1}", d as f64 / b as f64),
+            "mesh fallback: batched render passes (LARP_MESH_BATCH)"
+        );
+    }
+}
 
 fn rows_from() -> Option<u32> {
     static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -99,17 +130,19 @@ pub(crate) fn dispatched() {
     }
 }
 
-/// The GPU address of the buffer with room for `bytes`, kept by `list`.
-pub(crate) fn buffer(list: &HostList, bytes: u64) -> Option<u64> {
-    static BUFFER: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+/// Returns the shared mesh-fallback output buffer of at least `min_bytes` (kept by `list`),
+/// along with its base GPU virtual address and total byte size.
+pub(crate) fn ring_buffer(list: &HostList, min_bytes: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64)>> = Mutex::new(None);
     let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
-    if held.as_ref().is_none_or(|&(_, size)| size < bytes) {
-        if bytes > MOST {
+    let floor = if batch_enabled() { 512u64 << 20 } else { 16u64 << 20 };
+    if held.as_ref().is_none_or(|&(_, _, size)| size < min_bytes) {
+        if min_bytes > MOST {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(bytes, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
+            SAID.call_once(|| tracing::warn!(bytes = min_bytes, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
             return None;
         }
-        let size = bytes.next_power_of_two().clamp(16 << 20, MOST);
+        let size = min_bytes.next_power_of_two().clamp(floor, MOST);
         let host = crate::host::host()?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -141,26 +174,34 @@ pub(crate) fn buffer(list: &HostList, bytes: u64) -> Option<u64> {
         };
         crate::hostmem::committed(crate::hostmem::Pool::Geometry, &heap, &made);
         crate::host::name(&made, || "mesh fallback outputs".to_owned());
-        tracing::debug!(size, "mesh fallback: buffer made");
-        *held = Some((made, size));
+        // SAFETY: a live buffer.
+        let va = unsafe { made.GetGPUVirtualAddress() };
+        tracing::info!(mb = size >> 20, "mesh fallback: ring output buffer made");
+        *held = Some((made, va, size));
     }
-    let (b, _) = held.as_ref()?;
+    let (b, va, size) = held.as_ref()?;
     list.keep(b);
-    // SAFETY: a live buffer.
-    Some(unsafe { b.GetGPUVirtualAddress() })
+    Some((b.clone(), *va, *size))
 }
 
-/// A UAV barrier on every resource.
-pub(crate) fn barrier(list: &HostList) {
+/// A UAV barrier scoped to `resource` when provided (avoiding full-GPU pipeline drains
+/// across unrelated RT/shadow/texture work), or global when `None`.
+pub(crate) fn barrier(list: &HostList, resource: Option<&ID3D12Resource>) {
     let b = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
+                pResource: std::mem::ManuallyDrop::new(resource.cloned()),
             }),
         },
     };
-    // SAFETY: an open list.
-    unsafe { list.list.ResourceBarrier(&[b]) };
+    let bs = [b];
+    // SAFETY: an open list; `ManuallyDrop` owns the cloned COM reference which we drop after.
+    unsafe {
+        list.list.ResourceBarrier(&bs);
+        let [b] = bs;
+        let uav = std::mem::ManuallyDrop::into_inner(b.Anonymous.UAV);
+        drop(std::mem::ManuallyDrop::into_inner(uav.pResource));
+    }
 }

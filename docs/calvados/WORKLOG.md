@@ -990,3 +990,47 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   MetalFX Temporal Scaler + 2x MVFI frame generation (overlay showing real + generated frames),
   responsive WASD + 1:1 mouse aiming (`F6` frees cursor), and live keyboard key-cap prompts in
   the UI switching seamlessly if a controller is touched.
+
+
+## 2026-12-14 (03:58), Antigravity (Gemini 4 Neon): mouse focus unlock, R32G32B32 & R9G9B9E5 fixes, batched meshfallback render passes
+- **Context (user's 03:13 GTA VI run):**
+  - Huge milestone: **872 s in-world with zero crashes**, copies down from 6–7 GB/frame → **0.2 MB/frame**,
+    `prep_ms` down from 1,500 ms → **4.5 ms**, copy-back **0.0 ms**, **0 dropped draws/frame**,
+    ultrawide `3440×1440`, MetalFX Temporal Scaler (`1720×720 → 3440×1440`), 2× MVFI Frame Gen, and
+    live CoreText key-cap prompts all active.
+  - Remaining issues reported: cursor getting stuck when unfocused, parts of the world blacked out,
+    and ~5.4 real FPS (~10.8 FG FPS, `gpu_wait_ms ~115 ms` + `thin_wait_ms ~57 ms`) with noticeable latency.
+- **Mouse capture / focus fix + 500 Hz polling (`apps/calvados/src/gpu/appkit.m`, `host/gameinput.rs`):**
+  - Switched cursor lock to click-inside-canvas (`cursor_engaged`) only while `[NSApp isActive]` and
+    `[title_window isKeyWindow]` and visible/unminiaturized; never captures on launch or title-bar clicks.
+  - Immediately releases cursor lock on `NSApplicationDidResignActiveNotification`,
+    `NSApplicationWillHideNotification`, `NSWindowDidResignKeyNotification`,
+    `NSWindowWillMiniaturizeNotification`, `windowWillClose`, `Command` key, `Escape`, and `F6`.
+  - Lowered `gameinput.rs` `POLL` from `8 ms` → `2 ms` (500 Hz) and gated mouse-look deltas on actual capture.
+- **D3DMetal `R32G32B32` & `R9G9B9E5` blackout fixes (`crates/larp-gpu/src/descriptor/host.rs`, `resource.rs`, `lib.rs`):**
+  - Hardware probe in `--gpu-selftest` proved D3DMetal substitutes `R32G32` for `R32G32B32` typed buffer
+    SRVs (`[1, 2, 0, 3, 4, 0]` instead of `[1, 2, 3, 4, 5, 6]`), corrupting `CS_ShadowTileClassify` entity
+    bounding boxes. Added a 32 MiB persistently-mapped upload ring expander (`expand_rgb32_typed_srv`)
+    converting CPU-readable `R32G32B32` typed SRVs to native `R32G32B32A32` (also eliminating unaligned
+    `element=12` null views). `--gpu-selftest` now reads back exact `[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]` with
+    zero D3DMetal warnings.
+  - Forced `target_format(67) -> 10` (`R9G9B9E5_SHAREDEXP -> R16G16B16A16_FLOAT`) on macOS so Apple's
+    `MTLFXTemporalScaler` and AMD RCAS operate on Apple's supported `RGBA16Float` output format.
+- **Batched ring-buffered `meshfallback` + scoped UAV barriers (`crates/larp-gpu/src/meshfallback.rs`, `draw.rs`, `list.rs`):**
+  - Previously, every single mesh-fallback draw (~1,200–4,000/frame) emitted 2 global `NULL` UAV barriers
+    and broke the Metal render pass (forcing full Apple Silicon TBDR G-buffer tile store/load per draw).
+  - Consecutive non-UAV-writing direct and indirect mesh-fallback draws now write disjoint 256-byte-aligned
+    slices of a 512 MiB ring buffer inside one compute encoder, emit a single resource-scoped UAV barrier
+    on the ring buffer, and replay all draw halves inside one uninterrupted Metal render pass
+    (`LARP_MESH_BATCH=1` default on macOS; `0` disables). Automatically flushed at all target/state/barrier/
+    clear/copy/query/close points (`draw.rs`, `list.rs`).
+- **Faster 5-tap MVFI 2× shader + `CALVADOS_RT=off` switch (`crates/larp-gpu/src/fsrfg.rs`, `apps/calvados/src/main.rs`):**
+  - Reduced MVFI per-pixel texture fetches from 20 → 12 taps (5-tap cross depth dilation + 5-tap color box).
+  - Added `CALVADOS_RT=off` (forwards to `LARP_RT=off`) for optional RT-off speed/visual comparison.
+- Checked:
+  - `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: ok.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: passed (`R32G32B32_SRV=Ok([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])`, zero D3DMetal warnings; RT ok; MetalFX SR ok; 5-tap MVFI 2× FG ok).
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21 passed, 0 failed each.
+  - `scripts/calvados-check-imports.sh`: imports ok.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `1152/1186` bound, all hooks verified.
+- Expected in next GTA VI run: mouse never gets stuck unfocused (click inside canvas to aim, `Cmd+Tab`/`Esc`/`F6` frees immediately), `R32G32B32 typed buffer SRV: expanding 12-byte elements to R32G32B32A32` logged (zero D3DMetal `R32G32B32` warnings, `sharpening` scratch target now `format=10` RGBA16F), `mesh fallback: batched render passes` showing multi-draw batches and sharp drops in `gpu_wait_ms` and `thin_wait_ms`.

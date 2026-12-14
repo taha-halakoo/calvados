@@ -75,7 +75,7 @@ const KEYBOARD: usize = 1;
 const DEVICES: usize = 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+const POLL: Duration = Duration::from_millis(2);
 
 /// The keyboard's stand-in gamepad (virtual key, button), as larp's.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -135,6 +135,7 @@ unsafe extern "C" {
     fn calvados_input_keys(held: *mut u8, buttons: *mut u32, dx16: *mut i64, dy16: *mut i64) -> i32;
     fn calvados_input_mouse_extra(wheel: *mut i32, norm_x: *mut f32, norm_y: *mut f32);
     fn calvados_input_set_cursor_locked(locked: i32);
+    fn calvados_input_is_cursor_locked() -> i32;
     fn calvados_input_pad(slot: i32, out: *mut PadState) -> i32;
     fn calvados_input_pad_is_playstation() -> i32;
 }
@@ -627,13 +628,14 @@ impl Hub {
         let native_look = window_focused && crate::hooks::mouselook::native_look_active();
         let want_lock = super::mnk::enabled() && native_look && LAST_DEVICE.load(Ordering::Relaxed) == 0;
         unsafe { calvados_input_set_cursor_locked(i32::from(want_lock)) };
-        if want_lock && (dx16 != 0 || dy16 != 0) {
+        let locked_now = want_lock && unsafe { calvados_input_is_cursor_locked() } != 0;
+        if locked_now && (dx16 != 0 || dy16 != 0) {
             crate::hooks::mouselook::push_raw_delta16(dx16, dy16);
-        } else if !want_lock {
+        } else if !locked_now {
             crate::hooks::mouselook::discard_raw();
         }
         let (mnk_pad, kbm_active) = if super::mnk::enabled() {
-            super::mnk::poll_pad(&keys, mouse_buttons, dx16, dy16, wheel, want_lock)
+            super::mnk::poll_pad(&keys, mouse_buttons, if locked_now { dx16 } else { 0 }, if locked_now { dy16 } else { 0 }, wheel, locked_now)
         } else {
             let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
             (typed, !keys.is_empty())

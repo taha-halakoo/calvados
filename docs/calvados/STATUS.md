@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-14 (03:10), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-14 (03:58), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
@@ -11,7 +11,41 @@ Last updated: 2026-12-14 (03:10), by Antigravity (Gemini 4 Neon).
 
 ## Where GTA VI stands
 
-**Now (2026-12-14 03:10, ready for user's next GTA VI run):**
+**Now (2026-12-14 03:58, ready for user's next GTA VI run):**
+GTA VI's 03:13 run ran **872 s in-world with zero crashes**, `0.2 MB/frame` copies, `4.5 ms` prep,
+`0.0 ms` copy-back, `0` dropped draws, ultrawide `3440×1440`, MetalFX Temporal Scaler (`1720×720 → 3440×1440`),
+2× MVFI Frame Gen, and live CoreText keyboard prompts, at ~5.4 real FPS (~10.8 FG FPS) with some world
+blackouts and a mouse-lock issue. Four targeted fixes are now built and verified:
+1. **Mouse capture & input latency (`apps/calvados/src/gpu/appkit.m`, `host/gameinput.rs`):**
+   - Click-inside-canvas to capture (`cursor_engaged`); never auto-locks on window launch or title-bar
+     clicks. Immediately releases `CGAssociateMouseAndMouseCursorPosition(true)` + `[NSCursor unhide]` on
+     `NSApplicationDidResignActiveNotification`, `NSApplicationWillHideNotification`,
+     `NSWindowDidResignKeyNotification`, `NSWindowWillMiniaturizeNotification`, `windowWillClose`,
+     `Command` key, `Escape`, and `F6`.
+   - Raised input poll rate from 125 Hz (`8 ms`) to 500 Hz (`2 ms`) and gated mouse-look deltas on actual
+     capture.
+2. **D3DMetal `R32G32B32` typed buffer corruption & `R9G9B9E5` MetalFX target (`crates/larp-gpu/src/descriptor/host.rs`, `resource.rs`, `lib.rs`):**
+   - Live `--gpu-selftest` proved D3DMetal replaces `DXGI_FORMAT_R32G32B32_*` typed buffer SRVs with
+     `R32G32` (`[1, 2, 0, 3, 4, 0]` instead of `[1, 2, 3, 4, 5, 6]`), corrupting `CS_ShadowTileClassify`
+     entity bounding boxes and any other `Buffer<float3>` loads. Added a 32 MiB persistently-mapped
+     upload ring expander (`expand_rgb32_typed_srv`) converting 12-byte `R32G32B32` SRVs to native
+     16-byte `R32G32B32A32` (also fixing unaligned `element=12` null views). Verified bit-exact
+     `[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]` with zero D3DMetal warnings in `--gpu-selftest`.
+   - Forced `target_format(67) -> 10` (`R9G9B9E5_SHAREDEXP -> R16G16B16A16_FLOAT`) on macOS so Apple's
+     `MTLFXTemporalScaler` and AMD RCAS always operate on Apple's supported `RGBA16Float` format.
+3. **Batched ring-buffered `meshfallback` + scoped UAV barriers (`crates/larp-gpu/src/meshfallback.rs`, `draw.rs`, `list.rs`):**
+   - Eliminated per-mesh-draw Metal render-pass breaks and global `NULL` UAV pipeline drains (~1,200–4,000
+     breaks/frame in the 03:13 run, which drove `115 ms` GPU + `57 ms` `thin_wait_ms`). Consecutive
+     non-UAV-writing direct and indirect mesh-fallback draws now write disjoint 256-byte-aligned slices
+     of a 512 MiB ring buffer inside one compute encoder, emit a single resource-scoped UAV barrier on the
+     ring buffer, and replay all draw halves inside one uninterrupted Metal render pass (`LARP_MESH_BATCH`,
+     default on on macOS; `0` disables).
+4. **Faster 5-tap MVFI 2× shader & `CALVADOS_RT=off` switch (`crates/larp-gpu/src/fsrfg.rs`, `apps/calvados/src/main.rs`):**
+   - Cut MVFI per-pixel texture fetches from 20 → 12 taps (5-tap cross depth dilation + 5-tap color box)
+     to trim `dlssfg_ms`.
+   - Added `CALVADOS_RT=off` (forwards to `LARP_RT=off`) for optional RT-off performance/visual A/B testing.
+
+**Previous (2026-12-14 03:10, verified in user's 03:13 run — 872 s zero-crash in-world run, 0.2 MB copies, 4.5 ms prep, 0 dropped draws):**
 All four requested upgrades on top of the 02:07 fixes are built, verified, and pushed to `macos-port`:
 1. **D3DMetal RT BVH build crash fixed (`9adda44`, `crates/larp-gpu/src/sparse.rs`, `rt.rs`):**
    - Root cause of `access violation reading 0x1e0` in `D3D12AccelerationStructure::GetAccelerationStructure`

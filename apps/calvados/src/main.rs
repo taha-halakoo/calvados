@@ -198,6 +198,12 @@ fn gpu_caches() {
         // SAFETY: set before any other thread of ours starts.
         unsafe { std::env::set_var("LARP_IN_WORLD_PIPELINE_WORKERS", all.to_string()) };
     }
+    if std::env::var_os("LARP_RT").is_none()
+        && let Ok(rt) = std::env::var("CALVADOS_RT")
+    {
+        // SAFETY: set before any other thread of ours starts.
+        unsafe { std::env::set_var("LARP_RT", rt) };
+    }
     larp_gpu::pipeline::use_pipeline_cache(cache.join("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(cache.join("shaders"));
 }

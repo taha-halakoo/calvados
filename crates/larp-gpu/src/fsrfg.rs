@@ -468,23 +468,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // 3x3 closest-depth velocity dilation so moving foreground objects keep crisp edges.
+    // 5-tap closest-depth cross dilation so moving foreground objects keep crisp edges
+    // while cutting full-resolution depth fetches nearly in half on Apple Silicon.
     int2 mv_max = int2(max((int)g_mv_w - 1, 0), max((int)g_mv_h - 1, 0));
     int2 mv_center = clamp(int2(uv * float2((float)g_mv_w, (float)g_mv_h)), int2(0, 0), mv_max);
     int2 best_p = mv_center;
     float best_d = tDepth.Load(int3(mv_center, 0));
+    static const int2 kCross[4] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
     [unroll]
-    for (int oy = -1; oy <= 1; ++oy) {
-        [unroll]
-        for (int ox = -1; ox <= 1; ++ox) {
-            if (ox == 0 && oy == 0) continue;
-            int2 q = clamp(mv_center + int2(ox, oy), int2(0, 0), mv_max);
-            float d = tDepth.Load(int3(q, 0));
-            bool closer = (g_depth_inverted != 0) ? (d > best_d) : (d < best_d);
-            if (closer) {
-                best_d = d;
-                best_p = q;
-            }
+    for (int i = 0; i < 4; ++i) {
+        int2 q = clamp(mv_center + kCross[i], int2(0, 0), mv_max);
+        float d = tDepth.Load(int3(q, 0));
+        bool closer = (g_depth_inverted != 0) ? (d > best_d) : (d < best_d);
+        if (closer) {
+            best_d = d;
+            best_p = q;
         }
     }
 
@@ -505,18 +503,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float4 c_prev = tPrev.SampleLevel(sLinear, uv_prev, 0);
     float4 c_curr = tCurr.SampleLevel(sLinear, uv_curr, 0);
 
-    // Local 3x3 neighborhood bounds around current pixel to suppress disocclusion ghosting.
+    // 5-tap local neighborhood bounds around current pixel to suppress disocclusion ghosting.
     float3 c_min = curr_center.rgb;
     float3 c_max = curr_center.rgb;
+    static const float2 kBox[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
     [unroll]
-    for (int cy = -1; cy <= 1; ++cy) {
-        [unroll]
-        for (int cx = -1; cx <= 1; ++cx) {
-            if (cx == 0 && cy == 0) continue;
-            float3 s = tCurr.SampleLevel(sLinear, clamp(uv + float2(cx, cy) * inv_out, 0.0, 1.0), 0).rgb;
-            c_min = min(c_min, s);
-            c_max = max(c_max, s);
-        }
+    for (int j = 0; j < 4; ++j) {
+        float3 s = tCurr.SampleLevel(sLinear, clamp(uv + kBox[j] * inv_out, 0.0, 1.0), 0).rgb;
+        c_min = min(c_min, s);
+        c_max = max(c_max, s);
     }
     float3 margin = max((c_max - c_min) * 0.25, float3(0.04, 0.04, 0.04));
     float3 clamped_prev = clamp(c_prev.rgb, c_min - margin, c_max + margin);

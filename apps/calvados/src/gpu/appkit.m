@@ -14,6 +14,9 @@ static void (*close_callback)(void);
 @end
 @implementation CalvadosWindowDelegate
 - (void)windowWillClose:(NSNotification *)note {
+    (void)note;
+    extern void calvados_input_force_unlock(void);
+    calvados_input_force_unlock();
     if (close_callback) close_callback();
 }
 @end
@@ -23,13 +26,16 @@ static CalvadosWindowDelegate *delegate;
 // Input (`host/gameinput.rs`): the keys held in the title's window, by macOS key code, and
 // the mouse. Written on the main thread by an event monitor, read by the input poll thread.
 static _Atomic uint8_t held_keys[128];
-static _Atomic int window_key; // the title's window is the key window
+static _Atomic int window_key;      // the title's window is the key window
+static _Atomic int app_active = 1;  // NSApp is active
 static _Atomic uint32_t mouse_buttons;
 static _Atomic int64_t mouse_dx16, mouse_dy16; // 1/16 pt fixed-point deltas for smooth high-DPI aiming
 static _Atomic int32_t mouse_wheel;            // Windows WM_MOUSEWHEEL units (120 per notch)
 static _Atomic uint32_t cursor_norm_x_bits = 0x3f000000u; // 0.5f
 static _Atomic uint32_t cursor_norm_y_bits = 0x3f000000u; // 0.5f
-static _Atomic int cursor_locked;              // 1 while cursor is hidden & dissociated for 1:1 mouse look
+static _Atomic int cursor_locked;   // 1 when game wants cursor capture for 1:1 mouse look
+static _Atomic int cursor_engaged;  // 1 only after clicking inside the game canvas (released on resign/Cmd/F6/Esc)
+static _Atomic int cursor_actually_locked; // 1 while CGAssociateMouse(false) + NSCursor hide is active
 static NSWindow *title_window;
 void calvados_overlay_attach(NSWindow *window);
 void calvados_overlay_toggle(void);
@@ -38,9 +44,12 @@ void calvados_overlay_toggle_compact(void);
 
 static void apply_cursor_lock_on_main(int want) {
     static int currently_locked = 0;
-    int lock = (want != 0 && window_key != 0) ? 1 : 0;
+    BOOL active = [NSApp isActive] && title_window && [title_window isKeyWindow] && [title_window isVisible] &&
+                  !title_window.miniaturized;
+    int lock = (want != 0 && active && atomic_load(&cursor_engaged) != 0) ? 1 : 0;
     if (lock == currently_locked) return;
     currently_locked = lock;
+    atomic_store(&cursor_actually_locked, lock);
     if (lock) {
         CGAssociateMouseAndMouseCursorPosition(false);
         [NSCursor hide];
@@ -50,12 +59,25 @@ static void apply_cursor_lock_on_main(int want) {
     }
 }
 
+void calvados_input_force_unlock(void) {
+    atomic_store(&cursor_engaged, 0);
+    atomic_store(&cursor_locked, 0);
+    if ([NSThread isMainThread]) {
+        apply_cursor_lock_on_main(0);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            apply_cursor_lock_on_main(0);
+        });
+    }
+}
+
 static void clear_input(void) {
     for (int i = 0; i < 128; i++) held_keys[i] = 0;
     mouse_buttons = 0;
     atomic_store(&mouse_dx16, 0);
     atomic_store(&mouse_dy16, 0);
     atomic_store(&mouse_wheel, 0);
+    atomic_store(&cursor_engaged, 0);
     apply_cursor_lock_on_main(0);
 }
 
@@ -87,9 +109,22 @@ static void input_monitor(void) {
         switch (e.type) {
         case NSEventTypeKeyDown:
         case NSEventTypeKeyUp:
-            // Command shortcuts stay the application's; the rest are the title's (and do
-            // not beep: no view takes them).
-            if (e.modifierFlags & NSEventModifierFlagCommand) return e;
+            // Command shortcuts stay the application's (and immediately release cursor lock
+            // so Cmd+Tab / Cmd+H / Cmd+Q / Cmd+W never leave the pointer trapped).
+            if (e.modifierFlags & NSEventModifierFlagCommand) {
+                if (e.type == NSEventTypeKeyDown) {
+                    atomic_store(&cursor_engaged, 0);
+                    apply_cursor_lock_on_main(0);
+                }
+                return e;
+            }
+            // F6 (0x61) or Escape (0x35) immediately frees the cursor on the main thread too.
+            if (e.type == NSEventTypeKeyDown && !e.isARepeat && (e.keyCode == 0x61 || e.keyCode == 0x35)) {
+                if (e.keyCode == 0x35 || atomic_load(&cursor_actually_locked) != 0) {
+                    atomic_store(&cursor_engaged, 0);
+                    apply_cursor_lock_on_main(0);
+                }
+            }
             // The performance overlay's shortcuts (overlay.m), not the title's: F12 or ⌃⌥O
             // shows or hides it, ⇧F12 or ⌃⌥P moves it, ⌥F12 or ⌃⌥M switches compact and full.
             {
@@ -114,8 +149,29 @@ static void input_monitor(void) {
         case NSEventTypeFlagsChanged:
             if (e.keyCode < 128 && modifier_bit(e.keyCode))
                 held_keys[e.keyCode] = (e.modifierFlags & modifier_bit(e.keyCode)) != 0;
+            // Pressing Command (left 0x37 or right 0x36) immediately releases cursor lock so
+            // Cmd+Tab / Mission Control never get trapped.
+            if ((e.keyCode == 0x37 || e.keyCode == 0x36) && (e.modifierFlags & NSEventModifierFlagCommand)) {
+                atomic_store(&cursor_engaged, 0);
+                apply_cursor_lock_on_main(0);
+            }
             return e;
-        case NSEventTypeLeftMouseDown: mouse_buttons |= 1; return e;
+        case NSEventTypeLeftMouseDown:
+            // Click-to-capture inside the game content rect only (never when clicking the
+            // title bar or window buttons).
+            if (title_window.contentView && [NSApp isActive] && [title_window isKeyWindow]) {
+                NSPoint pt = [title_window.contentView convertPoint:e.locationInWindow fromView:nil];
+                if (NSPointInRect(pt, title_window.contentView.bounds)) {
+                    if (atomic_load(&cursor_locked) != 0 && atomic_load(&cursor_engaged) == 0) {
+                        atomic_store(&cursor_engaged, 1);
+                        apply_cursor_lock_on_main(1);
+                    }
+                    mouse_buttons |= 1;
+                }
+            } else {
+                mouse_buttons |= 1;
+            }
+            return e;
         case NSEventTypeLeftMouseUp: mouse_buttons &= ~1u; return e;
         case NSEventTypeRightMouseDown: mouse_buttons |= 2; return e;
         case NSEventTypeRightMouseUp: mouse_buttons &= ~2u; return e;
@@ -169,7 +225,7 @@ static void input_monitor(void) {
                                                   usingBlock:^(NSNotification *n) {
         if (n.object == title_window) {
             window_key = 1;
-            apply_cursor_lock_on_main(atomic_load(&cursor_locked));
+            // Do NOT auto-lock cursor on focus gain; wait for a click inside the canvas.
         }
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
@@ -177,6 +233,44 @@ static void input_monitor(void) {
                                                        queue:nil
                                                   usingBlock:^(NSNotification *n) {
         if (n.object == title_window) { window_key = 0; clear_input(); }
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillMiniaturizeNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        if (n.object == title_window) { window_key = 0; clear_input(); }
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)n;
+        app_active = 1;
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidResignActiveNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)n;
+        app_active = 0;
+        window_key = 0;
+        clear_input();
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillHideNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)n;
+        app_active = 0;
+        window_key = 0;
+        clear_input();
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *n) {
+        (void)n;
+        calvados_input_force_unlock();
     }];
     // Asks GameController to start finding pads.
     (void)[GCController controllers];
@@ -186,7 +280,7 @@ static void input_monitor(void) {
 // mouse buttons (bit 0 left, 1 right, 2 middle, 3 Mouse4, 4 Mouse5) and movement since the
 // last call (1/16-point units, y down). 0 (and nothing held) while the window is not key.
 int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx16, int64_t *dy16) {
-    int key = window_key;
+    int key = (window_key != 0 && app_active != 0) ? 1 : 0;
     for (int i = 0; i < 128; i++) held[i] = key ? held_keys[i] : 0;
     *buttons = key ? mouse_buttons : 0;
     *dx16 = atomic_exchange(&mouse_dx16, 0);
@@ -198,7 +292,7 @@ int calvados_input_keys(uint8_t held[128], uint32_t *buttons, int64_t *dx16, int
 // Any thread: drains pending scroll-wheel delta (Windows 120-per-notch units) and returns
 // the last normalized cursor position inside the title window (0..1, top-left origin).
 void calvados_input_mouse_extra(int32_t *wheel, float *norm_x, float *norm_y) {
-    int key = window_key;
+    int key = (window_key != 0 && app_active != 0) ? 1 : 0;
     int32_t w = atomic_exchange(&mouse_wheel, 0);
     if (wheel) *wheel = key ? w : 0;
     uint32_t bx = atomic_load(&cursor_norm_x_bits);
@@ -208,13 +302,22 @@ void calvados_input_mouse_extra(int32_t *wheel, float *norm_x, float *norm_y) {
 }
 
 // Any thread: locks/hides the cursor for 1:1 mouse look (`locked != 0`), or unlocks/shows it.
+// Only engages when the user has clicked inside the game canvas while the window is active.
 void calvados_input_set_cursor_locked(int locked) {
     int want = locked ? 1 : 0;
     int prev = atomic_exchange(&cursor_locked, want);
-    if (prev == want) return;
+    if (!want) {
+        atomic_store(&cursor_engaged, 0);
+    }
+    if (prev == want && want != 0) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         apply_cursor_lock_on_main(want);
     });
+}
+
+// Any thread: 1 while the cursor is genuinely captured inside the active title window.
+int calvados_input_is_cursor_locked(void) {
+    return (window_key != 0 && app_active != 0 && atomic_load(&cursor_actually_locked) != 0) ? 1 : 0;
 }
 
 // Any thread: 1 if any connected GameController is a PlayStation DualSense / DualShock.
