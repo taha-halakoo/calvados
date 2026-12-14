@@ -7,7 +7,7 @@ Last updated: 2026-12-14 (12:20), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini 4 Neon) | Fix `XMemAllocatePhysicalPages` read-only `alias_page_table` & 16 KiB `HUD_MEM` split + build real-time `F10` Control Center settings overlay & Mods Manager | `apps/calvados/src/patch.rs`, `hooks/memory.rs`, `hooks/ultrawide.rs`, `crates/larp-ultrawide/`, `apps/calvados/src/settings.rs`, `mods.rs`, `gpu/settings_ui.{rs,m}`, `gpu/appkit.m`, `host/`, `crates/larp-gpu/` | 2026-12-14 |
 
 ## Where GTA VI stands
 

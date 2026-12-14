@@ -36,6 +36,13 @@ If it is not written down and pushed, the other agents do not know it happened.
   (`CALVADOS_FULLSCREEN=1` only on request).
 - **Fix real causes; never hide a problem** (no silencing warnings or skipping work to
   make numbers look good), and say plainly what is not fixed or not verified.
+- **IMPORTANT — Every new feature or setting MUST be wired into the Control Center overlay (`F10`)**:
+  Whenever you add a new subsystem, toggle, graphic/shader/RT/audio/input/display/performance
+  option, environment variable, or mod hook to Calvados, you MUST connect a direct, real-time
+  (or clearly marked restart-required) control for it in the Control Center overlay
+  (`apps/calvados/src/settings.rs` + `apps/calvados/src/gpu/settings_ui.rs` / `settings_ui.m`),
+  persisted in `~/Games/calvados/settings.ini`. Do not leave new capabilities hidden behind
+  env vars only.
 - Don't waste the user's runs: add the logging a run needs *before* asking for it, and
   read `~/Games/calvados/last-run.log` yourself instead of asking for pastes.
 - Commit and push every step; Claude's commits end with its Co-Authored-By line.
