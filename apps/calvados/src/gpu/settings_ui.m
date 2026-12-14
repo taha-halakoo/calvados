@@ -1007,7 +1007,7 @@ static CalvadosControlCenter *g_cc = nil;
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 240));
         CGFloat cy = 12;
-        cy = [self addToggleRow:c1 y:cy title:@"Live Hardware Ray Queries (Uncheck to bypass with empty TLAS)" on:_cfg.rt_live_trace tag:TAG_RT_LIVE live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Live Hardware Ray Queries (Required for GTA VI lighting — off = black interiors)" on:_cfg.rt_live_trace tag:TAG_RT_LIVE live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Build RT Acceleration Structures at Startup (CALVADOS_RT)" on:_cfg.rt_bvh_startup tag:TAG_RT_BVH live:NO];
         cy = [self addToggleRow:c1 y:cy title:@"Mesh Fallback Render-Pass Batching (LARP_MESH_BATCH)" on:_cfg.mesh_batch tag:TAG_MESH_BATCH live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Async Compute Queue (LARP_ASYNC_COMPUTE)" on:_cfg.async_compute tag:TAG_ASYNC_COMPUTE live:NO];

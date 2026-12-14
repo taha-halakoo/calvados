@@ -1388,14 +1388,14 @@ Out main(uint vid : SV_VertexID) {
         Ok(format!("ok (val={got:#010x})"))
     })();
 
-    // Probe 8: Multi-list monotonic meshfallback::alloc_slice disjointness + 16-byte indirect_slot alignment.
+    // Probe 8: Shared meshfallback::ring_buffer alignment/size + 16-byte indirect_slot alignment.
     let mesh_ring_multilist = (|| -> Result<String, String> {
         let l1 = host.new_list().map_err(|e| format!("l1: {e}"))?;
         let l2 = host.new_list().map_err(|e| format!("l2: {e}"))?;
-        let (va1, _, w1) = meshfallback::alloc_slice(&l1, 64 << 10).ok_or("alloc1 failed")?;
-        let (va2, _, w2) = meshfallback::alloc_slice(&l2, 64 << 10).ok_or("alloc2 failed")?;
-        if va1 == va2 || va2 < va1 + (64 << 10) {
-            return Err(format!("overlapping slices: va1={va1:#x} va2={va2:#x}"));
+        let (va1, _, sz1) = meshfallback::ring_buffer(&l1, 64 << 10).ok_or("ring1 failed")?;
+        let (va2, _, sz2) = meshfallback::ring_buffer(&l2, 64 << 10).ok_or("ring2 failed")?;
+        if va1 != va2 || sz1 != sz2 || sz1 < (512 << 20) || va1 % 256 != 0 {
+            return Err(format!("unexpected ring: va=({va1:#x},{va2:#x}) sz=({sz1},{sz2})"));
         }
         let (_, a1) = l1.indirect_slot(28).ok_or("slot1 failed")?;
         let (_, a2) = l1.indirect_slot(28).ok_or("slot2 failed")?;
@@ -1404,7 +1404,7 @@ Out main(uint vid : SV_VertexID) {
         }
         l1.close();
         l2.close();
-        Ok(format!("ok (disjoint delta={} KiB w=({w1},{w2}) indirect=({a1},{a2}))", (va2 - va1) >> 10))
+        Ok(format!("ok (ring={} MiB aligned=true indirect=({a1},{a2}))", sz1 >> 20))
     })();
 
     // Probe 9: Batched indirect mesh-fallback clamps (prepare_mesh_fallback_args + flush_mesh_fallback_clamps)

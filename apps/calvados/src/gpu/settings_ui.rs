@@ -244,15 +244,15 @@ pub extern "C" fn calvados_settings_reset_defaults() {
 pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
     settings::update_and_apply(|s| match preset {
         0 => {
-            // Competitive / Max FPS
+            // Competitive / Max FPS (keeps Live RT ON so GTA VI's RTGI interiors stay lit)
             s.vsync = false;
             s.max_drawables = 2;
             s.upscaler = 1;
-            s.render_scale = 0.38;
-            s.sharpen_strength = 0.45;
+            s.render_scale = 0.45;
+            s.sharpen_strength = 0.35;
             s.sharpen_mode = 0;
             s.frame_gen = 0;
-            s.rt_live_trace = false;
+            s.rt_live_trace = true;
             s.mesh_batch = true;
             s.texture_mip_drop = 1;
         }

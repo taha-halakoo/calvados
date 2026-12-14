@@ -180,12 +180,20 @@ fn batch_ring_floor() -> u64 {
     512u64 << 20
 }
 
-pub(crate) fn alloc_slice(list: &HostList, min_bytes: u64) -> Option<(u64, ID3D12Resource, bool)> {
-    static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64, u64)>> = Mutex::new(None);
+/// Returns the shared mesh-fallback ring output buffer `(base_gpu_va, buffer, size_bytes)`
+/// of at least `min_bytes` (kept alive by `list`).
+///
+/// Each `draw::State` maintains its own per-list offset and synchronization flag
+/// (`mesh_ring_off` / `mesh_ring_synced`), emitting a resource-scoped UAV barrier on this
+/// buffer before its first compute write in a command list and on local wrap. This avoids
+/// cross-thread cursor races when parallel `larp-list-*` workers translate command lists
+/// out of GPU execution order.
+pub(crate) fn ring_buffer(list: &HostList, min_bytes: u64) -> Option<(u64, ID3D12Resource, u64)> {
+    static BUFFER: Mutex<Option<(ID3D12Resource, u64, u64)>> = Mutex::new(None);
     let aligned = min_bytes.max(256).next_multiple_of(256);
     let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
     let floor = if batch_enabled() { batch_ring_floor() } else { 64u64 << 20 };
-    if held.as_ref().is_none_or(|&(_, _, size, _)| size < aligned) {
+    if held.as_ref().is_none_or(|&(_, _, size)| size < aligned) {
         if aligned > MOST {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(bytes = aligned, "mesh fallback: a dispatch over 2 GiB of outputs is dropped"));
@@ -227,21 +235,13 @@ pub(crate) fn alloc_slice(list: &HostList, min_bytes: u64) -> Option<(u64, ID3D1
         let va = unsafe { made.GetGPUVirtualAddress() };
         tracing::info!(mb = size >> 20, "mesh fallback: ring output buffer made");
         list.keep(&made);
-        let ret = (va, made.clone(), false);
-        *held = Some((made, va, size, aligned));
+        let ret = (va, made.clone(), size);
+        *held = Some((made, va, size));
         return Some(ret);
     }
-    let (b, va, size, cursor) = held.as_mut()?;
-    let (off, wrapped) = if *cursor + aligned <= *size {
-        let o = *cursor;
-        *cursor = o + aligned;
-        (o, false)
-    } else {
-        *cursor = aligned;
-        (0, true)
-    };
+    let (b, va, size) = held.as_ref()?;
     list.keep(b);
-    Some((*va + off, b.clone(), wrapped))
+    Some((*va, b.clone(), *size))
 }
 
 /// A UAV barrier scoped to `resource` when provided (avoiding full-GPU pipeline drains

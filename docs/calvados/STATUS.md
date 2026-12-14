@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (01:05), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (01:33), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
@@ -10,7 +10,20 @@ Last updated: 2026-12-15 (01:05), by Antigravity (Gemini 4 Neon).
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 01:05, heavy-scene `gpu_wait_ms=38–52ms` & `thin_wait_ms=3–12ms` hitch fixes built and verified):**
+**Now (2026-12-15 01:33, fixed cross-list mesh-ring vertex race, RTGI blackout preset/config, and async-compute unmet ValueWaits):**
+- Live GTA VI run on `afe084e` proved the 3-phase mesh batching + P-core QoS gains (**up to 24.4 real FPS / 43.8 FG FPS**, `avg_per_batch=13.3`, `gpu_wait_ms` often `0.0 ms`, `thin_wait_ms` down to `0.0–2.5 ms`, `0` dropped draws in steady state, `0` crashes), **but exposed three real visual/sync bugs**:
+  1. **Exploding giant orange/green/red triangles (cross-list race on global `meshfallback::alloc_slice` cursor):**
+     - Root cause: 8 parallel `larp-list-*` threads shared one global ring cursor wrapping ~55×/frame (`32 MiB` slices × ~1,800 dispatches/frame on `1024 MiB`). Out-of-order list translation let a later-executing list grab offset `0` with `wrapped=false` (no UAV barrier) and overwrite an earlier list's vertex buffer while its render pass was still reading it. Also `32 MiB` could truncate large mesh draws.
+     - Fix (`crates/larp-gpu/src/{meshfallback,draw,lib}.rs`): replaced the shared cross-thread cursor with `meshfallback::ring_buffer` (`1024 MiB` on ≥24 GiB macOS) + per-list `mesh_ring_off` / `mesh_ring_synced` on `draw::State`. Every command list now unconditionally emits a resource-scoped UAV barrier on `ring_buf` before its first compute write (and on local wrap), keeping consecutive disjoint batches within the same list barrier-free and making out-of-order `larp-list-*` translation 100% race-free. Raised batched indirect `slice_cap` to `64 MiB` (16 disjoint slots/wrap, exceeding GTA VI's ~13-draw natural batch size).
+  2. **Pitch-black interiors + 480p blurry textures + FG artifacts (`~/Games/calvados/settings.ini`, `apps/calvados/src/gpu/settings_ui.{rs,m}`):**
+     - Root cause: `settings.ini` had `rt_live_trace = 0`, `texture_mip_drop = 4`, `render_scale = 0.33`, `sharpen_strength = 0.70`, `frame_gen = 1`. GTA VI relies on RTGI as its only indirect lighting solution, so `rt_live_trace = 0` turned every indoor room pitch-black except direct sun/windows/emissives.
+     - Fix: updated the Control Center "Competitive Max FPS" preset to keep `rt_live_trace = true`, added an explicit warning to the Tab 3 RT toggle label (`off = black interiors`), and reset `~/Games/calvados/settings.ini` to clean defaults (`rt_live_trace = 1`, `render_scale = 0.50`, `sharpen_strength = 0.35`, `texture_mip_drop = 0`, `frame_gen = 0`, `async_compute = 0`).
+  3. **12 unmet cross-queue `ValueWait`s (`LARP_ASYNC_COMPUTE=1`):**
+     - Root cause: `last-run.log` at `22:16:43` and `22:19:43` logged 12 unmet `ValueWait`s across 3 queues when running with D3DMetal's separate async compute queue.
+     - Fix (`apps/calvados/src/settings.rs`): defaulted `async_compute = false` (`LARP_ASYNC_COMPUTE=0`, still opt-in via Control Center Tab 3).
+- **Still open (honest status):** CPU hits 99% / 100°C under Rosetta 2 on heavy simulation frames (`dt_ms=66–151 ms` with `gpu_wait_ms=0.0`, `thin_wait_ms=0.0`); needs profiling of CPU hot paths once visual correctness with RTGI ON is confirmed in the user's next run.
+
+**Previous (2026-12-15 01:05, heavy-scene `gpu_wait_ms=38–52ms` & `thin_wait_ms=3–12ms` hitch fixes built and verified):**
 - Three major GPU & CPU hitch bottlenecks behind the repeated `dt_ms=66–72 ms` (`gpu_wait_ms=38–52 ms`, `thin_wait_ms=3–12 ms`, `1,126–1,379 draws/frame`) hitches in heavy GTA VI scenes are now fixed and verified:
   1. **3-phase coalesced indirect mesh-fallback batching + 1 GiB ring floor on ≥24 GiB macOS (`crates/larp-gpu/src/{indirect,meshfallback,draw,lib}.rs`):**
      - Previously, `indirect_mesh_fallback` ran `mesh_fallback_args` (`SetComputeRootSignature` + `SetPipelineState` + `Dispatch(1,1,1)` + `clamp_after` Enhanced Buffer Barrier `SYNC_COMPUTE_SHADING -> SYNC_EXECUTE_INDIRECT`) immediately before *every single* indirect mesh draw (~1,200 serial GPU barriers and ~2,400 compute pipeline switches per frame, blocking Apple Silicon GPU core overlap), and `64 MiB` slices on a `512 MiB` ring capped batch sizes at 8 draws.

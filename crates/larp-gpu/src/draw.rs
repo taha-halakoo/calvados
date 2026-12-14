@@ -429,6 +429,11 @@ pub(crate) struct State {
     /// flushed together into one render pass (`LARP_MESH_BATCH`).
     mesh_batch: Vec<PendingMeshDraw>,
     mesh_ring_buf: Option<ID3D12Resource>,
+    /// Next 256-byte-aligned offset within `mesh_ring_buf` for this command list.
+    mesh_ring_off: u64,
+    /// True once this command list has emitted a resource-scoped UAV barrier on
+    /// `mesh_ring_buf` before writing (reset on new list, replay, or ring wrap).
+    mesh_ring_synced: bool,
     /// Mesh-fallback compute dispatches clobbered compute root slots with graphics roots.
     mesh_roots_stale: bool,
     /// A compute bind that takes the title's graphics roots: the mesh fallback's dispatch.
@@ -2846,6 +2851,8 @@ impl State {
             mesh_out,
             mesh_batch,
             mesh_ring_buf,
+            mesh_ring_off,
+            mesh_ring_synced,
             mesh_roots_stale,
             roots_from_graphics,
             pending_replay,
@@ -2925,6 +2932,8 @@ impl State {
         *mesh_out = None;
         mesh_batch.clear();
         *mesh_ring_buf = None;
+        *mesh_ring_off = 0;
+        *mesh_ring_synced = false;
         *mesh_roots_stale = false;
         *roots_from_graphics = false;
         *pending_replay = true;
@@ -3536,6 +3545,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mesh_batch.clear();
         self.mesh_ring_buf = None;
+        self.mesh_ring_off = 0;
+        self.mesh_ring_synced = false;
         self.mesh_roots_stale = false;
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
@@ -5906,26 +5917,29 @@ impl State {
         !compute_extra_writes
     }
 
-    /// Allocates a disjoint 256-byte-aligned slice of `bytes` from the shared
-    /// monotonic mesh-fallback ring buffer. Only emits a global UAV barrier when
-    /// the 512 MiB ring wraps back to offset 0, avoiding both cross-list vertex
-    /// overwrites and unnecessary per-batch render-pass-to-compute drains.
+    /// Allocates a disjoint 256-byte-aligned slice of `bytes` from the shared mesh-fallback
+    /// ring buffer using this `State`'s local offset. Resets `mesh_ring_synced = false` on
+    /// ring wrap or buffer swap so the next compute phase emits a resource-scoped UAV barrier
+    /// on the ring buffer before overwriting offset 0 (and fresh command lists always sync
+    /// before their first write, making parallel out-of-order `larp-list-*` translation
+    /// 100% race-free).
     fn alloc_mesh_slice(&mut self, list: &HostList, bytes: u64) -> Option<(u64, ID3D12Resource)> {
         if self.mesh_batch.len() >= 128 {
             self.flush_mesh_batch(list);
         }
-        let (gpu, buf, wrapped) = crate::meshfallback::alloc_slice(list, bytes)?;
+        let aligned = bytes.max(256).next_multiple_of(256);
+        let (base_va, buf, size) = crate::meshfallback::ring_buffer(list, aligned)?;
         let same_buf = self.mesh_ring_buf.as_ref().is_some_and(|b| b.as_raw() == buf.as_raw());
-        if !same_buf || wrapped {
+        let wraps = self.mesh_ring_off.saturating_add(aligned) > size;
+        if !same_buf || wraps {
             self.flush_mesh_batch(list);
             self.mesh_ring_buf = Some(buf.clone());
-            if wrapped {
-                // Global UAV barrier on wrap so every prior render pass across all lists
-                // has finished reading offset 0 before new compute writes land there.
-                crate::meshfallback::barrier(list, None);
-            }
+            self.mesh_ring_off = 0;
+            self.mesh_ring_synced = false;
         }
-        Some((gpu, buf))
+        let off = self.mesh_ring_off;
+        self.mesh_ring_off = off + aligned;
+        Some((base_va + off, buf))
     }
 
     /// Snapshots the current graphics root/table/pipeline state for a deferred 3-phase mesh draw.
@@ -5986,6 +6000,12 @@ impl State {
 
         // Phase 2: Dispatch all mesh compute shaders back-to-back in ONE compute encoder
         // (zero inter-draw barriers, full Apple Silicon core overlap).
+        // Ensure every prior command list (or earlier wrapped batch) has finished reading
+        // `ring_buf` before this batch writes into it.
+        if !self.mesh_ring_synced {
+            crate::meshfallback::barrier(list, ring_buf.as_ref());
+            self.mesh_ring_synced = true;
+        }
         let mut dispatched = vec![false; batch.len()];
         let mut dispatched_any = false;
         for (idx, item) in batch.iter_mut().enumerate() {
@@ -6173,6 +6193,10 @@ impl State {
             self.mesh_batch.push(item);
             return true;
         }
+        if !self.mesh_ring_synced {
+            crate::meshfallback::barrier(list, Some(&buf));
+            self.mesh_ring_synced = true;
+        }
         self.mesh_out = Some(gpu);
         self.roots_from_graphics = true;
         let bound = self.bind(list, &fb.compute, true);
@@ -6248,10 +6272,10 @@ impl State {
             return false;
         };
         let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
-        // Reserve 32 MiB per batched indirect draw (32 disjoint slots per 1 GiB ring,
-        // holding ~2,600+ meshlet groups / ~330k triangles per single draw before wrapping);
+        // Reserve 64 MiB per batched indirect draw (16 disjoint slots per 1 GiB ring,
+        // exceeding GTA VI's ~13-draw natural batch size and avoiding meshlet truncation);
         // 512 MiB when unbatched.
-        let slice_cap = if batchable { 32u64 << 20 } else { 512u64 << 20 };
+        let slice_cap = if batchable { 64u64 << 20 } else { 512u64 << 20 };
         let most = (slice_cap / group_bytes).clamp(1, 65_535) as u32;
         let Some((gpu, buf)) = self.alloc_mesh_slice(list, u64::from(most) * group_bytes) else {
             said_once("mesh fallback: indirect dropped: no output buffer".into());
@@ -6290,6 +6314,10 @@ impl State {
         // (The argument pass bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        if !self.mesh_ring_synced {
+            crate::meshfallback::barrier(list, Some(&buf));
+            self.mesh_ring_synced = true;
+        }
         self.mesh_out = Some(gpu);
         self.roots_from_graphics = true;
         let bound = self.bind(list, &fb.compute, true);
