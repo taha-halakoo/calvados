@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (01:33), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix 2M-view-heap mismatch in all 97 replacement shaders (root cause of black opaque surfaces / dead RTGI & shadows on macOS) + add M6 probes & RT health log | `scripts/calvados-shader-replace.sh`, `apps/calvados/spikes/dxc_compile.c`, `crates/larp-gpu/src/{shader_replace,rt,lib}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
