@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (15:10), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix macOS mesh-compute `SV_Position` strict-FP invariance (black character triangles), audit mesh fallback & safe graphics defaults (sunlight checkerboard / `PROLOGUE` seam), inspect bank streaming & verify on M6 | `crates/larp-shader/src/emit/`, `crates/larp-gpu/src/lib.rs`, `apps/calvados/src/{settings.rs,hooks/game_settings.rs,gpu/settings_ui.{rs,m}}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
