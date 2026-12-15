@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (18:56), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix 2/3×2/3 top-left UI shrinking (`hud_mode=2` / `hud_mode=1` mismatch), Series S `SETTINGS_APPLY` CNF false-positive in `pause_map`, and AppKit/HUD/mouse rect sync across resize/fullscreen/scaling modes | `crates/larp-ultrawide/src/{lib,options,patches}.rs`, `apps/calvados/src/{hooks/ultrawide.rs,settings.rs,gpu/{appkit.m,overlay.m,settings_ui.{rs,m}}}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
