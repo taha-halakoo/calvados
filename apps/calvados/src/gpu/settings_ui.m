@@ -705,8 +705,8 @@ static CalvadosControlCenter *g_cc = nil;
         [self commitConfigWithNote:_cfg.max_drawables == 2 ? @"Max Drawables = 2 (lowest latency, live)" : @"Max Drawables = 3 (triple-buffered, live)"];
         break;
     case TAG_HUD_MODE:
-        _cfg.hud_mode = (uint32_t)idx;
-        [self commitConfigWithNote:@"Ultrawide HUD scaling mode updated (live)"];
+        _cfg.hud_mode = (idx == 1) ? 1 : 0;
+        [self commitConfigWithNote:_cfg.hud_mode == 0 ? @"Ultrawide UI: Scaled 4K Proportions (applies on next launch)" : @"Ultrawide UI: Native 1:1 Unscaled (applies on next launch)"];
         break;
     case TAG_RESOLUTION:
         if (idx >= 0 && idx < kResCount) {
@@ -1154,7 +1154,7 @@ static CalvadosControlCenter *g_cc = nil;
         cy = [self addPopupRow:c1 y:cy title:@"Swapchain Drawables" items:@[@"2 — Double-Buffered (Lowest Latency)", @"3 — Triple-Buffered (Smoother Pacing)"] sel:(_cfg.max_drawables == 3 ? 1 : 0) tag:TAG_MAX_DRAWABLES live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Fullscreen Window" on:_cfg.fullscreen tag:TAG_FULLSCREEN live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"HDR Output (High Dynamic Range)" on:_cfg.hdr tag:TAG_HDR live:YES];
-        [self addPopupRow:c1 y:cy title:@"Ultrawide HUD Layout Mode" items:@[@"Scaled (4K Proportions)", @"Native Screen Size", @"HUD / Minimap Only"] sel:_cfg.hud_mode tag:TAG_HUD_MODE live:YES];
+        [self addPopupRow:c1 y:cy title:@"Ultrawide UI Layout Mode" items:@[@"Scaled (4K Proportions — Recommended)", @"Native (1:1 Unscaled — Full Width)"] sel:(_cfg.hud_mode == 1 ? 1 : 0) tag:TAG_HUD_MODE live:NO];
         [doc addSubview:c1];
         y += 264;
 

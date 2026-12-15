@@ -28,7 +28,7 @@ pub struct Settings {
     pub hdr: bool,                // HDR output (live)
     pub fov_scale: f64,           // 0.5..=2.0 (restart)
     pub hud_scale: f64,           // 0.8..=2.0 (restart)
-    pub hud_mode: u8,             // 0=Scaled 4K, 1=Native, 2=HUD-only (live)
+    pub hud_mode: u8,             // 0=Scaled 4K (recommended), 1=Native 1:1 unscaled (restart)
 
     // ---- Upscaler & Frame Generation ----
     pub upscaler: u32,            // 1=MetalFX Temporal, 0=Game TAA2 (live)
@@ -242,7 +242,9 @@ impl Settings {
                 "hdr" => if let Some(b) = parse_bool(val) { s.hdr = b; },
                 "fov_scale" => if let Ok(f) = val.parse::<f64>() { s.fov_scale = f.clamp(0.5, 2.0); },
                 "hud_scale" => if let Ok(f) = val.parse::<f64>() { s.hud_scale = f.clamp(0.8, 2.0); },
-                "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = n.min(2); },
+                // Migrate retired `hud_mode = 2` ("HUD-only" debug switch that shrank non-HUD menus
+                // to the top-left 2/3x2/3 corner) cleanly back to `0` (Scaled 4K Proportions).
+                "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = if n == 1 { 1 } else { 0 }; },
 
                 "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = if n == 0 { 0 } else { 1 }; },
                 "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.34, 1.0); },
@@ -810,7 +812,7 @@ mod tests {
             hdr: true,
             fov_scale: 1.15,
             hud_scale: 0.90,
-            hud_mode: 2,
+            hud_mode: 1,
             upscaler: 0,
             render_scale: 0.67,
             sharpen_strength: 0.55,
@@ -884,6 +886,8 @@ mod tests {
         assert!((parsed.fov_scale - orig.fov_scale).abs() < 1e-3);
         assert!((parsed.hud_scale - orig.hud_scale).abs() < 1e-3);
         assert_eq!(parsed.hud_mode, orig.hud_mode);
+        // Legacy broken `hud_mode = 2` (HUD-only debug switch) auto-migrates to `0` (Scaled 4K).
+        assert_eq!(Settings::parse_ini("hud_mode = 2\n").hud_mode, 0);
         assert_eq!(parsed.upscaler, orig.upscaler);
         assert!((parsed.render_scale - orig.render_scale).abs() < 1e-3);
         assert!((parsed.sharpen_strength - orig.sharpen_strength).abs() < 1e-3);

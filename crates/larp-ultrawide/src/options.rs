@@ -158,6 +158,9 @@ pub struct Options {
     /// block, the render-target heaps and the page pool itself (from that size, at stock-byte-checked sites), so
     /// those are left alone here; only the resolution, aspect and UI patches are made.
     pub hosted: bool,
+    /// Calvados: keep UI at native output size (`hud_k = None`) consistently across the Series S UI
+    /// plane, `menu_cave`, `hud_stubs`, and `pause_map` instead of flipping `+0x28` mid-run.
+    pub native_ui: bool,
 }
 
 /// `key = value` lines; `//`, `;` and `#` start a comment. Unknown keys are ignored.
@@ -276,7 +279,7 @@ fn parse(text: &str) -> Options {
             false
         }
     };
-    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
+    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false, native_ui: false }
 }
 
 #[cfg(test)]

@@ -32,6 +32,7 @@ typedef struct {
 } CalvadosFrames;
 extern void calvados_overlay_frames(CalvadosFrames *out);
 extern unsigned int calvados_overlay_history(float *out, unsigned int most);
+extern NSRect calvados_picture_rect(NSRect containerBounds);
 
 // ---- CPU ----
 
@@ -253,7 +254,6 @@ static struct {
 } S;
 
 static NSView *hud;
-static CAMetalLayer *picture;
 static int corner; // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
 static int mode;   // 0 horizontal bar (default), 1 minimal FPS pill, 2 detailed vertical HUD
 static unsigned ticks;
@@ -617,18 +617,20 @@ static void gather(BOOL system) {
 static void place(void) {
     NSView *parent = hud.superview;
     if (!parent) return;
-    NSRect b = parent.bounds, pic = b;
-    CGSize d = picture ? picture.drawableSize : CGSizeZero;
-    if (d.width > 0 && d.height > 0 && b.size.width > 0 && b.size.height > 0) {
-        CGFloat k = MIN(b.size.width / d.width, b.size.height / d.height);
-        pic.size = NSMakeSize(d.width * k, d.height * k);
-        pic.origin = NSMakePoint(NSMidX(b) - pic.size.width / 2, NSMidY(b) - pic.size.height / 2);
-    }
+    NSRect pic = calvados_picture_rect(parent.bounds);
     CGSize sz = hud_size_for_mode(mode, pic.size.width);
     CGFloat m = 10;
     CGFloat x = (corner & 1) ? NSMaxX(pic) - sz.width - m : NSMinX(pic) + m;
     CGFloat y = (corner & 2) ? NSMinY(pic) + m : NSMaxY(pic) - m - sz.height;
     hud.frame = NSMakeRect(x, y, sz.width, sz.height);
+}
+
+// Main thread: called immediately on window resize, fullscreen, display move, or scaling change.
+void calvados_overlay_relayout(void) {
+    if (hud) {
+        place();
+        [hud setNeedsDisplay:YES];
+    }
 }
 
 static void tick(void) {
@@ -646,8 +648,6 @@ void calvados_overlay_attach(NSWindow *window) {
     mode = (int)[d integerForKey:@"CalvadosOverlayMode"];
     if (mode < 0 || mode > 2) mode = 0;
     NSView *container = window.contentView;
-    for (NSView *v in container.subviews)
-        if ([v.layer isKindOfClass:[CAMetalLayer class]]) picture = (CAMetalLayer *)v.layer;
     CGSize sz = hud_size_for_mode(mode, container.bounds.size.width);
     hud = [[CalvadosHUD alloc] initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
     hud.wantsLayer = YES;

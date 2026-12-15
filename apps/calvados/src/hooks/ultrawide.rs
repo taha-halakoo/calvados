@@ -8,15 +8,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// `(w, h)` at `+0x20`, live switch byte at `+0x28`: `0`=scaled, `1`=native, `2`=HUD-only).
 static HUD_DATA_ADDR: AtomicUsize = AtomicUsize::new(0);
 
-/// Live-updates the ultrawide HUD scaling mode (`0` = scaled 4K-proportioned UI, `1` = native
-/// unscaled UI, `2` = HUD/minimap only) without restarting. Returns `true` if HUD stubs are active.
-pub fn set_live_hud_mode(mode: u8) -> bool {
+/// Keeps the VI-Ultrawide HUD stub switch byte (`+0x28`) locked at `0` (all UI sites consistent).
+/// Switching `+0x28` to `1` or `2` mid-run leaves the UI render target / Series S UI plane /
+/// `menu_cave` / `pause_map` at the scaled size (5160x2160) while Scaleform menus lay out at
+/// native size (3440x1440), shrinking menus to the top-left 2/3x2/3 corner. Instead, Native
+/// 1:1 UI (`hud_mode = 1`) is applied consistently at startup via `native_ui = true`.
+pub fn set_live_hud_mode(_mode: u8) -> bool {
     let base = HUD_DATA_ADDR.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `base` is our 16 KiB RW `HUD_DATA_SIZE` page; `+0x28` is the switch byte read by `hud_stubs`.
-    unsafe { ((base + 0x28) as *mut u8).write_volatile(mode.min(2)) };
+    // SAFETY: `base` is our 16 KiB RW `HUD_DATA_SIZE` page; `+0x28` stays 0 for consistent UI sizing.
+    unsafe { ((base + 0x28) as *mut u8).write_volatile(0) };
     true
 }
 
@@ -96,6 +99,8 @@ pub fn install(base: usize, image_size: usize) -> Result<Option<String>, String>
         unsafe { crate::patch::patch(base + rva, old, new) }.map_err(|e| e.to_string())
     };
 
+    let saved_hud_mode = crate::settings::snapshot().hud_mode;
+    let native_ui = saved_hud_mode == 1;
     let count = larp_ultrawide::apply_to_mapped_image(
         base,
         res,
@@ -103,17 +108,17 @@ pub fn install(base: usize, image_size: usize) -> Result<Option<String>, String>
         hud_scale,
         loading_fill,
         true,
+        native_ui,
         &read,
         &alloc_near,
         &write,
     )?;
-    // Apply persisted HUD layout mode immediately (init_early runs before ultrawide::install).
-    let saved_hud_mode = crate::settings::snapshot().hud_mode;
-    set_live_hud_mode(saved_hud_mode);
-    let ui = larp_ultrawide::ui_size(res);
+    set_live_hud_mode(0);
+    let ui = larp_ultrawide::ui_size_for(res, hud_scale, native_ui);
     let label = crate::gpu::aspect_label(res.0, res.1);
+    let mode_tag = if native_ui { "native-1:1" } else { "scaled-4k" };
     Ok(Some(format!(
-        "any-aspect {}x{} ({label}, UI {}x{}, hud_mode={saved_hud_mode}, {count} patches)",
+        "any-aspect {}x{} ({label}, UI {}x{}, hud={mode_tag}, {count} patches)",
         res.0, res.1, ui.0, ui.1
     )))
 }

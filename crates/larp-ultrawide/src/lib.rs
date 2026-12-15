@@ -95,6 +95,7 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(u32, u3
 /// Applies VI-Ultrawide's resolution, aspect-ratio, FOV, and HUD/menu scaling patches directly
 /// to a title image already mapped at `base` (used by Calvados on macOS, where `hosted = true`
 /// leaves WC heap, alias pool, and back-buffer budgets to `hooks::memory::capacities`).
+/// When `native_ui = true`, all UI targets/viewports stay at `res` (1:1 unscaled) consistently.
 pub fn apply_to_mapped_image(
     base: usize,
     res: (u32, u32),
@@ -102,6 +103,7 @@ pub fn apply_to_mapped_image(
     hud_scale: Option<f64>,
     loading_fill: bool,
     hosted: bool,
+    native_ui: bool,
     read: &dyn Fn(usize, usize) -> Option<Vec<u8>>,
     alloc_near: &dyn Fn(usize) -> Option<usize>,
     write: &dyn Fn(usize, &[u8], &[u8]) -> Result<(), String>,
@@ -112,6 +114,7 @@ pub fn apply_to_mapped_image(
         hud_scale,
         loading_fill,
         hosted,
+        native_ui,
         ..Default::default()
     };
     patches::apply_in_place(base, &o, read, alloc_near, write)
@@ -134,8 +137,15 @@ pub use patches::{HUD_DATA_SIZE, HUD_MEM};
 /// 3840x2400 at 16:10), which the Series S UI plane's target is sized to:
 /// VODKA's back-buffer budget for a [`start_at`] `hosted` run makes room for it.
 pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
+    ui_size_for(res, None, false)
+}
+
+/// Like [`ui_size`], respecting an optional `hud_scale` multiplier and `native_ui` toggle.
+pub fn ui_size_for(res: (u32, u32), hud_scale: Option<f64>, native_ui: bool) -> (u32, u32) {
     let o = options::Options {
         res: Some(res),
+        hud_scale,
+        native_ui,
         ..Default::default()
     };
     patches::ui_size(&o).unwrap_or(res)

@@ -91,7 +91,8 @@ pub fn capacities(hash: &str, base: usize) -> Result<String, String> {
     let is_series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
     if crate::gpu::needs_ultrawide_patches() || is_series_s {
         let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-        let (ui_w, ui_h) = larp_ultrawide::ui_size((out_w, out_h));
+        let native_ui = crate::settings::snapshot().hud_mode == 1;
+        let (ui_w, ui_h) = larp_ultrawide::ui_size_for((out_w, out_h), crate::gpu::hud_scale(), native_ui);
         let ui_plane = if (out_w, out_h) == (3840, 2160) && !is_series_s { 0 } else { 2 * surface(ui_w, ui_h) };
         if let Ok(budget) = u32::try_from((ui_plane + 2 * surface(out_w, out_h)).next_multiple_of(0x20_0000)) {
             let mut bb = 0;

@@ -5,7 +5,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
@@ -61,6 +61,29 @@ static CAMetalLayer *title_layer;
 static CGFloat g_output_aspect = 16.0 / 9.0;
 static _Atomic uint32_t g_scaling_mode = 0; // 0 = Aspect Fit (no stretch), 1 = Fill/Crop, 2 = Stretch
 static _Atomic uint32_t g_target_display = 0; // 0 = Main/Primary display, 1..N = 1-based display index
+void calvados_overlay_relayout(void);
+
+// Returns the visible picture rectangle inside `containerBounds` for the active scaling mode
+// and Metal drawable size. Shared by mouse normalization, click-to-capture, and overlay.m HUD.
+NSRect calvados_picture_rect(NSRect containerBounds) {
+    if (containerBounds.size.width <= 0.0 || containerBounds.size.height <= 0.0) {
+        return containerBounds;
+    }
+    uint32_t mode = atomic_load(&g_scaling_mode);
+    if (mode != 0 || !title_layer) {
+        return containerBounds;
+    }
+    CGSize d = title_layer.drawableSize;
+    if (d.width <= 0.0 || d.height <= 0.0) {
+        return containerBounds;
+    }
+    CGFloat k = MIN(containerBounds.size.width / d.width, containerBounds.size.height / d.height);
+    CGFloat pw = d.width * k;
+    CGFloat ph = d.height * k;
+    return NSMakeRect(NSMidX(containerBounds) - pw * 0.5,
+                      NSMidY(containerBounds) - ph * 0.5,
+                      pw, ph);
+}
 
 static void apply_layer_gravity_on_main(void) {
     if (!title_layer) return;
@@ -74,11 +97,25 @@ static void apply_layer_gravity_on_main(void) {
         grav = kCAGravityResize;
         place = NSViewLayerContentsPlacementScaleAxesIndependently;
     }
+    // Disable implicit Core Animation transitions so resizing, tiling, or fullscreen switches
+    // snap `title_view` and `title_layer` instantaneously with zero 250 ms drift.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (title_window && title_window.contentView && title_view) {
+        NSRect cb = title_window.contentView.bounds;
+        if (!NSEqualRects(title_view.frame, cb)) {
+            title_view.frame = cb;
+        }
+        title_layer.frame = title_view.bounds;
+        title_layer.contentsScale = title_window.backingScaleFactor;
+    }
     title_layer.contentsGravity = grav;
     title_layer.masksToBounds = YES;
     if (title_view) {
         title_view.layerContentsPlacement = place;
     }
+    [CATransaction commit];
+    calvados_overlay_relayout();
 }
 
 static NSScreen *screen_for_target_display(void) {
@@ -305,11 +342,12 @@ static void input_monitor(void) {
             }
             return e;
         case NSEventTypeLeftMouseDown:
-            // Click-to-capture inside the game content rect only (never when clicking the
-            // title bar or window buttons).
+            // Click-to-capture inside the displayed game picture rect only (never when clicking
+            // the title bar, window buttons, or Aspect Fit letterbox/pillarbox bars).
             if (title_window.contentView && [NSApp isActive] && [title_window isKeyWindow]) {
                 NSPoint pt = [title_window.contentView convertPoint:e.locationInWindow fromView:nil];
-                if (NSPointInRect(pt, title_window.contentView.bounds)) {
+                NSRect pic = calvados_picture_rect(title_window.contentView.bounds);
+                if (NSPointInRect(pt, pic)) {
                     if (atomic_load(&cursor_locked) != 0 && atomic_load(&cursor_engaged) == 0) {
                         atomic_store(&cursor_engaged, 1);
                         apply_cursor_lock_on_main(1);
@@ -349,11 +387,11 @@ static void input_monitor(void) {
             if (dx != 0) atomic_fetch_add(&mouse_dx16, dx);
             if (dy != 0) atomic_fetch_add(&mouse_dy16, dy);
             if (title_window.contentView) {
-                NSRect bounds = title_window.contentView.bounds;
-                if (bounds.size.width > 1.0 && bounds.size.height > 1.0) {
-                    NSPoint pt = e.locationInWindow;
-                    float nx = (float)(pt.x / bounds.size.width);
-                    float ny = (float)(1.0 - pt.y / bounds.size.height);
+                NSRect pic = calvados_picture_rect(title_window.contentView.bounds);
+                if (pic.size.width > 1.0 && pic.size.height > 1.0) {
+                    NSPoint pt = [title_window.contentView convertPoint:e.locationInWindow fromView:nil];
+                    float nx = (float)((pt.x - pic.origin.x) / pic.size.width);
+                    float ny = (float)(1.0 - (pt.y - pic.origin.y) / pic.size.height);
                     if (nx < 0.0f) nx = 0.0f; else if (nx > 1.0f) nx = 1.0f;
                     if (ny < 0.0f) ny = 0.0f; else if (ny > 1.0f) ny = 1.0f;
                     uint32_t bx, by;
@@ -674,9 +712,17 @@ void calvados_display_set_target(uint32_t target_index) {
         if (!scr) return;
         NSRect vis = scr.visibleFrame;
         NSRect fr = title_window.frame;
-        CGFloat x = vis.origin.x + (vis.size.width - fr.size.width) * 0.5;
-        CGFloat y = vis.origin.y + (vis.size.height - fr.size.height) * 0.5;
-        [title_window setFrameOrigin:NSMakePoint(x, y)];
+        // Clamp window dimensions when moving from a larger display to a smaller one so the
+        // title bar and resize edges stay completely reachable inside `visibleFrame`.
+        if (fr.size.width > vis.size.width || fr.size.height > vis.size.height) {
+            CGFloat aspect = (g_output_aspect > 0.1) ? g_output_aspect : (16.0 / 9.0);
+            CGFloat cw = vis.size.width * 0.85, ch = cw / aspect;
+            if (ch > vis.size.height * 0.85) { ch = vis.size.height * 0.85; cw = ch * aspect; }
+            fr = [title_window frameRectForContentRect:NSMakeRect(0, 0, cw, ch)];
+        }
+        fr.origin.x = vis.origin.x + (vis.size.width - fr.size.width) * 0.5;
+        fr.origin.y = vis.origin.y + (vis.size.height - fr.size.height) * 0.5;
+        [title_window setFrame:fr display:YES animate:NO];
         if (title_layer) title_layer.contentsScale = title_window.backingScaleFactor;
         apply_layer_gravity_on_main();
     });
@@ -855,14 +901,31 @@ void calvados_layer_configure(void *layer, unsigned long format, double width, d
     if (format) l.pixelFormat = format;
     if (width > 0 && height > 0) {
         l.drawableSize = CGSizeMake(width, height);
-        g_output_aspect = width / height;
+        CGFloat new_aspect = width / height;
         if (l == title_layer) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                apply_layer_gravity_on_main();
+                g_output_aspect = new_aspect;
                 if (title_window && (title_window.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
                     atomic_load(&g_scaling_mode) == 0) {
                     title_window.contentAspectRatio = NSMakeSize(g_output_aspect, 1.0);
+                    // If the window was opened at a different aspect than the swapchain's final
+                    // size, refit the content rect cleanly around its center inside visibleFrame.
+                    NSRect cb = title_window.contentView ? title_window.contentView.bounds : NSZeroRect;
+                    CGFloat cur_aspect = (cb.size.height > 1.0) ? (cb.size.width / cb.size.height) : g_output_aspect;
+                    if (fabs(cur_aspect - g_output_aspect) > 0.02 && cb.size.width > 100.0) {
+                        NSScreen *scr = title_window.screen ?: screen_for_target_display();
+                        NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1920, 1080);
+                        CGFloat cw = MIN(cb.size.width, vis.size.width * 0.85);
+                        CGFloat ch = cw / g_output_aspect;
+                        if (ch > vis.size.height * 0.85) { ch = vis.size.height * 0.85; cw = ch * g_output_aspect; }
+                        NSRect old_fr = title_window.frame;
+                        NSRect fr = [title_window frameRectForContentRect:NSMakeRect(0, 0, cw, ch)];
+                        fr.origin.x = MAX(vis.origin.x, MIN(NSMaxX(vis) - fr.size.width, NSMidX(old_fr) - fr.size.width * 0.5));
+                        fr.origin.y = MAX(vis.origin.y, MIN(NSMaxY(vis) - fr.size.height, NSMidY(old_fr) - fr.size.height * 0.5));
+                        [title_window setFrame:fr display:YES animate:NO];
+                    }
                 }
+                apply_layer_gravity_on_main();
             });
         }
     }
