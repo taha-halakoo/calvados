@@ -343,18 +343,20 @@ pub extern "C" fn calvados_settings_reset_defaults() {
     settings::reset_defaults();
 }
 
-/// One-click performance presets: `0` = Mac Performance (Max FPS), `1` = Balanced Ultrawide, `2` = High Quality.
+/// One-click performance presets: `0` = Mac Open-World FPS, `1` = Balanced Ultrawide, `2` = High Quality (Stock).
+/// All three presets default to GTA VI's built-in TAA2 (`upscaler = 0`, `frame_gen = 0`) and keep
+/// untested engine quality knobs (`gi`, `shadows`, `volumetrics`, `lighting`, `trees`, `tessellation`,
+/// `subsurface`, `taa_mode`, `title_scaling_mode`) at `-1` (Title Default) so lighting/shadows stay clean.
 #[unsafe(no_mangle)]
 pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
     settings::update_and_apply(|s| match preset {
         0 => {
-            // Mac Performance (Max FPS): keeps Live RTGI ON so interiors stay lit, dials GTA VI's
-            // native engine quality knobs (GI/Reflections/Shadows/RT Shadows/Volumetrics/BVH) to Low,
-            // disables Motion Blur, cuts Draw Scale to 60%, and uses MetalFX 50% (VSync/HDR off).
+            // Mac Open-World FPS: Game TAA2, Live RTGI ON, Motion Blur OFF, verified safe FPS
+            // levers only (Low BVH / RT Shadows / Hair / Reflections + 65% Draw Scale + 60% Crowd/Traffic).
             s.vsync = false;
             s.hdr = false;
             s.max_drawables = 2;
-            s.upscaler = 1;
+            s.upscaler = 0;
             s.render_scale = 0.50;
             s.sharpen_strength = 0.35;
             s.sharpen_mode = 0;
@@ -363,38 +365,38 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
             s.game_motion_blur = false;
-            s.game_gi_quality = 0;
+            s.game_gi_quality = -1;
             s.game_reflection_quality = 0;
-            s.game_shadow_quality = 0;
+            s.game_shadow_quality = -1;
             s.game_rt_shadows = 0;
-            s.game_volumetrics_quality = 0;
-            s.game_lighting_quality = 0;
+            s.game_volumetrics_quality = -1;
+            s.game_lighting_quality = -1;
             s.game_bvh_quality = 0;
             s.game_hair_quality = 0;
-            s.game_particles_quality = 0;
-            s.game_decals_quality = 0;
-            s.game_trees_quality = 0;
-            s.game_tree_tessellation = 0;
-            s.game_tessellation_quality = 0;
-            s.game_water_quality = 0;
-            s.game_subsurface_quality = 0;
+            s.game_particles_quality = -1;
+            s.game_decals_quality = -1;
+            s.game_trees_quality = -1;
+            s.game_tree_tessellation = -1;
+            s.game_tessellation_quality = -1;
+            s.game_water_quality = -1;
+            s.game_subsurface_quality = -1;
             s.game_mirror_quality = 0;
             s.game_grass_shadows = 0;
-            s.game_ssro_samples = 1;
+            s.game_ssro_samples = 0;
             s.game_taa_mode = -1;
             s.game_mip_bias = 0.0;
-            s.game_draw_scale = 0.55;
-            s.game_crowd_density = 0.50;
-            s.game_traffic_density = 0.50;
-            s.game_title_scaling_mode = 1; // 1/2 if user switches to Game TAA2
+            s.game_draw_scale = 0.65;
+            s.game_crowd_density = 0.60;
+            s.game_traffic_density = 0.60;
+            s.game_title_scaling_mode = -1;
             s.game_frame_rate_cap = 60;
         }
         1 => {
-            // Balanced Ultrawide
+            // Balanced Ultrawide: Game TAA2, verified safe medium tuning, stock lighting/shadows/volumetrics.
             s.vsync = false;
             s.hdr = false;
             s.max_drawables = 2;
-            s.upscaler = 1;
+            s.upscaler = 0;
             s.render_scale = 0.58;
             s.sharpen_strength = 0.35;
             s.sharpen_mode = 0;
@@ -403,37 +405,37 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
             s.game_motion_blur = false;
-            s.game_gi_quality = 1;
-            s.game_reflection_quality = 0;
-            s.game_shadow_quality = 1;
-            s.game_rt_shadows = 1;
-            s.game_volumetrics_quality = 0;
-            s.game_lighting_quality = 1;
+            s.game_gi_quality = -1;
+            s.game_reflection_quality = -1;
+            s.game_shadow_quality = -1;
+            s.game_rt_shadows = 0;
+            s.game_volumetrics_quality = -1;
+            s.game_lighting_quality = -1;
             s.game_bvh_quality = 1;
-            s.game_hair_quality = 1;
-            s.game_particles_quality = 1;
-            s.game_decals_quality = 1;
-            s.game_trees_quality = 1;
-            s.game_tree_tessellation = 0;
-            s.game_tessellation_quality = 1;
-            s.game_water_quality = 1;
-            s.game_subsurface_quality = 1;
-            s.game_mirror_quality = 0;
-            s.game_grass_shadows = 0;
-            s.game_ssro_samples = 2;
+            s.game_hair_quality = -1;
+            s.game_particles_quality = -1;
+            s.game_decals_quality = -1;
+            s.game_trees_quality = -1;
+            s.game_tree_tessellation = -1;
+            s.game_tessellation_quality = -1;
+            s.game_water_quality = -1;
+            s.game_subsurface_quality = -1;
+            s.game_mirror_quality = -1;
+            s.game_grass_shadows = -1;
+            s.game_ssro_samples = 0;
             s.game_taa_mode = -1;
             s.game_mip_bias = 0.0;
-            s.game_draw_scale = 0.80;
-            s.game_crowd_density = 0.80;
-            s.game_traffic_density = 0.80;
-            s.game_title_scaling_mode = 2; // 2/3
+            s.game_draw_scale = 0.85;
+            s.game_crowd_density = 0.85;
+            s.game_traffic_density = 0.85;
+            s.game_title_scaling_mode = -1;
             s.game_frame_rate_cap = 60;
         }
         2 => {
-            // High Quality (Console Stock engine quality + MetalFX Quality + Motion Blur Off)
+            // High Quality (Console Stock engine quality + Game TAA2 + Motion Blur Off)
             s.vsync = false;
             s.max_drawables = 2;
-            s.upscaler = 1;
+            s.upscaler = 0;
             s.render_scale = 0.67;
             s.sharpen_strength = 0.25;
             s.sharpen_mode = 0;

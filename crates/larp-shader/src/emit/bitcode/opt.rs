@@ -13027,6 +13027,95 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn mesh_compute_sv_position_stays_strict_and_unfused() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::{Mesh, Shader, with_mesh_compute};
+
+        let mut s = with_mesh_compute(|| Shader::new(false));
+        s.threads = Some([32, 1, 1]);
+        s.mesh = Some(Mesh { max_vertices: 4, max_primitives: 2, topology: 2 });
+        s.outputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+        ];
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let ptr = s.m.global("in", f32t, 3);
+        let [a, x, c] = std::array::from_fn(|_| s.m.load(b, ptr));
+
+        // SV_Position written via coalesced `mesh_out_store_vec` (same path as `lower.rs`).
+        let pos_mul = s.m.bin(b, Bin::Mul, a, x);
+        let pos_add = s.m.bin(b, Bin::Add, pos_mul, c);
+        let pos_bits = s.m.cast(b, Cast::Bitcast, pos_add, i32t);
+        let v0 = s.m.i32(0);
+        let call = s
+            .mesh_out_store_vec(b, false, v0, 0, &[pos_bits, pos_bits, pos_bits, pos_bits])
+            .expect("mesh_out_store_vec");
+        s.m.mark_strict_mesh_store(call, 0xf);
+
+        // TEXCOORD0 written via `mesh_out_store_vec` without strict flag: must contract to FMad.
+        let tex_mul = s.m.bin(b, Bin::Mul, x, c);
+        let tex_add = s.m.bin(b, Bin::Add, tex_mul, a);
+        let tex_bits = s.m.cast(b, Cast::Bitcast, tex_add, i32t);
+        s.mesh_out_store_vec(b, false, v0, 4, &[tex_bits]).expect("mesh_out_store_vec tex");
+
+        // Also test `mesh_out_op` path for `storeVertexOutput.f32` on SV_Position.
+        let pos2_mul = s.m.bin(b, Bin::Mul, c, a);
+        let pos2_add = s.m.bin(b, Bin::Add, pos2_mul, x);
+        let id0 = s.m.i32(0);
+        let c0 = s.m.i8(0);
+        let void = s.t.void;
+        s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &[id0, v0, c0, pos2_add, v0]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD);
+
+        let strict = s.m.strict_fp_insts();
+        let V::Inst(pm) = pos_mul else { unreachable!() };
+        let V::Inst(pa) = pos_add else { unreachable!() };
+        let V::Inst(p2m) = pos2_mul else { unreachable!() };
+        let V::Inst(p2a) = pos2_add else { unreachable!() };
+        let V::Inst(ta) = tex_add else { unreachable!() };
+        assert!(strict[pm as usize], "mesh-compute SV_Position fmul must stay strict");
+        assert!(strict[pa as usize], "mesh-compute SV_Position fadd must stay strict");
+        assert!(strict[p2m as usize], "mesh_out_op SV_Position fmul must stay strict");
+        assert!(strict[p2a as usize], "mesh_out_op SV_Position fadd must stay strict");
+        assert!(matches!(s.m.insts[pa as usize].op, Op::Bin(Bin::Add, ..)));
+        assert!(matches!(s.m.insts[p2a as usize].op, Op::Bin(Bin::Add, ..)));
+        assert!(!strict[ta as usize], "mesh-compute TEXCOORD0 must not be strict");
+        assert!(matches!(
+            &s.m.insts[ta as usize].op,
+            Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                && s.m.int_value(args[0]) == Some(46)
+        ));
+    }
+
+    #[test]
     fn post_shift_fixed_table_offset_hoists_duplicate_t252_loads() {
         let mut s = crate::emit::shader::Shader::new(false);
         let entry = s.entry;

@@ -343,6 +343,14 @@ pub(crate) fn out_rows(elements: &[SigElement]) -> u32 {
     placed + elements.iter().filter(|e| e.row.is_none()).count() as u32
 }
 
+/// Signature element kinds whose arithmetic must stay strictly IEEE-exact
+/// (`SV_Position`, `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex`,
+/// `SV_ClipDistance`, `SV_CullDistance`, `SV_Depth*`) so depth prepass and
+/// G-buffer passes stay bit-invariant under `DepthFunc = EQUAL`.
+pub(crate) fn is_strict_output_kind(kind: u8) -> bool {
+    matches!(kind, 3 | 4 | 5 | 6 | 7 | 17 | 18 | 19)
+}
+
 /// Element `id`'s row in the [`MeshOut`] layout: its register, or past every register
 /// for one without.
 pub(crate) fn out_row(elements: &[SigElement], id: usize) -> u32 {
@@ -772,9 +780,9 @@ impl Shader {
         index: V,
         first_slot: u32,
         values: &[V],
-    ) {
+    ) -> Option<V> {
         debug_assert!((1..=4).contains(&values.len()));
-        let Some(mesh) = self.mesh else { return };
+        let mesh = self.mesh?;
         let layout = MeshOut::new(mesh, &self.outputs, &self.prims);
         let (at, stride) = if primitive {
             (layout.primitives_at(), layout.primitive_dwords)
@@ -808,14 +816,14 @@ impl Shader {
         let mask = self.m.i8((1u8 << values.len()) - 1);
         let align = self.m.i32(4);
         let void = self.t.void;
-        self.op(
+        Some(self.op(
             block,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
             140,
             &[handle, byte, undef, stored[0], stored[1], stored[2], stored[3], mask, align],
-        );
+        ))
     }
 
     /// A mesh program's output call as a store to the [`SLOT_MESH_OUT`] buffer
@@ -825,9 +833,9 @@ impl Shader {
         let layout = MeshOut::new(mesh, &self.outputs, &self.prims);
         let i32t = self.t.i32;
         let k = |s: &mut Self, n: u32| s.m.i32(n);
-        // (first dword, values as i32)
-        let (dword, values) = match name {
-            "setMeshOutputCounts" => (k(self, 0), vec![args[0], args[1]]),
+        // (first dword, values as i32, strict vertex output)
+        let (dword, values, strict_vertex) = match name {
+            "setMeshOutputCounts" => (k(self, 0), vec![args[0], args[1]], false),
             "emitIndices" => {
                 let eight = k(self, 8);
                 let sixteen = k(self, 16);
@@ -836,7 +844,7 @@ impl Shader {
                 let ab = self.m.bin(block, Bin::Or, args[1], b);
                 let packed = self.m.bin(block, Bin::Or, ab, c);
                 let four = k(self, 4);
-                (self.m.bin(block, Bin::Add, args[0], four), vec![packed])
+                (self.m.bin(block, Bin::Add, args[0], four), vec![packed], false)
             }
             _ => {
                 let primitive = if name.starts_with("storeVertexOutput.") {
@@ -855,6 +863,7 @@ impl Shader {
                 };
                 let row = out_row(elements, id);
                 let elem_col = u32::from(elements[id].col);
+                let strict_vertex = !primitive && is_strict_output_kind(elements[id].kind);
                 let mut x = args[3];
                 if name.ends_with(".f16") {
                     x = self.m.cast(block, Cast::FpExt, x, self.t.f32);
@@ -874,7 +883,7 @@ impl Shader {
                 let first = self.m.bin(block, Bin::Add, first, fixed);
                 let four = k(self, 4);
                 let r = self.m.bin(block, Bin::Mul, args[1], four);
-                (self.m.bin(block, Bin::Add, first, r), vec![x])
+                (self.m.bin(block, Bin::Add, first, r), vec![x], strict_vertex)
             }
         };
         let base = match self.mesh_out_base {
@@ -899,14 +908,18 @@ impl Shader {
         let mask = self.m.i8((1u8 << values.len()) - 1);
         let align = k(self, 4);
         let void = self.t.void;
-        Some(self.op(
+        let call = self.op(
             block,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
             140,
             &[handle, byte, undef, stored[0], stored[1], stored[2], stored[3], mask, align],
-        ))
+        );
+        if strict_vertex {
+            self.m.mark_strict_mesh_store(call, 0x1);
+        }
+        Some(call)
     }
 
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -1105,7 +1118,7 @@ impl Shader {
             .outputs
             .iter()
             .enumerate()
-            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .filter(|(_, el)| is_strict_output_kind(el.kind))
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
@@ -1915,5 +1928,13 @@ mod tests {
         // Raw OSG1 row 2 (offset 8 + 2*32): mask=0xc (cols 2..4), rw=0x3 (!used & 0xf).
         assert_eq!(osg_part[8 + 2 * 32 + 24], 0xc);
         assert_eq!(osg_part[8 + 2 * 32 + 25], 0x3);
+
+        // Depth-only (`ps = None`) must emit SV_Position cleanly too.
+        let depth_vs = super::super::mesh_fetch_vs(&ms_dxil, None).expect("mesh_fetch_vs depth-only");
+        let dc = crate::Container::parse(&depth_vs.dxil).expect("parse depth vs dxbc");
+        let dosg = super::super::signature(dc.part(crate::FourCC::OSG1).unwrap().data)
+            .expect("parse depth osg1");
+        assert_eq!(dosg.len(), 1);
+        assert_eq!(dosg[0].kind, 3);
     }
 }

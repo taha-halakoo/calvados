@@ -2666,5 +2666,413 @@ void main(uint gtid : SV_GroupThreadID, out vertices V verts[4], out indices uin
         Ok(format!("ok (freq={freq} Hz t0={t0} t1={t1} dt={dt_us:.1}us)"))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?} | mesh_packed_col={mesh_packed_col_probe:?} | gpu_timestamps={gpu_timestamps_probe:?}")
+    // Probe 21: Live Apple M6 `DepthFunc = EQUAL` invariance probe for macOS mesh-as-compute
+    // pipelines (`MS_VS_PedTransformPreSkinD` depth prepass vs G-buffer pass).
+    // Pass 1 writes inverted depth using strict/unfused `decode_skin_pos_24_24_16` + skin + VP.
+    // Pass 2A runs a `fast`/FMA-contracted G-buffer compute shader (reproducing the pre-fix bug
+    // where `strict_fp_insts` missed `SLOT_MESH_OUT` `rawBufferStore.i32`) and counts EQUAL misses.
+    // Pass 2B runs a strict/unfused G-buffer compute shader (matching our `mark_strict_mesh_store`
+    // fix) and verifies 0 rejected pixels under `D3D12_COMPARISON_FUNC_EQUAL`.
+    let depth_equal_probe = (|| -> Result<String, String> {
+        let cs_common = r#"
+RWByteAddressBuffer mesh_out : register(u247, space1);
+ByteAddressBuffer vbuf : register(t0, space0);
+float4 compute_pos_strict(uint v) {
+    uint w0 = vbuf.Load(v * 16 + 0);
+    uint w1 = vbuf.Load(v * 16 + 4);
+    uint w2 = vbuf.Load(v * 16 + 8);
+    precise float px = 3.57627897e-07f * float(w0 & 0xffffffu);
+    precise float py = 3.57627897e-07f * float(w1 & 0xffffffu);
+    precise float pz = 9.15541314e-05f * float(w2 & 0xffffu);
+    precise float rx = px + (-3.0f);
+    precise float ry = py + (-3.0f);
+    precise float rz = pz + (-3.0f);
+    precise float3 m0 = float3(0.9137113f, -0.2173419f, 0.3439121f);
+    precise float3 m1 = float3(0.2731823f, 0.9412711f, -0.1984317f);
+    precise float3 m2 = float3(-0.2981147f, 0.2318819f, 0.9257713f);
+    precise float3 m3 = float3(0.0317713f, -0.0211937f, 2.3719137f);
+    precise float3 sw0 = m0 * rx;
+    precise float3 sw1 = m1 * ry;
+    precise float3 sw2 = m2 * rz;
+    precise float3 swA = m3 + sw2;
+    precise float3 swB = sw1 + swA;
+    precise float3 wp  = sw0 + swB;
+    precise float4 vp0 = float4(1.3719317f, 0.1137193f, -0.0719317f, -0.0613719f);
+    precise float4 vp1 = float4(-0.0819317f, 1.4137193f, 0.0913719f, 0.0419317f);
+    precise float4 vp2 = float4(0.0513719f, -0.0619317f, 0.1937193f, 0.9713719f);
+    precise float4 vp3 = float4(-0.0137193f, 0.0219317f, 0.1731937f, 0.3137193f);
+    precise float4 cp0 = vp0 * wp.x;
+    precise float4 cp1 = vp1 * wp.y;
+    precise float4 cp2 = vp2 * wp.z;
+    precise float4 cpA = cp1 + cp0;
+    precise float4 cpB = cp2 + cpA;
+    precise float4 clip = vp3 + cpB;
+    return clip;
+}
+"#;
+        let cs_depth_hlsl = format!(
+            r#"{cs_common}
+[numthreads(24, 1, 1)]
+void main(uint gtid : SV_GroupThreadID) {{
+    if (gtid == 0) {{
+        mesh_out.Store(0, 24);
+        mesh_out.Store(4, 8);
+    }}
+    if (gtid < 8) {{
+        uint i0 = gtid * 3;
+        uint packed = i0 | ((i0 + 1) << 8) | ((i0 + 2) << 16);
+        mesh_out.Store((4 + gtid) * 4, packed);
+    }}
+    float4 p = compute_pos_strict(gtid);
+    // vertices_at = 4 + 8 = 12, vertex_dwords = 4
+    uint off = (12 + gtid * 4) * 4;
+    mesh_out.Store4(off, asuint(p));
+}}
+"#
+        );
+        let cs_gbuf_strict_hlsl = format!(
+            r#"{cs_common}
+[numthreads(24, 1, 1)]
+void main(uint gtid : SV_GroupThreadID) {{
+    if (gtid == 0) {{
+        mesh_out.Store(0, 24);
+        mesh_out.Store(4, 8);
+    }}
+    if (gtid < 8) {{
+        uint i0 = gtid * 3;
+        uint packed = i0 | ((i0 + 1) << 8) | ((i0 + 2) << 16);
+        mesh_out.Store((4 + gtid) * 4, packed);
+    }}
+    float4 p = compute_pos_strict(gtid);
+    // Extra non-strict shading math (as in G-buffer pass)
+    float shade = saturate(p.x * 0.37f + p.y * 0.61f + 0.5f);
+    uint off = (12 + gtid * 8) * 4;
+    mesh_out.Store4(off, asuint(p));
+    mesh_out.Store4(off + 16, asuint(float4(shade, 1.0f, 0.25f, 1.0f)));
+}}
+"#
+        );
+        let cs_gbuf_fast_hlsl = r#"
+RWByteAddressBuffer mesh_out : register(u247, space1);
+ByteAddressBuffer vbuf : register(t0, space0);
+[numthreads(24, 1, 1)]
+void main(uint gtid : SV_GroupThreadID) {
+    if (gtid == 0) {
+        mesh_out.Store(0, 24);
+        mesh_out.Store(4, 8);
+    }
+    if (gtid < 8) {
+        uint i0 = gtid * 3;
+        uint packed = i0 | ((i0 + 1) << 8) | ((i0 + 2) << 16);
+        mesh_out.Store((4 + gtid) * 4, packed);
+    }
+    uint w0 = vbuf.Load(gtid * 16 + 0);
+    uint w1 = vbuf.Load(gtid * 16 + 4);
+    uint w2 = vbuf.Load(gtid * 16 + 8);
+    float rx = mad(3.57627897e-07f, float(w0 & 0xffffffu), -3.0f);
+    float ry = mad(3.57627897e-07f, float(w1 & 0xffffffu), -3.0f);
+    float rz = mad(9.15541314e-05f, float(w2 & 0xffffu), -3.0f);
+    float3 m0 = float3(0.9137113f, -0.2173419f, 0.3439121f);
+    float3 m1 = float3(0.2731823f, 0.9412711f, -0.1984317f);
+    float3 m2 = float3(-0.2981147f, 0.2318819f, 0.9257713f);
+    float3 m3 = float3(0.0317713f, -0.0211937f, 2.3719137f);
+    float3 wp = mad(m0, rx, mad(m1, ry, mad(m2, rz, m3)));
+    float4 vp0 = float4(1.3719317f, 0.1137193f, -0.0719317f, -0.0613719f);
+    float4 vp1 = float4(-0.0819317f, 1.4137193f, 0.0913719f, 0.0419317f);
+    float4 vp2 = float4(0.0513719f, -0.0619317f, 0.1937193f, 0.9713719f);
+    float4 vp3 = float4(-0.0137193f, 0.0219317f, 0.1731937f, 0.3137193f);
+    float4 p = mad(vp2, wp.z, mad(vp1, wp.y, mad(vp0, wp.x, vp3)));
+    float shade = saturate(p.x * 0.37f + p.y * 0.61f + 0.5f);
+    uint off = (12 + gtid * 8) * 4;
+    mesh_out.Store4(off, asuint(p));
+    mesh_out.Store4(off + 16, asuint(float4(shade, 1.0f, 0.25f, 1.0f)));
+}
+"#;
+        let ms_depth_stub = r#"
+struct V { float4 pos : SV_Position; };
+[numthreads(24, 1, 1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, out vertices V verts[24], out indices uint3 tris[8]) {
+    SetMeshOutputCounts(24, 8);
+    verts[gtid].pos = float4(0, 0, 0, 1);
+    if (gtid < 8) tris[gtid] = uint3(0, 1, 2);
+}
+"#;
+        let ms_gbuf_stub = r#"
+struct V { float4 pos : SV_Position; float4 col : TEXCOORD0; };
+[numthreads(24, 1, 1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, out vertices V verts[24], out indices uint3 tris[8]) {
+    SetMeshOutputCounts(24, 8);
+    verts[gtid].pos = float4(0, 0, 0, 1);
+    verts[gtid].col = float4(1, 1, 1, 1);
+    if (gtid < 8) tris[gtid] = uint3(0, 1, 2);
+}
+"#;
+        let ps_hlsl = r#"
+struct In { float4 pos : SV_Position; float4 col : TEXCOORD0; };
+float4 main(In i) : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }
+"#;
+        let cs_depth_bc = host::compile(&cs_depth_hlsl, windows::core::s!("main"), windows::core::s!("cs_6_6")).map_err(|e| format!("cs_depth: {e}"))?;
+        let cs_strict_bc = host::compile(&cs_gbuf_strict_hlsl, windows::core::s!("main"), windows::core::s!("cs_6_6")).map_err(|e| format!("cs_strict: {e}"))?;
+        let cs_fast_bc = host::compile(cs_gbuf_fast_hlsl, windows::core::s!("main"), windows::core::s!("cs_6_6")).map_err(|e| format!("cs_fast: {e}"))?;
+        let ms_depth_bc = host::compile(ms_depth_stub, windows::core::s!("main"), windows::core::s!("ms_6_6")).map_err(|e| format!("ms_depth: {e}"))?;
+        let ms_gbuf_bc = host::compile(ms_gbuf_stub, windows::core::s!("main"), windows::core::s!("ms_6_6")).map_err(|e| format!("ms_gbuf: {e}"))?;
+        let ps_bc = host::compile(ps_hlsl, windows::core::s!("main"), windows::core::s!("ps_6_6")).map_err(|e| format!("ps: {e}"))?;
+        let vs_depth = larp_shader::emit::mesh_fetch_vs(&ms_depth_bc, None).map_err(|e| format!("vs_depth: {e:?}"))?;
+        let vs_gbuf = larp_shader::emit::mesh_fetch_vs(&ms_gbuf_bc, Some(&ps_bc)).map_err(|e| format!("vs_gbuf: {e:?}"))?;
+
+        // 8 non-overlapping oblique 3D triangles quantized to 24/24/16 bits covering a 64x64 RT.
+        let quant24 = |v: f32| -> u32 { (((v + 3.0f32) / 6.0f32).clamp(0.0, 1.0) * 16_777_215.0f32) as u32 };
+        let quant16 = |v: f32| -> u32 { (((v + 3.0f32) / 6.0f32).clamp(0.0, 1.0) * 65_535.0f32) as u32 };
+        let mut vwords = vec![0u32; 24 * 4];
+        for t in 0..8usize {
+            let cx = -0.95f32 + (t % 4) as f32 * 0.62;
+            let cy = -0.45f32 + (t / 4) as f32 * 0.92;
+            let pts = [
+                (cx - 0.27, cy - 0.31, -0.35 + t as f32 * 0.09),
+                (cx + 0.29, cy - 0.23, 0.17 - t as f32 * 0.05),
+                (cx + 0.03, cy + 0.34, 0.43 + t as f32 * 0.07),
+            ];
+            for (k, &(x, y, z)) in pts.iter().enumerate() {
+                let vi = t * 3 + k;
+                vwords[vi * 4] = quant24(x);
+                vwords[vi * 4 + 1] = quant24(y);
+                vwords[vi * 4 + 2] = quant16(z);
+                vwords[vi * 4 + 3] = 0;
+            }
+        }
+        let vbuf_up = make_buf(D3D12_HEAP_TYPE_UPLOAD, 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let vbuf_gpu = make_buf(D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            vbuf_up.Map(0, None, Some(&mut p)).map_err(|e| format!("vbuf map: {e}"))?;
+            std::ptr::copy_nonoverlapping(vwords.as_ptr() as *const u8, p as *mut u8, vwords.len() * 4);
+            vbuf_up.Unmap(0, None);
+        }
+        let mesh_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let w = 64u32;
+        let h = 64u32;
+        let dsv_tex = make_tex(w, h, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE)?;
+        let rt_ref = make_tex(w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rt_fast = make_tex(w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rt_strict = make_tex(w, h, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 3,
+                ..Default::default()
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv_step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv0 = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step };
+        let rtv2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step * 2 };
+        unsafe {
+            host.device.CreateRenderTargetView(&rt_ref, None, rtv0);
+            host.device.CreateRenderTargetView(&rt_fast, None, rtv1);
+            host.device.CreateRenderTargetView(&rt_strict, None, rtv2);
+        }
+        let dsv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }.map_err(|e| format!("dsv heap: {e}"))?;
+        let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateDepthStencilView(&dsv_tex, None, dsv) };
+
+        let cs_params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: u32::from(larp_shader::emit::SLOT_MESH_OUT), RegisterSpace: 1 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let mut rs_blob = None;
+        unsafe {
+            D3D12SerializeRootSignature(
+                &D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: cs_params.as_ptr(), ..Default::default() },
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut rs_blob,
+                None,
+            )
+        }.map_err(|e| format!("cs rs ser: {e}"))?;
+        let rs_blob = rs_blob.ok_or("no cs rs blob")?;
+        let cs_rs: ID3D12RootSignature = unsafe {
+            host.device.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()))
+        }.map_err(|e| format!("cs rs: {e}"))?;
+
+        let make_cs_pso = |bc: &[u8]| -> Result<ID3D12PipelineState, String> {
+            unsafe {
+                host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(cs_rs.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+                    ..Default::default()
+                })
+            }.map_err(|e| format!("cs pso: {e}"))
+        };
+        let pso_cs_depth = make_cs_pso(&cs_depth_bc)?;
+        let pso_cs_strict = make_cs_pso(&cs_strict_bc)?;
+        let pso_cs_fast = make_cs_pso(&cs_fast_bc)?;
+
+        let make_gfx_pso = |vs: &[u8], ps: Option<&[u8]>, depth_write: bool, depth_func: D3D12_COMPARISON_FUNC| -> Result<ID3D12PipelineState, String> {
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(cs_rs.clone())),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                PS: match ps {
+                    Some(p) => D3D12_SHADER_BYTECODE { pShaderBytecode: p.as_ptr().cast(), BytecodeLength: p.len() },
+                    None => D3D12_SHADER_BYTECODE::default(),
+                },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: true.into(),
+                    DepthWriteMask: if depth_write { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+                    DepthFunc: depth_func,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: u32::from(ps.is_some()),
+                DSVFormat: DXGI_FORMAT_D32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            if ps.is_some() {
+                desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+                desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            }
+            unsafe { host.device.CreateGraphicsPipelineState(&desc) }.map_err(|e| format!("gfx pso: {e}"))
+        };
+        let pso_depth_only = make_gfx_pso(&vs_depth.dxil, None, true, D3D12_COMPARISON_FUNC_GREATER)?;
+        let pso_ref_always = make_gfx_pso(&vs_gbuf.dxil, Some(&ps_bc), false, D3D12_COMPARISON_FUNC_ALWAYS)?;
+        let pso_gbuf_equal = make_gfx_pso(&vs_gbuf.dxil, Some(&ps_bc), false, D3D12_COMPARISON_FUNC_EQUAL)?;
+
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rb_bytes = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&rt_ref.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut rb_bytes)) };
+        let rb_ref = make_buf(D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_fast = make_buf(D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rb_strict = make_buf(D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+
+        let uav_barrier = |res: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                }),
+            },
+        };
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.CopyBufferRegion(&vbuf_gpu, 0, &vbuf_up, 0, 512);
+            list.list.ResourceBarrier(&[transition(&vbuf_gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            let vp = [D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }];
+            let sc = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }];
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.list.RSSetViewports(&vp);
+            list.list.RSSetScissorRects(&sc);
+            list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+            for &r in &[rtv0, rtv1, rtv2] {
+                list.list.ClearRenderTargetView(r, &[0.0, 0.0, 0.0, 0.0], None);
+            }
+
+            // Pass 1: Depth prepass (strict unfused) -> writes D32_FLOAT depth buffer
+            list.list.SetComputeRootSignature(&cs_rs);
+            list.list.SetPipelineState(&pso_cs_depth);
+            list.list.SetComputeRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootShaderResourceView(1, vbuf_gpu.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[uav_barrier(&mesh_buf)]);
+            list.list.SetGraphicsRootSignature(&cs_rs);
+            list.list.SetPipelineState(&pso_depth_only);
+            list.list.SetGraphicsRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.OMSetRenderTargets(0, None, false, Some(&dsv));
+            list.list.DrawInstanced(24, 1, 0, 0);
+
+            // Pass 2A: Reference (ALWAYS) + Fast/FMA-contracted G-buffer (EQUAL)
+            list.list.ResourceBarrier(&[uav_barrier(&mesh_buf)]);
+            list.list.SetComputeRootSignature(&cs_rs);
+            list.list.SetPipelineState(&pso_cs_fast);
+            list.list.SetComputeRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootShaderResourceView(1, vbuf_gpu.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[uav_barrier(&mesh_buf)]);
+            list.list.SetGraphicsRootSignature(&cs_rs);
+            list.list.SetGraphicsRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.SetPipelineState(&pso_ref_always);
+            list.list.OMSetRenderTargets(1, Some(&rtv0), false, Some(&dsv));
+            list.list.DrawInstanced(24, 1, 0, 0);
+            list.list.SetPipelineState(&pso_gbuf_equal);
+            list.list.OMSetRenderTargets(1, Some(&rtv1), false, Some(&dsv));
+            list.list.DrawInstanced(24, 1, 0, 0);
+
+            // Pass 2B: Strict/unfused G-buffer (EQUAL)
+            list.list.ResourceBarrier(&[uav_barrier(&mesh_buf)]);
+            list.list.SetComputeRootSignature(&cs_rs);
+            list.list.SetPipelineState(&pso_cs_strict);
+            list.list.SetComputeRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootShaderResourceView(1, vbuf_gpu.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[uav_barrier(&mesh_buf)]);
+            list.list.SetGraphicsRootSignature(&cs_rs);
+            list.list.SetGraphicsRootUnorderedAccessView(0, mesh_buf.GetGPUVirtualAddress());
+            list.list.SetPipelineState(&pso_gbuf_equal);
+            list.list.OMSetRenderTargets(1, Some(&rtv2), false, Some(&dsv));
+            list.list.DrawInstanced(24, 1, 0, 0);
+
+            for (rt, rb) in [(&rt_ref, &rb_ref), (&rt_fast, &rb_fast), (&rt_strict, &rb_strict)] {
+                list.list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+        }
+        list.note_gpu_work();
+        list.keep(&vbuf_up); list.keep(&vbuf_gpu); list.keep(&mesh_buf); list.keep(&dsv_tex);
+        list.keep(&rt_ref); list.keep(&rt_fast); list.keep(&rt_strict);
+        list.keep(&rb_ref); list.keep(&rb_fast); list.keep(&rb_strict);
+        list.close();
+        host.execute(&[&list]);
+
+        let count_green = |rb: &ID3D12Resource| -> Result<u32, String> {
+            let mut n = 0u32;
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb: {e}"))?;
+                let bytes = std::slice::from_raw_parts(p as *const u8, rb_bytes as usize);
+                for y in 0..h as usize {
+                    let row = &bytes[y * fp.Footprint.RowPitch as usize..];
+                    for x in 0..w as usize {
+                        let g = f32::from_le_bytes(row[x * 16 + 4..x * 16 + 8].try_into().unwrap());
+                        if g > 0.5 { n += 1; }
+                    }
+                }
+                rb.Unmap(0, None);
+            }
+            Ok(n)
+        };
+        let covered = count_green(&rb_ref)?;
+        let fast_hit = count_green(&rb_fast)?;
+        let strict_hit = count_green(&rb_strict)?;
+        let fast_miss = covered.saturating_sub(fast_hit);
+        let strict_miss = covered.saturating_sub(strict_hit);
+        if covered < 200 || strict_miss != 0 {
+            return Err(format!("FAIL covered={covered} fast_miss={fast_miss} strict_miss={strict_miss}"));
+        }
+        Ok(format!("ok (covered={covered} fast_miss={fast_miss} strict_miss={strict_miss})"))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?} | mesh_packed_col={mesh_packed_col_probe:?} | gpu_timestamps={gpu_timestamps_probe:?} | depth_equal={depth_equal_probe:?}")
 }

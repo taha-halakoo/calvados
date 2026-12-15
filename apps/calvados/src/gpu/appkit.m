@@ -105,7 +105,9 @@ static NSScreen *screen_for_target_display(void) {
 - (void)windowWillEnterFullScreen:(NSNotification *)note {
     NSWindow *w = note.object;
     if (w == title_window) {
-        w.contentAspectRatio = NSMakeSize(0, 0);
+        // Clear contentAspectRatio via contentResizeIncrements (setting aspect ratio to
+        // (0, 0) causes AppKit's exit-fullscreen transition to compute height = width / (0/0) = NaN).
+        w.contentResizeIncrements = NSMakeSize(1.0, 1.0);
         apply_layer_gravity_on_main();
     }
 }
@@ -651,9 +653,11 @@ void calvados_display_set_scaling_mode(uint32_t mode) {
     dispatch_async(dispatch_get_main_queue(), ^{
         apply_layer_gravity_on_main();
         if (title_window && (title_window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
-            title_window.contentAspectRatio = (clamped == 0 && g_output_aspect > 0.1)
-                ? NSMakeSize(g_output_aspect, 1.0)
-                : NSMakeSize(0, 0);
+            if (clamped == 0 && g_output_aspect > 0.1) {
+                title_window.contentAspectRatio = NSMakeSize(g_output_aspect, 1.0);
+            } else {
+                title_window.contentResizeIncrements = NSMakeSize(1.0, 1.0);
+            }
         }
     });
 }
@@ -683,7 +687,7 @@ void calvados_display_set_fullscreen(int on) {
         if (!title_window) return;
         BOOL is_fs = (title_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if ((on != 0) != is_fs) {
-            if (on != 0) title_window.contentAspectRatio = NSMakeSize(0, 0);
+            if (on != 0) title_window.contentResizeIncrements = NSMakeSize(1.0, 1.0);
             [title_window toggleFullScreen:nil];
         }
     });
@@ -817,7 +821,7 @@ void *calvados_window_create(const char *title, int width, int height) {
         // starting windowed by default unless CALVADOS_FULLSCREEN=1 is requested.
         win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
         if (getenv("CALVADOS_FULLSCREEN")) {
-            win.contentAspectRatio = NSMakeSize(0, 0);
+            win.contentResizeIncrements = NSMakeSize(1.0, 1.0);
             [win toggleFullScreen:nil];
         }
         calvados_overlay_attach(win);

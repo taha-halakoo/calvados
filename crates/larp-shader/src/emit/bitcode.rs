@@ -305,6 +305,11 @@ pub(crate) struct Module {
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
     strict_outputs: Vec<u32>,
+    /// `rawBufferStore.i32` call instructions (`SLOT_MESH_OUT`) paired with a
+    /// 4-bit channel mask (`bit 0..3` -> `args[4..8]`) writing strict vertex
+    /// outputs (`SV_Position`, `SV_ClipDistance`, `SV_CullDistance`) in a mesh
+    /// shader lowered as compute (`translate_mesh_as_compute`).
+    strict_mesh_stores: Vec<(u32, u8)>,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
@@ -493,6 +498,18 @@ impl Module {
         self.strict_outputs = ids;
     }
 
+    /// Marks `rawBufferStore.i32` call `call` (`SLOT_MESH_OUT`) channels given by
+    /// `channel_mask` (`bit 0..3` -> `args[4..8]`) as strict FP roots so
+    /// [`Self::strict_fp_insts`] protects `SV_Position` / clip / cull math in
+    /// mesh-as-compute shaders from LLVM `fast` flags and `FMad` contraction.
+    pub fn mark_strict_mesh_store(&mut self, call: V, channel_mask: u8) {
+        if channel_mask != 0
+            && let V::Inst(idx) = call
+        {
+            self.strict_mesh_stores.push((idx, channel_mask));
+        }
+    }
+
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
@@ -619,6 +636,19 @@ impl Module {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        for &(call_idx, mask) in &self.strict_mesh_stores {
+            if let Some(inst) = self.insts.get(call_idx as usize)
+                && let Op::Call(_, args) = &inst.op
+            {
+                for ch in 0..4usize {
+                    if (mask >> ch) & 1 != 0
+                        && let Some(&val) = args.get(4 + ch)
+                    {
+                        mark(val, &mut strict, &mut work);
+                    }
                 }
             }
         }

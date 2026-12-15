@@ -119,7 +119,7 @@ impl Default for Settings {
             hud_scale: 1.0,
             hud_mode: 0,
 
-            upscaler: larp_gpu::dlss::DLSS,
+            upscaler: 0,
             render_scale: 0.50,
             sharpen_strength: 0.35,
             sharpen_mode: 0,

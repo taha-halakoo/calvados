@@ -259,9 +259,13 @@ pub fn install(hash: &str, exe: &'static crate::modules::Module) -> Result<Optio
         }
     }
 
-    Ok(Some(format!(
-        "MetalFX Temporal Scaler (scale {:.0}%, RCAS {:.2}, {fg_label})",
-        scale * 100.0,
-        sharpen
-    )))
+    if crate::settings::snapshot().upscaler == 0 {
+        Ok(Some(format!("Game TAA2 ({fg_label})")))
+    } else {
+        Ok(Some(format!(
+            "MetalFX Temporal Scaler (scale {:.0}%, RCAS {:.2}, {fg_label})",
+            scale * 100.0,
+            sharpen
+        )))
+    }
 }

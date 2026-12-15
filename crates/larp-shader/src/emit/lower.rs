@@ -15617,8 +15617,10 @@ impl<'a> Lower<'a> {
         if mesh && self.s.is_mesh_compute() {
             // Coalesce all channels of this GFX10 `exp` instruction into contiguous 1..=4
             // dword vector `rawBufferStore.i32` writes to `SLOT_MESH_OUT`, cutting mesh-compute
-            // output store instructions and address math by ~3-4x on Apple Silicon.
-            let mut entries: Vec<(u32, V)> = Vec::with_capacity(stores.len());
+            // output store instructions and address math by ~3-4x on Apple Silicon while
+            // keeping strict vertex outputs (`SV_Position`, clip/cull) IEEE-exact for
+            // `DepthFunc = EQUAL` invariance.
+            let mut entries: Vec<(u32, V, bool)> = Vec::with_capacity(stores.len());
             for (id, col, value, half) in stores {
                 let mut x = self.i32_of(value)?;
                 if let Some(high) = half {
@@ -15631,12 +15633,13 @@ impl<'a> Lower<'a> {
                     let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                     x = self.as_int(f);
                 }
-                let (comp, slot) = {
+                let (comp, slot, strict) = {
                     let els = elements(self, primitive);
                     els[id].usage |= 1 << col;
                     let row = super::shader::out_row(els, id);
                     let elem_col = u32::from(els[id].col);
-                    (els[id].comp, row * 4 + elem_col + u32::from(col))
+                    let strict = !primitive && super::shader::is_strict_output_kind(els[id].kind);
+                    (els[id].comp, row * 4 + elem_col + u32::from(col), strict)
                 };
                 if comp == 8 {
                     let f = match self.floats.get(&value) {
@@ -15648,28 +15651,37 @@ impl<'a> Lower<'a> {
                     let widened = self.s.m.cast(self.cur, Cast::FpExt, narrowed, self.s.t.f32);
                     x = self.s.m.cast(self.cur, Cast::Bitcast, widened, self.s.t.i32);
                 }
-                if let Some(existing) = entries.iter_mut().find(|(s, _)| *s == slot) {
+                if let Some(existing) = entries.iter_mut().find(|(s, _, _)| *s == slot) {
                     existing.1 = x;
+                    existing.2 |= strict;
                 } else {
-                    entries.push((slot, x));
+                    entries.push((slot, x, strict));
                 }
             }
-            entries.sort_unstable_by_key(|&(s, _)| s);
+            entries.sort_unstable_by_key(|&(s, _, _)| s);
             let idx = self.mesh_thread();
             let cur = self.cur;
             let mut i = 0;
             while i < entries.len() {
                 let start = entries[i].0;
                 let mut vals = [entries[i].1; 4];
+                let mut strict_mask = u8::from(entries[i].2);
                 let mut len = 1usize;
                 while i + len < entries.len()
                     && len < 4
                     && entries[i + len].0 == start + len as u32
                 {
                     vals[len] = entries[i + len].1;
+                    if entries[i + len].2 {
+                        strict_mask |= 1u8 << len;
+                    }
                     len += 1;
                 }
-                self.s.mesh_out_store_vec(cur, primitive, idx, start, &vals[..len]);
+                if let Some(call) = self.s.mesh_out_store_vec(cur, primitive, idx, start, &vals[..len])
+                    && strict_mask != 0
+                {
+                    self.s.m.mark_strict_mesh_store(call, strict_mask);
+                }
                 self.mesh_wrote(u8::from(primitive));
                 i += len;
             }

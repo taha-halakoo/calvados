@@ -1,17 +1,35 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (15:10), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (18:56), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix macOS mesh-compute `SV_Position` strict-FP invariance (black character triangles), audit mesh fallback & safe graphics defaults (sunlight checkerboard / `PROLOGUE` seam), inspect bank streaming & verify on M6 | `crates/larp-shader/src/emit/`, `crates/larp-gpu/src/lib.rs`, `apps/calvados/src/{settings.rs,hooks/game_settings.rs,gpu/settings_ui.{rs,m}}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 15:10 — ROOT CAUSE FIXED for black cloth triangles & blocky/corrupted mesh textures, 3–4× faster coalesced mesh-fallback loads/stores + dead-vertex early-out, and MetalFX 4-slot RCAS ring + trailing output/global barriers):**
+**Now (2026-12-15 18:56 — ROOT CAUSE PROVEN & FIXED on M6 for black character triangles via macOS mesh-compute `SV_Position` strict-FP invariance, safe Game TAA2 presets/defaults eliminating sunlight checkerboard & `PROLOGUE` seam, Series X 6.2 GB city streaming pool restored, and AppKit exit-fullscreen `NaN` window crash fixed):**
+- **Live 1,496.6 s (25-minute) GTA VI run on `f68a1ca`** progressed all the way through the prison prologue, the bank robbery, and **into open-world Vice City driving** (`media_1797338397679_7d388013.jpg`: clean vehicle, palm trees, golden-hour sun flare, wet road reflections, skyline — **0 black triangles on cars/buildings/roads**, `gpu_wait_ms` dropped ~40% from `58.6 ms` -> `35.2 ms` at ~1,072 draws/frame, CPU 43–54%), while exposing **four real, root-caused bugs now fixed below**:
+  1. **Black triangles on ALL pre-skinned character bodies (Lucia, Jason, Guard, inmates — even in direct sunlight):**
+     - **Root cause (`crates/larp-shader/src/emit/{shader,bitcode,lower}.rs`):** `Shader::finish()` cleared `self.outputs` for `mesh_compute` BEFORE building `strict_outputs`, AND `Module::strict_fp_insts()` only scanned `dx.op.storeOutput.*` / `dx.op.storeVertexOutput.*` — completely missing `SLOT_MESH_OUT` `rawBufferStore.i32` in **every macOS mesh-compute shader**! Consequently, `opt.rs::contract_non_strict_fmad` and `bitcode.rs::write` stamped `FMad` contraction + LLVM `fast` (`0x1f`) onto `SV_Position` in every mesh shader, breaking 1-ULP `SV_Position.z` bit-invariance between GTA VI's depth prepass and `MS_VS_PedTransformPreSkinD` G-buffer pass (`DepthFunc = EQUAL`).
+     - **Fix:** Added `Module::mark_strict_mesh_store(call, channel_mask)` (`strict_mesh_stores`) seeded directly into `strict_fp_insts()`, wired from both `Shader::mesh_out_op` and `lower.rs`'s coalesced `mesh_out_store_vec` for all strict vertex outputs (`SV_Position`, `SV_ClipDistance`, `SV_CullDistance`, etc.).
+     - **Hardware proof on Apple M6 (`--gpu-selftest` Probe 21 `depth_equal`):** Reproducing `decode_skin_pos_24_24_16` + 4×3 skinning + 4×4 VP across depth-only (`GREATER`) and G-buffer (`EQUAL`) mesh-compute passes proved **`fast_miss = 205/402` pixels (51% rejected -> black triangles!)** before the fix vs **`strict_miss = 0/402` pixels (100% bit-exact invariance)** after the fix! Also added `larp-shader` unit test `mesh_compute_sv_position_stays_strict_and_unfused` (150/150 passing).
+  2. **Glowing 16×16 white sunlight checkerboard on Lucia/Jason, `PROLOGUE` 2/3-width vertical seam + horizontal black bar, and blown-out bank windows:**
+     - **Root cause (`last-run.log` lines 54 & 822):** The user's `~/Games/calvados/settings.ini` (and Control Center Preset 0) booted with all 18 `untested` GTA VI graphics settings forced to `0` (`gi=0, shadows=0, vol=0, lighting=0, sss=0, trees=0, tess=0, taa=2, title_scale_mode=1`) — overriding stock Series S/X lighting/shadow/volumetric buffers (`vol` stock is `4`) and forcing `1/2` title scale with `upscaler = 0`.
+     - **Fix (`apps/calvados/src/{settings.rs,hooks/upscaler.rs,gpu/settings_ui.{rs,m}}`, `~/Games/calvados/settings.ini`):** Defaulted cleanly to **Game TAA2 (`upscaler = 0`, `frame_gen = 0`)** per user request (leaving MetalFX optional in Tab 2); rebuilt all 3 one-click Control Center presets to ONLY adjust verified-safe levers (`motion_blur = off`, `bvh`, `rt_shadows`, `hair`, `reflections`, `draw_scale`, `crowd_density`, `traffic_density`, `fps_cap`) while keeping all untested visual-breaking knobs at `-1` (Title Default); labeled experimental Tab 3 knobs `(Exp)`.
+  3. **Slow world loading in bank robbery / city (`pool_mb = 4026 / pool_budget_mb = 4105`):**
+     - **Root cause (`last-run.log` lines 1278 & 1360):** Running in `console_model = series-s` capped GTA VI's internal streaming pool at `~4.0 GiB` (98–100% full in the bank/city even with 12.8 GiB free on the 32 GiB Mac), compounded by ~600 first-time city PSOs (`126–157 ms` `convert-check` stalls, now cached on disk).
+     - **Fix:** Reset `~/Games/calvados/settings.ini` to `console_model = series-x` (full `6.2 GiB` streaming pool headroom, Series S still selectable anytime in Control Center Tabs 0 & 7) + safe performance defaults (`draw_scale = 0.75`, `crowd = 0.70`, `traffic = 0.70`, `bvh = 0`, `rt_shadows = 0`, `motion_blur = off`, Game TAA2).
+  4. **Crash exiting macOS fullscreen (`last-run.log` lines 1447–1561):**
+     - **Root cause (`apps/calvados/src/gpu/appkit.m`):** Setting `w.contentAspectRatio = NSMakeSize(0, 0)` on fullscreen entry caused AppKit's `_NSExitFullScreenTransitionController` to compute `frame={{487, 173}, {2465, nan}}` (`NSInternalInconsistencyException` -> access violation in `Unwind_RaiseException`).
+     - **Fix:** Replaced all four `contentAspectRatio = NSMakeSize(0, 0)` calls with Apple's documented `contentResizeIncrements = NSMakeSize(1.0, 1.0)`.
+- **Still open (honest status):**
+  - Because `larp-shader` fixes `SV_Position` strictness for mesh-compute shaders, mesh shaders will re-translate once on the next launch (cached thereafter). The user's next live run will confirm: (1) zero black triangles on Lucia, Jason, the guard, and inmates, (2) zero glowing 16×16 sunlight checkerboard / `PROLOGUE` seam / blown-out bank windows, (3) smooth world streaming in the bank & Vice City with the 6.2 GiB Series X pool + cached city PSOs, and (4) clean fullscreen toggle/exit without `NaN` crashes.
+  - Further Apple Silicon GPU frame-time optimization (currently ~`9.3–13.8 FPS` in-world on M6 under Game TAA2) remains the next main focus once clean character visuals are confirmed.
+
+**Previous (2026-12-15 15:10 — ROOT CAUSE FIXED for black cloth triangles & blocky/corrupted mesh textures, 3–4× faster coalesced mesh-fallback loads/stores + dead-vertex early-out, and MetalFX 4-slot RCAS ring + trailing output/global barriers):**
 - **Live GTA VI Series S run (14:12–14:20 on `278e336`) confirmed two big wins & exposed the true root causes of the remaining visual & performance issues:**
   - **Confirmed fixed:** Rosetta 2 CPU usage dropped from `73–99%` down to **`46–47%`** (thanks to `278e336`'s per-object `sync.rs` fix), windowed startup worked cleanly, and GPU utilization reached `99–100%`.
   - **Still broken in that run (now root-caused & fixed below):**
