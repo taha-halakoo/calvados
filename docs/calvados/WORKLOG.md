@@ -1342,3 +1342,18 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2048x858 (21:9, UI 5156x2160, hud=scaled-4k, 117 patches)`, `crowd 40%, traffic 40%`, `FG 1x`.
 - Open: Live user run to measure RAW FPS in prison, bank, and Vice City and check whether reflection/mirror sparkles persist at stock `mirror`/`reflection` quality.
+
+## 2026-12-15 (20:56), Antigravity (Gemini 4 Neon)
+- Done:
+  1. **Enabled `LARP_SUBMIT_AHEAD=1` by default + Control Center Tab 3 toggle + triple-buffered `max_drawables = 3` (`apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`, `AGENTS.md`, `~/Games/calvados/settings.ini`):**
+     - Added `submit_ahead: bool` (default `true`, env `LARP_SUBMIT_AHEAD`, persisted in `settings.ini`, toggleable in Control Center Tab 3) and set `max_drawables = 3` in Presets 0/1 & `settings.ini` to overlap Rosetta 2 CPU recording with D3DMetal GPU submission/execution.
+  2. **Fixed `83aa571` visual regressions (`settings_ui.{rs,m}`, `~/Games/calvados/settings.ini`):**
+     - Reset `rt_update_rate = 1` (Every Frame) in Presets 0/1 & `settings.ini` (labeled `1/2..1/4` as `(Exp)` in Tab 3) so skinned character BLASes never go 1 frame stale and cause flashing black dots on Lucia/NPC faces.
+     - Restored `resolution = 2560x1080`, `game_title_scaling_mode = -1` (Title Default), `texture_mip_drop = 0` (full-res textures; `12.45 GiB` auto VRAM cap already keeps `card_mb = 9.8 GB` with only 5 hitches vs 431), and stock `game_reflection_quality = -1` & `game_mirror_quality = -1`.
+- Why: `83aa571`'s `last-run.log` proved GPU time dropped to `16.4–28.4 ms` (`35–60 FPS` GPU speed) and hitches dropped 98.8% (`431 -> 5`), but total frame time stayed `48.7–61.9 ms` (`16.2–20.5 FPS`) because `LARP_SUBMIT_AHEAD` was off and `max_drawables = 2` serialized CPU + GPU (`~33 ms/frame` gap), while `rt_update_rate = 2` + `572p` (`2048×858 × 2/3`) + `mip_drop = 1` caused flashing black face dots and blurry/square shadows & lighting.
+- Checked:
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline` & `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: all passed.
+  - `scripts/calvados-check-imports.sh`: OK.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2560x1080 (21:9, UI 5120x2160, hud=scaled-4k, 116 patches)`, `crowd 50%, traffic 50%`.
+- Open: Live run to verify `submit ahead (LARP_SUBMIT_AHEAD)` CPU+GPU overlap FPS gain and confirm zero flashing black face dots & crisp lighting/shadows at `2560×1080`.

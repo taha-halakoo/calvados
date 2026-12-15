@@ -59,6 +59,7 @@ typedef struct {
     uint32_t rt_update_rate;
     int32_t rt_bvh_startup;
     int32_t mesh_batch;
+    int32_t submit_ahead;
     int32_t async_compute;
     uint32_t texture_mip_drop;
     uint32_t vram_budget_gb;
@@ -352,6 +353,7 @@ enum {
     TAG_RT_UPDATE_RATE,
     TAG_RT_BVH,
     TAG_MESH_BATCH,
+    TAG_SUBMIT_AHEAD,
     TAG_ASYNC_COMPUTE,
     TAG_MIP_DROP,
     TAG_VRAM_BUDGET,
@@ -682,6 +684,7 @@ static CalvadosControlCenter *g_cc = nil;
     case TAG_GAME_MOTION_BLUR: _cfg.game_motion_blur = on; [self commitConfigWithNote:on ? @"GTA VI Motion Blur ON (live/reset)" : @"GTA VI Motion Blur OFF — crisp characters (live/reset)"]; break;
     case TAG_RT_BVH:        _cfg.rt_bvh_startup = on; [self commitConfigWithNote:@"Startup BVH building saved (applies on next launch)"]; break;
     case TAG_MESH_BATCH:    _cfg.mesh_batch = on; [self commitConfigWithNote:on ? @"Mesh Fallback Batching ON (live)" : @"Mesh Fallback Batching OFF (live)"]; break;
+    case TAG_SUBMIT_AHEAD:  _cfg.submit_ahead = on; [self commitConfigWithNote:@"Async Submit-Ahead Thread saved (applies on next launch)"]; break;
     case TAG_ASYNC_COMPUTE: _cfg.async_compute = on; [self commitConfigWithNote:@"Async Compute Queue saved (applies on next launch)"]; break;
     case TAG_POSTFX_DOF:    _cfg.postfx_dof = on; [self commitConfigWithNote:@"Depth of Field saved (applies on next launch)"]; break;
     case TAG_POSTFX_VIG:    _cfg.postfx_vignette = on; [self commitConfigWithNote:@"Vignette saved (applies on next launch)"]; break;
@@ -1282,13 +1285,14 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c0b];
         y += 460;
 
-        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 276));
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 308));
         CGFloat cy = 12;
         cy = [self addToggleRow:c1 y:cy title:@"Live Hardware Ray Queries (Required for GTA VI lighting — off = black interiors)" on:_cfg.rt_live_trace tag:TAG_RT_LIVE live:YES];
         NSInteger rtRateSel = (_cfg.rt_update_rate >= 1 && _cfg.rt_update_rate <= 4) ? (NSInteger)(_cfg.rt_update_rate - 1) : 0;
-        cy = [self addPopupRow:c1 y:cy title:@"RT BVH/TLAS Update Rate (LARP_RT_THROTTLE)" items:@[@"Every Frame (1x — Full)", @"Half Rate (1/2 — Fast, Recommended)", @"Third Rate (1/3 — High FPS)", @"Quarter Rate (1/4 — Max FPS)"] sel:rtRateSel tag:TAG_RT_UPDATE_RATE live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"RT BVH/TLAS Update Rate (LARP_RT_THROTTLE)" items:@[@"Every Frame (1x — Recommended, Clean Faces)", @"Half Rate (1/2 — Exp: May Flicker Faces)", @"Third Rate (1/3 — Exp)", @"Quarter Rate (1/4 — Exp)"] sel:rtRateSel tag:TAG_RT_UPDATE_RATE live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Build RT Acceleration Structures at Startup (CALVADOS_RT)" on:_cfg.rt_bvh_startup tag:TAG_RT_BVH live:NO];
         cy = [self addToggleRow:c1 y:cy title:@"Mesh Fallback Render-Pass Batching (LARP_MESH_BATCH)" on:_cfg.mesh_batch tag:TAG_MESH_BATCH live:YES];
+        cy = [self addToggleRow:c1 y:cy title:@"Async Submit-Ahead Thread (LARP_SUBMIT_AHEAD — Overlaps CPU & GPU)" on:_cfg.submit_ahead tag:TAG_SUBMIT_AHEAD live:NO];
         cy = [self addToggleRow:c1 y:cy title:@"Async Compute Queue (LARP_ASYNC_COMPUTE)" on:_cfg.async_compute tag:TAG_ASYNC_COMPUTE live:NO];
         cy = [self addPopupRow:c1 y:cy title:@"Texture Mip Drop Level" items:@[@"0 — Full Resolution", @"1 — Drop 1 Mip (High)", @"2 — Drop 2 Mips (Medium)", @"3 — Drop 3 Mips (Low)", @"4 — Drop 4 Mips (Ultra Low)"] sel:_cfg.texture_mip_drop tag:TAG_MIP_DROP live:YES];
         NSInteger vIdx = 0;
@@ -1298,7 +1302,7 @@ static CalvadosControlCenter *g_cc = nil;
         [c1 addSubview:meshLbl];
         _valLabels[@9003] = meshLbl;
         [doc addSubview:c1];
-        y += 290;
+        y += 322;
 
         NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 178));
         cy = 10;

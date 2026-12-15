@@ -70,6 +70,7 @@ pub struct Settings {
     pub rt_update_rate: u32,      // 1=Every frame, 2=Half (1/2), 3=Third (1/3), 4=Quarter (1/4) (live)
     pub rt_bvh_startup: bool,     // startup BVH building (CALVADOS_RT) (restart)
     pub mesh_batch: bool,         // LARP_MESH_BATCH (live)
+    pub submit_ahead: bool,       // LARP_SUBMIT_AHEAD (restart; overlaps CPU & GPU submission)
     pub async_compute: bool,      // LARP_ASYNC_COMPUTE (restart)
     pub texture_mip_drop: u32,    // 0..=4 mip levels dropped (live)
     pub vram_budget_gb: u32,      // 0=Auto, else GiB cap (live)
@@ -157,6 +158,7 @@ impl Default for Settings {
             rt_update_rate: 1,
             rt_bvh_startup: true,
             mesh_batch: true,
+            submit_ahead: true,
             async_compute: false,
             texture_mip_drop: 0,
             vram_budget_gb: 0,
@@ -285,6 +287,7 @@ impl Settings {
                 "rt_update_rate" => if let Ok(n) = val.parse::<u32>() { s.rt_update_rate = n.clamp(1, 4); },
                 "rt_bvh_startup" => if let Some(b) = parse_bool(val) { s.rt_bvh_startup = b; },
                 "mesh_batch" => if let Some(b) = parse_bool(val) { s.mesh_batch = b; },
+                "submit_ahead" => if let Some(b) = parse_bool(val) { s.submit_ahead = b; },
                 "async_compute" => if let Some(b) = parse_bool(val) { s.async_compute = b; },
                 "texture_mip_drop" => if let Ok(n) = val.parse::<u32>() { s.texture_mip_drop = n.min(4); },
                 "vram_budget_gb" => if let Ok(n) = val.parse::<u32>() { s.vram_budget_gb = n.min(32); },
@@ -387,6 +390,7 @@ rt_live_trace = {}
 rt_update_rate = {}
 rt_bvh_startup = {}
 mesh_batch = {}
+submit_ahead = {}
 async_compute = {}
 texture_mip_drop = {}
 vram_budget_gb = {}
@@ -467,6 +471,7 @@ hitch_threshold_ms = {}
             self.rt_update_rate,
             b(self.rt_bvh_startup),
             b(self.mesh_batch),
+            b(self.submit_ahead),
             b(self.async_compute),
             self.texture_mip_drop,
             self.vram_budget_gb,
@@ -564,6 +569,7 @@ pub fn init_early() {
         s.rt_live_trace = false;
     }
     if let Ok(v) = std::env::var("LARP_MESH_BATCH") && let Some(b) = parse_bool(&v) { s.mesh_batch = b; }
+    if let Ok(v) = std::env::var("LARP_SUBMIT_AHEAD") && let Some(b) = parse_bool(&v) { s.submit_ahead = b; }
     if let Ok(v) = std::env::var("LARP_ASYNC_COMPUTE") && let Some(b) = parse_bool(&v) { s.async_compute = b; }
     if let Ok(v) = std::env::var("CALVADOS_OVERLAY") && let Some(b) = parse_bool(&v) { s.overlay_visible = b; }
     if let Ok(v) = std::env::var("CALVADOS_MNK") && let Some(b) = parse_bool(&v) { s.mnk_enabled = b; }
@@ -610,6 +616,7 @@ pub fn init_early() {
         set_env_if_unset("LARP_RT", "off");
     }
     set_env_if_unset("LARP_MESH_BATCH", if s.mesh_batch { "1" } else { "0" });
+    set_env_if_unset("LARP_SUBMIT_AHEAD", if s.submit_ahead { "1" } else { "0" });
     set_env_if_unset("LARP_ASYNC_COMPUTE", if s.async_compute { "1" } else { "0" });
     if !s.overlay_visible {
         set_env_if_unset("CALVADOS_OVERLAY", "0");
@@ -858,6 +865,7 @@ mod tests {
             rt_update_rate: 3,
             rt_bvh_startup: false,
             mesh_batch: false,
+            submit_ahead: false,
             async_compute: true,
             texture_mip_drop: 2,
             vram_budget_gb: 16,
@@ -934,6 +942,7 @@ mod tests {
         assert_eq!(parsed.rt_update_rate, orig.rt_update_rate);
         assert_eq!(parsed.rt_bvh_startup, orig.rt_bvh_startup);
         assert_eq!(parsed.mesh_batch, orig.mesh_batch);
+        assert_eq!(parsed.submit_ahead, orig.submit_ahead);
         assert_eq!(parsed.async_compute, orig.async_compute);
         assert_eq!(parsed.texture_mip_drop, orig.texture_mip_drop);
         assert_eq!(parsed.vram_budget_gb, orig.vram_budget_gb);

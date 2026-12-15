@@ -1,17 +1,34 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (20:30), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (20:56), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix 33 ms/frame CPU-GPU serialization via `LARP_SUBMIT_AHEAD=1` (with P-core QoS + Control Center Tab 3 toggle + triple-buffered `max_drawables=3`), and fix `83aa571` visual regressions (`rt_update_rate=1` for face dots, crisp `2560x1080` + `texture_mip_drop=0` + stock reflection/mirror/scaling) | `crates/larp-gpu/src/submitahead.rs`, `apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`, `AGENTS.md` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 20:30 — 40 RAW FPS GPU/CPU push: live RT BVH/TLAS throttling `LARP_RT_THROTTLE`, dynamic BLAS refit skipping when Live RT off, zero-alloc mesh-batch viewport/scissor deferral, `OFF_SCALING_MODE = 2` (`2/3` TAA2) + `2048×858` 21:9 profile, and live Apple M6 Probe 22 proving D3DMetal `min`/`max`/`clamp` NaN safety):**
+**Now (2026-12-15 20:56 — Fixed 33 ms/frame CPU-GPU serialization via `LARP_SUBMIT_AHEAD=1` + triple-buffered `max_drawables = 3`, and fixed `83aa571`'s visual regressions: flashing black face dots from `rt_update_rate = 2` and blurry/square 572p lighting):**
+- **Live GTA VI run on `83aa571` (`last-run.log`) revealed two decisive facts:**
+  1. **Major GPU & RAM wins ALREADY landed:**
+     - Hitches dropped **98.8%** (`431` -> **`5`** hitches!), `card_mb` dropped from `14,055 MB` (`31.6/32 GB` swap thrash) -> **`9,862 MB`** (under the new `12,451 MB` unified-memory auto budget, zero swap!), `avg_per_batch` jumped `13.6` -> **`21.7`**, and **GPU frame time dropped from `120–133 ms` down to `16.4–28.4 ms` (`35–60 FPS` GPU speed!)**.
+     - **Why FPS was still stuck at `16.2–20.5 FPS` (`48.7–61.9 ms/frame`) despite `16.4–22.9 ms` GPU time:** `58.7 ms - 22.9 ms (GPU) - 2.8 ms (prep) = 33.0 ms/frame` of serialized CPU/GPU stall because `LARP_SUBMIT_AHEAD` was OFF by default (blocking GTA VI's render thread inline across 10 `ExecuteCommandLists` calls/frame) and `max_drawables = 2` (blocking `nextDrawable` until the prior frame left the GPU).
+  2. **Why `83aa571` caused flashing black dots on Lucia/NPC faces and blurry/square shadows & lighting:**
+     - Setting `rt_update_rate = 2` skipped dynamic skinned BLAS refits (`PERFORM_UPDATE`) on odd frames, so RTGI rays fired from moved character faces hit their 1-frame-stale BLAS -> flashing black dots every other frame!
+     - Setting `2048×858` + `game_title_scaling_mode = 2` (`2/3`) dropped internal rendering to `1365×572` (572p) + `texture_mip_drop = 1`, making shadows/lighting blurry and square-shaped.
+- **Fixes landed (zero `larp-shader` cache invalidation — instant boot):**
+  1. **CPU+GPU pipelining (`apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`, `AGENTS.md`, `~/Games/calvados/settings.ini`):**
+     - Enabled `LARP_SUBMIT_AHEAD=1` (`submit_ahead = true` by default, wired to Control Center Tab 3 and persisted in `settings.ini`) + triple-buffered `max_drawables = 3` in Presets 0/1 & `settings.ini`, overlapping Rosetta CPU recording with D3DMetal GPU submission/execution.
+  2. **Restored crisp faces, textures & lighting (`settings_ui.{rs,m}`, `~/Games/calvados/settings.ini`):**
+     - Reverted `rt_update_rate` default to `1` (Every Frame — zero stale skinned BLASes, zero flashing black face dots; `1/2..1/4` labeled `(Exp)` in Tab 3).
+     - Restored `resolution = 2560x1080`, `game_title_scaling_mode = -1` (Title Default), `texture_mip_drop = 0` (full-res textures; `12.45 GiB` auto VRAM cap already prevents swap), and stock `game_reflection_quality = -1` & `game_mirror_quality = -1`.
+- **Still open (honest status):**
+  - Needs a live user run to measure the real FPS jump from `LARP_SUBMIT_AHEAD=1` + `max_drawables = 3` (check `submit ahead (LARP_SUBMIT_AHEAD)` line in `last-run.log`) and confirm zero flashing black face dots and crisp lighting/shadows at `2560×1080`.
+  - If Rosetta CPU simulation/recording (`~30 ms`) itself remains the cap after CPU+GPU overlap, the next step is profiling Rosetta CPU hotspots in `calvados` / `larp-gpu` to push past 30–40 RAW FPS.
+
+**Previous (2026-12-15 20:30 — 40 RAW FPS GPU/CPU push: live RT BVH/TLAS throttling `LARP_RT_THROTTLE`, dynamic BLAS refit skipping when Live RT off, zero-alloc mesh-batch viewport/scissor deferral, `OFF_SCALING_MODE = 2` (`2/3` TAA2) + `2048×858` 21:9 profile, and live Apple M6 Probe 22 proving D3DMetal `min`/`max`/`clamp` NaN safety):**
 - **Key performance engineering fixes landed (zero `larp-shader` cache invalidation — next launch boots fast from the 154,009-pipeline cache):**
   1. **Live RT BVH/TLAS Update Throttling (`crates/larp-gpu/src/{rt,lib}.rs`, `apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`):**
      - Added `LARP_RT_THROTTLE=1|2|3|4` (`rt_update_rate`, live in Control Center Tab 3, persisted in `settings.ini`): on throttled frames (`frame % rate != 0`), skips per-frame dynamic BLAS refits (`PERFORM_UPDATE`) and world TLAS rebuilds when a valid TLAS already exists for `j.dest` (initial/static BLAS builds, rehydrates, and first-ever TLAS builds ALWAYS run immediately). Cuts GPU BVH-build + `TRIANGLES` + `INSTANCES` compute load by **50–75%** while keeping full hardware RTGI lighting ON.
