@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (19:26), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix mirror/bank/road NaN lighting fireflies (`larp-shader` + M6 probe) and heavy GPU/CPU optimization toward 40 RAW FPS (`OFF_SCALING_MODE`, RT throttling/fast-build, zero-alloc mesh batching, 40 FPS preset) | `crates/larp-shader/src/emit/lower.rs`, `crates/larp-gpu/src/{lib,rt,draw}.rs`, `apps/calvados/src/{settings.rs,hooks/game_settings.rs,gpu/settings_ui.{rs,m}}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
