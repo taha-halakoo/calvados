@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (20:56), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix boat water trench bug, world streaming `level=2` thrashing (`cardmem.rs`), and real FPS bottleneck (`submitahead`/`host`/`draw`) | `crates/larp-gpu/src/{cardmem,submitahead,queue,host,draw}.rs`, `crates/larp-shader/src/emit/`, `apps/calvados/src/` | 2026-12-15 |
 
 ## Where GTA VI stands
 
