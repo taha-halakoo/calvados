@@ -123,7 +123,8 @@ pub mod rootsize;
 mod renderopt;
 mod rt;
 
-/// Live-enables (`true`) or bypasses (`false`, binds empty TLAS) hardware ray queries on the next frame.
+/// Live-enables (`true`) or bypasses (`false`, binds empty TLAS & skips per-frame TLAS/BLAS refits)
+/// hardware ray queries on the next frame.
 pub fn rt_set_live_trace(enabled: bool) {
     rt::set_live_trace(enabled);
 }
@@ -131,6 +132,16 @@ pub fn rt_set_live_trace(enabled: bool) {
 /// True when live hardware ray queries are active (not bypassed and `LARP_RT` is not `off`).
 pub fn rt_live_trace() -> bool {
     rt::live_trace()
+}
+
+/// Sets the live RT dynamic BLAS/TLAS update rate (`1` = every frame, `2..=4` = every Nth frame).
+pub fn rt_set_update_rate(rate: u32) {
+    rt::set_update_rate(rate);
+}
+
+/// Current live RT dynamic BLAS/TLAS update rate (`1..=4`).
+pub fn rt_update_rate() -> u32 {
+    rt::update_rate()
 }
 
 /// True when startup hardware BVH building is enabled (`LARP_RT` is not `off`).
@@ -3074,5 +3085,113 @@ float4 main(In i) : SV_Target0 { return float4(0.0, 1.0, 0.0, 1.0); }
         Ok(format!("ok (covered={covered} fast_miss={fast_miss} strict_miss={strict_miss})"))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?} | mesh_packed_col={mesh_packed_col_probe:?} | gpu_timestamps={gpu_timestamps_probe:?} | depth_equal={depth_equal_probe:?}")
+    // Probe 22: Apple Silicon D3DMetal NaN/Inf clamping behavior (`min`/`max`/`clamp`/`saturate`
+    // on runtime `0.0/0.0` NaN and `1.0/0.0` +Inf). Proves whether D3DMetal propagates NaN
+    // through `FMin`/`FMax`/`med3` (which would cause HDR mirror/reflection/bloom fireflies).
+    let nan_firefly_probe = (|| -> Result<String, String> {
+        let hlsl = r#"
+ByteAddressBuffer inp : register(t0, space0);
+RWByteAddressBuffer outp : register(u0, space0);
+[numthreads(1,1,1)]
+void main() {
+    float nan_v = asfloat(inp.Load(0)); // runtime qNaN (0x7fc00000)
+    float inf_v = asfloat(inp.Load(4)); // runtime +Inf (0x7f800000)
+    outp.Store(0,  asuint(min(nan_v, 10.0f)));
+    outp.Store(4,  asuint(max(nan_v, 0.0f)));
+    outp.Store(8,  asuint(clamp(nan_v, 0.0f, 10.0f)));
+    outp.Store(12, asuint(saturate(nan_v)));
+    outp.Store(16, asuint(isnan(nan_v) ? 0.0f : clamp(nan_v, 0.0f, 10.0f)));
+    outp.Store(20, asuint(min(inf_v, 10.0f)));
+    outp.Store(24, asuint(clamp(inf_v, 0.0f, 10.0f)));
+    outp.Store(28, asuint(saturate(inf_v)));
+}
+"#;
+        let cs = host::compile(hlsl, windows::core::s!("main"), windows::core::s!("cs_6_0"))
+            .map_err(|e| format!("compile: {e}"))?;
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rdesc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        unsafe { D3D12SerializeRootSignature(&rdesc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
+            .map_err(|e| format!("ser root: {e}"))?;
+        let blob = blob.ok_or("no root blob")?;
+        let rbytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, rbytes) }
+            .map_err(|e| format!("create root: {e}"))?;
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&pso_desc) }
+            .map_err(|e| format!("create pso: {e}"))?;
+        let make_buf = |ht: D3D12_HEAP_TYPE, fl: D3D12_RESOURCE_FLAGS, st: D3D12_RESOURCE_STATES| -> Result<ID3D12Resource, String> {
+            let hp = D3D12_HEAP_PROPERTIES { Type: ht, ..Default::default() };
+            let bd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: fl,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { host.device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, st, None, &mut r) }
+                .map_err(|e| format!("buf: {e}"))?;
+            r.ok_or_else(|| "no buf".into())
+        };
+        let inp = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let outp = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            inp.Map(0, None, Some(&mut ptr)).map_err(|e| format!("map inp: {e}"))?;
+            let words = [0x7fc0_0000u32, 0x7f80_0000u32];
+            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), 2);
+            inp.Unmap(0, None);
+        }
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootShaderResourceView(0, inp.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(1, outp.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[host::transition(&outp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&rb, 0, &outp, 0, 32);
+        }
+        list.note_gpu_work();
+        list.keep(&inp);
+        list.keep(&outp);
+        list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let mut res = [0u32; 8];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).map_err(|e| format!("map rb: {e}"))?;
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), res.as_mut_ptr(), 8);
+            rb.Unmap(0, None);
+        }
+        let fmt = |bits: u32| {
+            let f = f32::from_bits(bits);
+            if f.is_nan() { format!("NaN({bits:#x})") } else { format!("{f:.1}") }
+        };
+        Ok(format!(
+            "min(NaN,10)={} max(NaN,0)={} clamp(NaN)={} sat(NaN)={} guard(NaN)={} min(Inf,10)={} clamp(Inf)={} sat(Inf)={}",
+            fmt(res[0]), fmt(res[1]), fmt(res[2]), fmt(res[3]), fmt(res[4]), fmt(res[5]), fmt(res[6]), fmt(res[7])
+        ))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?} | mesh_packed_col={mesh_packed_col_probe:?} | gpu_timestamps={gpu_timestamps_probe:?} | depth_equal={depth_equal_probe:?} | nan_firefly={nan_firefly_probe:?}")
 }

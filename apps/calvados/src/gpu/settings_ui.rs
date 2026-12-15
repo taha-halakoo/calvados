@@ -59,6 +59,7 @@ pub struct CSettings {
     pub game_frame_rate_cap: u32,
 
     pub rt_live_trace: i32,
+    pub rt_update_rate: u32,
     pub rt_bvh_startup: i32,
     pub mesh_batch: i32,
     pub async_compute: i32,
@@ -187,6 +188,7 @@ fn to_c(s: &Settings) -> CSettings {
         game_frame_rate_cap: s.game_frame_rate_cap,
 
         rt_live_trace: i32::from(s.rt_live_trace),
+        rt_update_rate: s.rt_update_rate,
         rt_bvh_startup: i32::from(s.rt_bvh_startup),
         mesh_batch: i32::from(s.mesh_batch),
         async_compute: i32::from(s.async_compute),
@@ -303,6 +305,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.game_frame_rate_cap = c.game_frame_rate_cap.min(120);
 
         s.rt_live_trace = c.rt_live_trace != 0;
+        s.rt_update_rate = c.rt_update_rate.clamp(1, 4);
         s.rt_bvh_startup = c.rt_bvh_startup != 0;
         s.mesh_batch = c.mesh_batch != 0;
         s.async_compute = c.async_compute != 0;
@@ -351,10 +354,10 @@ pub extern "C" fn calvados_settings_reset_defaults() {
 pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
     settings::update_and_apply(|s| match preset {
         0 => {
-            // Mac Open-World FPS (25-30+ FPS target): Game TAA2, Live RTGI ON, Motion Blur OFF,
-            // 1-level mip drop (saves 4-6 GiB unified RAM & speeds up city streaming), verified
-            // safe FPS levers (Low BVH/RT Shadows/Hair/Reflections/Mirror/Grass/Particles/Decals,
-            // Tree Tess OFF, 50% Draw Scale, 45% Crowd/Traffic), keeping GI/Shadows/Volumetrics/TAA stock.
+            // Mac Open-World 40 FPS Target: Game TAA2 at 2/3 internal scale, Live RTGI ON at
+            // Half-Rate BVH/TLAS updates (rt_update_rate=2), Motion Blur OFF, 1-level mip drop
+            // (saves 4-6 GiB unified RAM & speeds up city streaming), 45% Draw Scale, 40% Crowd/Traffic,
+            // keeping GI/Shadows/Volumetrics/Lighting/TAA stock for clean visuals.
             s.vsync = false;
             s.hdr = false;
             s.max_drawables = 2;
@@ -364,6 +367,7 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.sharpen_mode = 0;
             s.frame_gen = 0;
             s.rt_live_trace = true;
+            s.rt_update_rate = 2;
             s.mesh_batch = true;
             s.texture_mip_drop = 1;
             s.game_motion_blur = false;
@@ -387,14 +391,14 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.game_ssro_samples = 0;
             s.game_taa_mode = -1;
             s.game_mip_bias = 0.0;
-            s.game_draw_scale = 0.50;
-            s.game_crowd_density = 0.45;
-            s.game_traffic_density = 0.45;
-            s.game_title_scaling_mode = -1;
+            s.game_draw_scale = 0.45;
+            s.game_crowd_density = 0.40;
+            s.game_traffic_density = 0.40;
+            s.game_title_scaling_mode = 2;
             s.game_frame_rate_cap = 60;
         }
         1 => {
-            // Balanced Ultrawide: Game TAA2, verified safe medium tuning, stock lighting/shadows/volumetrics.
+            // Balanced Ultrawide: Game TAA2 at 2/3 internal scale, half-rate RT updates, stock lighting/shadows/volumetrics.
             s.vsync = false;
             s.hdr = false;
             s.max_drawables = 2;
@@ -404,6 +408,7 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.sharpen_mode = 0;
             s.frame_gen = 0;
             s.rt_live_trace = true;
+            s.rt_update_rate = 2;
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
             s.game_motion_blur = false;
@@ -427,10 +432,10 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.game_ssro_samples = 0;
             s.game_taa_mode = -1;
             s.game_mip_bias = 0.0;
-            s.game_draw_scale = 0.85;
-            s.game_crowd_density = 0.85;
-            s.game_traffic_density = 0.85;
-            s.game_title_scaling_mode = -1;
+            s.game_draw_scale = 0.75;
+            s.game_crowd_density = 0.75;
+            s.game_traffic_density = 0.75;
+            s.game_title_scaling_mode = 2;
             s.game_frame_rate_cap = 60;
         }
         2 => {
@@ -443,6 +448,7 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.sharpen_mode = 0;
             s.frame_gen = 0;
             s.rt_live_trace = true;
+            s.rt_update_rate = 1;
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
             s.game_motion_blur = false;

@@ -391,8 +391,10 @@ struct PendingMeshDraw {
     mesh_out: u64,
     stencil: Option<u32>,
     blend: Option<[f32; 4]>,
-    viewports: Vec<D3D12_VIEWPORT>,
-    scissors: Vec<RECT>,
+    /// Only populated when viewports/scissors changed since the previous batched draw
+    /// (avoids ~8,000 heap allocations per frame on Rosetta 2).
+    viewports: Option<Box<[D3D12_VIEWPORT]>>,
+    scissors: Option<Box<[RECT]>>,
     depth_bounds: Option<[f32; 2]>,
     kind: PendingMeshKind,
 }
@@ -5950,6 +5952,22 @@ impl State {
             .iter()
             .map(|s| (s.table, s.described))
             .collect();
+        let last_vp = self.mesh_batch.iter().rev().find_map(|d| d.viewports.as_deref());
+        let viewports = if !self.viewports.is_empty()
+            && !last_vp.is_some_and(|prev| viewports_eq(prev, &self.viewports))
+        {
+            Some(self.viewports.clone().into_boxed_slice())
+        } else {
+            None
+        };
+        let last_sc = self.mesh_batch.iter().rev().find_map(|d| d.scissors.as_deref());
+        let scissors = if !self.scissors.is_empty()
+            && !last_sc.is_some_and(|prev| rects_eq(prev, &self.scissors))
+        {
+            Some(self.scissors.clone().into_boxed_slice())
+        } else {
+            None
+        };
         PendingMeshDraw {
             pipeline: self.pipeline,
             heaps: self.heaps,
@@ -5959,8 +5977,8 @@ impl State {
             mesh_out,
             stencil: self.stencil,
             blend: self.blend,
-            viewports: self.viewports.clone(),
-            scissors: self.scissors.clone(),
+            viewports,
+            scissors,
             depth_bounds: self.depth_bounds,
             kind,
         }
@@ -6084,8 +6102,6 @@ impl State {
             }
             let mut cur_stencil: Option<u32> = None;
             let mut cur_blend: Option<[f32; 4]> = None;
-            let mut cur_viewports: Option<Vec<D3D12_VIEWPORT>> = None;
-            let mut cur_scissors: Option<Vec<RECT>> = None;
             let mut cur_depth_bounds: Option<[f32; 2]> = None;
             for (item, ok) in batch.into_iter().zip(dispatched) {
                 if !ok {
@@ -6099,8 +6115,14 @@ impl State {
                 self.mesh_out = Some(item.mesh_out);
                 self.stencil = item.stencil;
                 self.blend = item.blend;
-                self.viewports = item.viewports.clone();
-                self.scissors = item.scissors.clone();
+                if let Some(ref vp) = item.viewports {
+                    self.viewports.clear();
+                    self.viewports.extend_from_slice(vp);
+                }
+                if let Some(ref sc) = item.scissors {
+                    self.scissors.clear();
+                    self.scissors.extend_from_slice(sc);
+                }
                 self.depth_bounds = item.depth_bounds;
                 if self.table_slots[0].len() < item.tables.len() {
                     self.table_slots[0].resize_with(item.tables.len(), SlotTable::default);
@@ -6139,17 +6161,11 @@ impl State {
                     crate::draw::blend_factor(list, Some(&bl));
                     cur_blend = Some(bl);
                 }
-                if !item.viewports.is_empty()
-                    && !cur_viewports.as_deref().is_some_and(|c| viewports_eq(c, &item.viewports))
-                {
-                    crate::draw::viewports(list, &item.viewports);
-                    cur_viewports = Some(item.viewports);
+                if let Some(ref vp) = item.viewports {
+                    crate::draw::viewports(list, vp);
                 }
-                if !item.scissors.is_empty()
-                    && !cur_scissors.as_deref().is_some_and(|c| rects_eq(c, &item.scissors))
-                {
-                    crate::draw::scissors(list, &item.scissors);
-                    cur_scissors = Some(item.scissors);
+                if let Some(ref sc) = item.scissors {
+                    crate::draw::scissors(list, sc);
                 }
                 if let Some(db) = item.depth_bounds
                     && !cur_depth_bounds.is_some_and(|c| f32_array_eq(&c, &db))

@@ -1322,3 +1322,23 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2560x1080 (21:9, UI 5120x2160, hud=scaled-4k, 116 patches)`, `crowd 45%, traffic 45%`, `FG 1x`.
 - Open: Next user run boots fast (no `larp-shader` cache invalidation) to verify: (1) full-width centered menus/UI (no 2/3 top-left box), (2) RAM staying cleanly under `26/32 GB` with faster Vice City streaming, and (3) major RAW FPS jump toward 25–30 FPS (with `2048x858` / `1920x804` available in Tab 1 for even higher FPS). Remaining reflection/mirror/bloom firefly sparkles (purple dots in mirror, `+` crosses on bank counter) remain open for a focused `larp-shader` `fast_fp` / `med3` NaN-clamp investigation next.
+
+## 2026-12-15 (20:30), Antigravity (Gemini 4 Neon)
+- Done:
+  1. **Live RT BVH/TLAS update throttling & dynamic BLAS refit skipping (`crates/larp-gpu/src/{rt,lib}.rs`, `apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`, `AGENTS.md`):**
+     - Added `LARP_RT_THROTTLE=1..4` (`rt_update_rate`, live in Control Center Tab 3, persisted in `settings.ini`): skips per-frame dynamic BLAS refits (`PERFORM_UPDATE`) and world TLAS rebuilds on frames where `frame % rate != 0` when a valid TLAS already exists for `j.dest` (initial static BLAS builds, rehydrates, and first-ever TLAS builds always run immediately).
+     - Extended `LIVE_TRACE_EMPTY` (`rt_live_trace = false`) to also skip per-frame dynamic BLAS refits (`PERFORM_UPDATE`) in addition to TLAS rebuilds.
+  2. **Zero-allocation viewport/scissor deferral in `mesh_batch` (`crates/larp-gpu/src/draw.rs`):**
+     - Changed `PendingMeshDraw::{viewports, scissors}` to `Option<Box<[...]>>` populated only when changed from the prior batched draw, eliminating ~8,000 heap alloc/free pairs per frame on Rosetta 2.
+  3. **40 RAW FPS Target profile & Series X `OFF_SCALING_MODE` fix (`apps/calvados/src/gpu/settings_ui.rs`, `~/Games/calvados/settings.ini`):**
+     - `last-run.log` showed Series X defaulted `OFF_SCALING_MODE` (`0x594`) to `0` (`1/1` full native shading). Set `game_title_scaling_mode = 2` (`2/3` TAA2) + `rt_update_rate = 2` in Preset 0 & Preset 1, and configured `~/Games/calvados/settings.ini` for `2048x858` (exact 21:9) + `scale_mode = 2` (`1365×572` internal = `0.78M px`, 6.3× fewer shaded pixels than `3440×1440 1/1`) + `rt_update_rate = 2` + `texture_mip_drop = 1` + `draw_scale = 45%` + `crowd/traffic = 40%` + `frame_gen = 0`.
+  4. **Live Apple M6 hardware Probe 22 (`nan_firefly` in `crates/larp-gpu/src/lib.rs`):**
+     - Verified on Apple M6 silicon that D3DMetal (`libmetalirconverter`) already implements IEEE 754 `minNum`/`maxNum` (`min(NaN,10)=10.0, max(NaN,0)=0.0, clamp(NaN)=0.0, sat(NaN)=0.0`), ruling out `min`/`max`/`clamp` NaN propagation without invalidating the 154,009-pipeline shader cache.
+- Why: Push RAW FPS (without FG) toward 40 FPS on Apple M6 12-core GPU by combining 6.3× lower internal pixel count (21:9 `2048×858` at `2/3` TAA2), 50% lower RT BVH/TLAS build overhead (`rt_update_rate = 2`), zero-alloc mesh-batch deferral, and `~12.16 GiB` unified-RAM headroom, while hardware-testing the lighting firefly hypothesis before touching `larp-shader`.
+- Checked:
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline` & `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: all passed.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: **22/22 live M6 probes OK** (`nan_firefly` confirmed IEEE `minNum`/`maxNum`).
+  - `scripts/calvados-check-imports.sh`: OK.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2048x858 (21:9, UI 5156x2160, hud=scaled-4k, 117 patches)`, `crowd 40%, traffic 40%`, `FG 1x`.
+- Open: Live user run to measure RAW FPS in prison, bank, and Vice City and check whether reflection/mirror sparkles persist at stock `mirror`/`reflection` quality.

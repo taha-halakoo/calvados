@@ -1,17 +1,31 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (19:26), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (20:30), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix mirror/bank/road NaN lighting fireflies (`larp-shader` + M6 probe) and heavy GPU/CPU optimization toward 40 RAW FPS (`OFF_SCALING_MODE`, RT throttling/fast-build, zero-alloc mesh batching, 40 FPS preset) | `crates/larp-shader/src/emit/lower.rs`, `crates/larp-gpu/src/{lib,rt,draw}.rs`, `apps/calvados/src/{settings.rs,hooks/game_settings.rs,gpu/settings_ui.{rs,m}}` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 19:26 — ZERO black character triangles CONFIRMED LIVE in prison, bank at 23.4 FPS & Vice City; fixed 2/3×2/3 top-left UI shrinking & AppKit/HUD/mouse rect drift; implemented Apple Silicon unified-memory auto VRAM cap to eliminate 31.6/32 GB swap thrashing + deferred viewport/scissor/depth_bounds mesh batching + 21:9 high-FPS presets toward 25–30 RAW FPS):**
+**Now (2026-12-15 20:30 — 40 RAW FPS GPU/CPU push: live RT BVH/TLAS throttling `LARP_RT_THROTTLE`, dynamic BLAS refit skipping when Live RT off, zero-alloc mesh-batch viewport/scissor deferral, `OFF_SCALING_MODE = 2` (`2/3` TAA2) + `2048×858` 21:9 profile, and live Apple M6 Probe 22 proving D3DMetal `min`/`max`/`clamp` NaN safety):**
+- **Key performance engineering fixes landed (zero `larp-shader` cache invalidation — next launch boots fast from the 154,009-pipeline cache):**
+  1. **Live RT BVH/TLAS Update Throttling (`crates/larp-gpu/src/{rt,lib}.rs`, `apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`):**
+     - Added `LARP_RT_THROTTLE=1|2|3|4` (`rt_update_rate`, live in Control Center Tab 3, persisted in `settings.ini`): on throttled frames (`frame % rate != 0`), skips per-frame dynamic BLAS refits (`PERFORM_UPDATE`) and world TLAS rebuilds when a valid TLAS already exists for `j.dest` (initial/static BLAS builds, rehydrates, and first-ever TLAS builds ALWAYS run immediately). Cuts GPU BVH-build + `TRIANGLES` + `INSTANCES` compute load by **50–75%** while keeping full hardware RTGI lighting ON.
+     - Also fixed `LIVE_TRACE_EMPTY` (`rt_live_trace = false`) to skip dynamic BLAS refits (`PERFORM_UPDATE`, 220,938 dispatches/run) in addition to TLAS rebuilds.
+  2. **Zero-allocation viewport/scissor deferral in `mesh_batch` (`crates/larp-gpu/src/draw.rs`):**
+     - Switched `PendingMeshDraw::{viewports, scissors}` to `Option<Box<[...]>>` populated only when viewports/scissors actually change from the previous batched draw, eliminating ~8,000 heap alloc/free pairs per frame on Rosetta 2 while keeping consecutive draws inside the same Metal render pass.
+  3. **Fixed Series X `OFF_SCALING_MODE = 0` (`1/1` full native pixels) bottleneck & configured 40 RAW FPS Target profile (`apps/calvados/src/gpu/settings_ui.rs`, `~/Games/calvados/settings.ini`):**
+     - `last-run.log` line 54 revealed Series X defaulted `OFF_SCALING_MODE` to `0` (`1/1` = shading all `4.95M` pixels at `3440×1440`!). Wired `game_title_scaling_mode = 2` (`2/3` internal TAA2) + `rt_update_rate = 2` into Preset 0 (`Mac 40 FPS Target`) and Preset 1 (`Balanced Ultrawide`), and configured `~/Games/calvados/settings.ini` for `2048x858` (exact 21:9 aspect `2.387`) + `scale_mode = 2` (`1365×572` internal = `0.78M px`, **6.3× fewer shaded pixels** than `3440×1440 1/1`!) + `rt_update_rate = 2` + `texture_mip_drop = 1` + `draw_scale = 45%` + `crowd/traffic = 40%` + `hud_mode = 0` + `frame_gen = 0`.
+  4. **Live Apple M6 Probe 22 (`nan_firefly` in `crates/larp-gpu/src/lib.rs`):**
+     - Proved on real Apple M6 silicon that D3DMetal (`libmetalirconverter`) ALREADY implements IEEE 754 `minNum`/`maxNum` (`min(NaN,10)=10.0, max(NaN,0)=0.0, clamp(NaN)=0.0, sat(NaN)=0.0`), ruling out `min`/`max`/`clamp` NaN propagation and avoiding a needless 6-minute shader cache rebuild.
+- **Still open (honest status):**
+  - Needs a live user run to measure real RAW FPS in prison, bank, and open-world Vice City with the new `2048×858` + `2/3` TAA2 + `rt_update_rate = 2` + `~12.16 GiB` unified VRAM cap + zero-alloc mesh batching (if Vice City still needs more headroom for 40 RAW FPS, `1920x804` + `1/2` TAA2 + `rt_update_rate = 3..4` are all 1-click live/preset options in Control Center).
+  - Reflection/mirror/bloom firefly sparkles (purple dots in bathroom mirror, `+` crosses on bank counter) remain open; Probe 22 ruled out `min`/`max`/`clamp` NaN propagation, pointing to either `game_mirror_quality = 0` / `game_reflection_quality = 0` or a specific RT reflection/RTGI shader pass.
+
+**Previous (2026-12-15 19:26 — ZERO black character triangles CONFIRMED LIVE in prison, bank at 23.4 FPS & Vice City; fixed 2/3×2/3 top-left UI shrinking & AppKit/HUD/mouse rect drift; implemented Apple Silicon unified-memory auto VRAM cap to eliminate 31.6/32 GB swap thrashing + deferred viewport/scissor/depth_bounds mesh batching + 21:9 high-FPS presets toward 25–30 RAW FPS):**
 - **Live GTA VI run on `1849560` confirmed:**
   - **100% clean characters (`media_1797350817368_92836003.jpg`, `media_1797351104258_ba4e089e.jpg`, `media_1797351221411_1f8b62c7.jpg`):** ZERO black triangles on Lucia's jumpsuit/skin/hoodie, cellmates, bank bystanders, teller, and Vice City vehicles! Zero blown-out windows, zero sunlight checkerboard, zero crashes, zero dropped draws (`dropped=0`, `refused=0`).
   - **Bank interior hit `23.4 FPS` (`42.7 ms`)**, while **open-world Vice City** ran at `5.5–10.7 FPS` (`2,245–3,926 draws/frame`, `gpu_wait_ms = 99–179 ms`, `CPU = 48%`, `GPU = 97–99%`, `RAM = 31.6 / 32 GB` -> macOS swap thrashing!).

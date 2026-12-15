@@ -201,6 +201,29 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 /// `ready.empty` (zero-cost empty TLAS) on the next frame without touching built BVHs, and
 /// flipping back to `false` immediately restores real hardware ray queries.
 static LIVE_TRACE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Live RT dynamic-update throttle (`1` = every frame, `2` = every 2nd frame, `3` = every 3rd,
+/// `4` = every 4th). Initial/static BLAS builds and first TLAS builds always run immediately;
+/// only per-frame dynamic BLAS refits (`j.updating`) and subsequent TLAS rebuilds are throttled.
+static RT_UPDATE_RATE: AtomicU64 = AtomicU64::new(0); // 0 = lazy-init from LARP_RT_THROTTLE
+
+/// Live setter for RT BVH/TLAS update rate (`1..=4`).
+pub fn set_update_rate(rate: u32) {
+    RT_UPDATE_RATE.store(u64::from(rate.clamp(1, 4)), Ordering::Relaxed);
+}
+
+/// Current RT BVH/TLAS update rate (`1..=4`).
+pub fn update_rate() -> u32 {
+    let cur = RT_UPDATE_RATE.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur.clamp(1, 4) as u32;
+    }
+    let parsed = std::env::var("LARP_RT_THROTTLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(1, |n| n.clamp(1, 4));
+    let _ = RT_UPDATE_RATE.compare_exchange(0, parsed, Ordering::Relaxed, Ordering::Relaxed);
+    RT_UPDATE_RATE.load(Ordering::Relaxed).clamp(1, 4) as u32
+}
 
 /// Enables (`true`) or bypasses (`false`, binds empty TLAS & skips per-frame TLAS builds)
 /// hardware ray queries live.
@@ -3426,11 +3449,30 @@ mod indexed_table_tests {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let perform_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
     if LIVE_TRACE_EMPTY.load(Ordering::Relaxed) {
-        // Live Hardware Ray Queries are off: skip per-frame world TLAS builds and their
-        // `INSTANCES` compute passes + UAV barriers, while keeping BLAS builds intact so
-        // re-enabling Live RT in Control Center restores ray tracing on the next frame.
-        jobs.retain(|j| !j.top);
+        // Live Hardware Ray Queries are off: skip BOTH per-frame world TLAS rebuilds and
+        // per-frame dynamic BLAS refits (`PERFORM_UPDATE`), while keeping initial static BLAS
+        // builds/rehydrates intact so re-enabling Live RT restores full ray tracing next frame.
+        jobs.retain(|j| !j.top && (j.flags & perform_update) == 0);
+    } else {
+        let rate = u64::from(update_rate());
+        if rate > 1 && crate::frame::current() % rate != 0 {
+            // Half/third/quarter-rate RT updates: skip per-frame dynamic BLAS refits and
+            // skip TLAS rebuilds when a valid TLAS already exists for `j.dest` (first-ever
+            // TLAS builds and static BLAS builds/rehydrates always run immediately).
+            let map = map_read();
+            jobs.retain(|j| {
+                if (j.flags & perform_update) != 0 {
+                    return false;
+                }
+                if j.top {
+                    let has_existing = map.as_ref().is_some_and(|m| m.get(&j.dest).is_some_and(|s| s.top));
+                    return !has_existing;
+                }
+                true
+            });
+        }
     }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {

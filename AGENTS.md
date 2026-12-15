@@ -178,6 +178,7 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
 | `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); `all` on macOS by default, with `LARP_MESH_BATCH=1` batching consecutive draws into one compute encoder + one scoped buffer barrier + one render pass |
 | `CALVADOS_RT=off` | Forwarded to `LARP_RT=off`: traces rays against an empty TLAS (optional FPS/diagnostic toggle; hardware RT stays on by default) |
+| `LARP_RT_THROTTLE=1\|2\|3\|4` | Live RT dynamic BLAS/TLAS update rate (`1` = every frame, `2` = half rate, `3` = third, `4` = quarter; also live in Control Center Tab 3) |
 | `CALVADOS_RESOLUTION=WxH` | Output resolution (`WxH` from `640x360` to `7680x4320`, `native`, or `auto`); default auto-detects any monitor aspect (`16:9`, `16:10`, `21:9`, `32:9`) |
 | `CALVADOS_DISPLAY=<n>` | Target monitor index (`0` = primary display, `1..N` = 1-based macOS display index; also live-movable in Control Center) |
 | `CALVADOS_ULTRAWIDE=0` | Force 16:9 instead of auto-detecting a non-16:9 display |

@@ -67,6 +67,7 @@ pub struct Settings {
 
     // ---- Ray Tracing, Shaders & Post-Processing ----
     pub rt_live_trace: bool,      // live ray-query toggle (empty TLAS when off) (live)
+    pub rt_update_rate: u32,      // 1=Every frame, 2=Half (1/2), 3=Third (1/3), 4=Quarter (1/4) (live)
     pub rt_bvh_startup: bool,     // startup BVH building (CALVADOS_RT) (restart)
     pub mesh_batch: bool,         // LARP_MESH_BATCH (live)
     pub async_compute: bool,      // LARP_ASYNC_COMPUTE (restart)
@@ -153,6 +154,7 @@ impl Default for Settings {
             game_frame_rate_cap: 0,
 
             rt_live_trace: true,
+            rt_update_rate: 1,
             rt_bvh_startup: true,
             mesh_batch: true,
             async_compute: false,
@@ -280,6 +282,7 @@ impl Settings {
                 "game_frame_rate_cap" => if let Ok(n) = val.parse::<u32>() { s.game_frame_rate_cap = n.min(120); },
 
                 "rt_live_trace" => if let Some(b) = parse_bool(val) { s.rt_live_trace = b; },
+                "rt_update_rate" => if let Ok(n) = val.parse::<u32>() { s.rt_update_rate = n.clamp(1, 4); },
                 "rt_bvh_startup" => if let Some(b) = parse_bool(val) { s.rt_bvh_startup = b; },
                 "mesh_batch" => if let Some(b) = parse_bool(val) { s.mesh_batch = b; },
                 "async_compute" => if let Some(b) = parse_bool(val) { s.async_compute = b; },
@@ -381,6 +384,7 @@ game_traffic_density = {:.2}
 game_title_scaling_mode = {}
 game_frame_rate_cap = {}
 rt_live_trace = {}
+rt_update_rate = {}
 rt_bvh_startup = {}
 mesh_batch = {}
 async_compute = {}
@@ -460,6 +464,7 @@ hitch_threshold_ms = {}
             self.game_title_scaling_mode,
             self.game_frame_rate_cap,
             b(self.rt_live_trace),
+            self.rt_update_rate,
             b(self.rt_bvh_startup),
             b(self.mesh_batch),
             b(self.async_compute),
@@ -640,7 +645,11 @@ pub fn init_early() {
     if s.vram_budget_gb > 0 {
         larp_gpu::cardmem::ask(Some(u64::from(s.vram_budget_gb) << 30));
     }
+    if let Ok(v) = std::env::var("LARP_RT_THROTTLE") && let Ok(n) = v.trim().parse::<u32>() {
+        s.rt_update_rate = n.clamp(1, 4);
+    }
     larp_gpu::rt_set_live_trace(s.rt_live_trace);
+    larp_gpu::rt_set_update_rate(s.rt_update_rate);
     larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
     larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
     crate::host::wasapi::set_master_volume(s.master_volume);
@@ -733,6 +742,7 @@ pub fn apply_live(s: &Settings) {
 
     // Ray Tracing, Shaders & Memory
     larp_gpu::rt_set_live_trace(s.rt_live_trace);
+    larp_gpu::rt_set_update_rate(s.rt_update_rate);
     larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
     larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
     larp_gpu::cardmem::ask_texture_drop(s.texture_mip_drop);
@@ -845,6 +855,7 @@ mod tests {
             game_title_scaling_mode: 1,
             game_frame_rate_cap: 60,
             rt_live_trace: false,
+            rt_update_rate: 3,
             rt_bvh_startup: false,
             mesh_batch: false,
             async_compute: true,
@@ -920,6 +931,7 @@ mod tests {
         assert_eq!(parsed.game_title_scaling_mode, orig.game_title_scaling_mode);
         assert_eq!(parsed.game_frame_rate_cap, orig.game_frame_rate_cap);
         assert_eq!(parsed.rt_live_trace, orig.rt_live_trace);
+        assert_eq!(parsed.rt_update_rate, orig.rt_update_rate);
         assert_eq!(parsed.rt_bvh_startup, orig.rt_bvh_startup);
         assert_eq!(parsed.mesh_batch, orig.mesh_batch);
         assert_eq!(parsed.async_compute, orig.async_compute);
