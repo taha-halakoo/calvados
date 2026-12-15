@@ -13,6 +13,7 @@
 //! [`crate::patch`], larp-gpu for larp-hle).
 
 mod bvh;
+mod copyback;
 pub mod game_settings;
 mod heap_events;
 mod memory;
@@ -113,6 +114,10 @@ pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
     rest::view_pool_free(&hash, base);
     rest::stream_band_choice(&hash, base);
     weather::install(&hash, base);
+    match copyback::install(&hash, base) {
+        Ok(()) => applied.push("copies back (water & GPU readback)"),
+        Err(e) => eprintln!("calvados: hooks: copies back not applied ({e}): CPU water/texture readbacks stay uncopied"),
+    }
     rest::video_planes(&hash, base);
     heap_events::heap_events(&hash, base);
     applied.push("view pool frees, stream bands, weather, video planes, heap events");

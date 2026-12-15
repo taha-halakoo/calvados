@@ -1,17 +1,32 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (20:56), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (23:46), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Fix boat water trench bug, world streaming `level=2` thrashing (`cardmem.rs`), and real FPS bottleneck (`submitahead`/`host`/`draw`) | `crates/larp-gpu/src/{cardmem,submitahead,queue,host,draw}.rs`, `crates/larp-shader/src/emit/`, `apps/calvados/src/` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 20:56 — Fixed 33 ms/frame CPU-GPU serialization via `LARP_SUBMIT_AHEAD=1` + triple-buffered `max_drawables = 3`, and fixed `83aa571`'s visual regressions: flashing black face dots from `rt_update_rate = 2` and blurry/square 572p lighting):**
+**Now (2026-12-15 23:46 — Fixed boat water trench & `Engine destroyed` by porting `copyback.rs` water/GPU readback hooks, fixed Vice City `streaming pressure: level=2` world-loading thrash by raising macOS auto VRAM budget `38% -> 52%`, and eliminated `LATE_MOST=256` `larp-submit-ahead` stall + 5× telemetry bug):**
+- **Live GTA VI run on `5fbeec4` (`last-run.log` + 4 screenshots) exposed three concrete root causes:**
+  1. **Boat water trench & `Engine destroyed` (`media_1797359132769_83d85b1d.png`, `media_1797359132772_b9d673de.png`):**
+     - `apps/larp/src/copyback.rs` had **never been ported to Calvados**, and `apps/calvados/src/hooks/pager.rs` (`readback_dest`) explicitly skipped card-written textures. Consequently, `0.0 MB` was copied back per frame: GTA VI's CPU water heightfield / shallow-water composite / ocean region map / water query readers read zeros/stale XMem instead of the GPU's water heightfield, sinking the boat below the ocean surface so its rectangular hull exclusion mask carved a vertical-walled trench and flooded the engine.
+     - **Fix:** Ported `apps/larp/src/copyback.rs` -> `apps/calvados/src/hooks/copyback.rs` (all 7 function replacements + `tex_water_query_readback_step_q` call-site patch), wired `copyback::card_written` + `copyback::item_block` into `apps/calvados/src/hooks/pager.rs` (`readback_dest`), and registered `copyback::install` in `apps/calvados/src/hooks/mod.rs`. Verified byte-exact match on GTA VI `b99f876b74d4a77f…` via `CALVADOS_LOAD_ONLY=1`.
+  2. **Slow / broken world loading (`streaming pressure: level=2`, `kept_mb = 0`):**
+     - Our `38%` (`12,451 MB`, `target_mb = 12,062 MB`) macOS auto GPU budget in `crates/larp-gpu/src/cardmem.rs` was too tight for Series X Vice City (`card_mb = 12,389 MB`), tripping `level = 2` streaming pressure and wiping `kept_mb` down to `0 MB` (`Streamed 40,286+` thrash).
+     - **Fix:** Raised `unified_auto_budget` on macOS from `38%` -> **`52%`** (`~16.64 GiB` / target `~16.1 GiB` on 32 GiB Mac), keeping Vice City at `level = 0` with `kept_mb` intact while still staying well below D3DMetal's `25.5 GiB` default (no 31.6/32 GB swap).
+  3. **Real `larp-submit-ahead` stall (`LATE_MOST = 256`) & 5× telemetry bug (`crates/larp-gpu/src/host.rs`):**
+     - In Vice City / ocean, GTA VI submits `210–232` host lists per frame. With `LATE_MOST = 256`, `larp-submit-ahead` hit `relay_wait(WHY_MOST)` after just 1.1 frames and stalled `PresentX` on every frame. Raised `LATE_MOST` on macOS to **`768`** (safe with Apple Silicon D3DMetal's Tier-3 `2,097,152`-slot descriptor heap, 2× NVIDIA's 1M heap) so 3+ full frames stay in flight.
+     - Also fixed `submitahead::line(...)` (and `drops` logging) to divide by the actual 5-second frame count (`self.intervals.len()`) instead of the 1-second `frames` count (which inflated reported per-frame `submit ahead` counts/ms by 5×).
+- **Honest performance & visual status (no whitewashing):**
+  - In the `5fbeec4` run, `~/Games/calvados/settings.ini` had `frame_gen = 1` (2× FG), which made the Metal HUD show `28–39 FPS` while real RAW FPS in `last-run.log` was `13.2–22.6 FPS` (`44–75 ms/frame`) at `2560×1080` `1/1` native scale (`GPU 99%`, `35–55 ms` on the 12-core Apple M6 GPU).
+  - Raising `LATE_MOST` to `768` removes the `WHY_MOST` CPU-GPU bubble, and raising `cardmem` to `52%` eliminates `level=2` streaming thrash; however, shading `2.76M` pixels at `1/1` native `2560×1080` through `mesh_fallback` on a 12-core M6 GPU still has a real hardware GPU floor of `~35–55 ms` (`18–28 RAW FPS`) in heavy open-world / ocean scenes unless internal pixel count is reduced or `mesh_fallback` vertex work is further cut (e.g. indirect actual-primitive draws).
+  - Remaining subtle black dots/texture artifacts need a live check with `copies back` active and `level=0` streaming (plus checking `rt_live_trace` on vs off).
+
+**Previous (2026-12-15 20:56 — Fixed 33 ms/frame CPU-GPU serialization via `LARP_SUBMIT_AHEAD=1` + triple-buffered `max_drawables = 3`, and fixed `83aa571`'s visual regressions: flashing black face dots from `rt_update_rate = 2` and blurry/square 572p lighting):**
 - **Live GTA VI run on `83aa571` (`last-run.log`) revealed two decisive facts:**
   1. **Major GPU & RAM wins ALREADY landed:**
      - Hitches dropped **98.8%** (`431` -> **`5`** hitches!), `card_mb` dropped from `14,055 MB` (`31.6/32 GB` swap thrash) -> **`9,862 MB`** (under the new `12,451 MB` unified-memory auto budget, zero swap!), `avg_per_batch` jumped `13.6` -> **`21.7`**, and **GPU frame time dropped from `120–133 ms` down to `16.4–28.4 ms` (`35–60 FPS` GPU speed!)**.

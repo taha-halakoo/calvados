@@ -1357,3 +1357,22 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2560x1080 (21:9, UI 5120x2160, hud=scaled-4k, 116 patches)`, `crowd 50%, traffic 50%`.
 - Open: Live run to verify `submit ahead (LARP_SUBMIT_AHEAD)` CPU+GPU overlap FPS gain and confirm zero flashing black face dots & crisp lighting/shadows at `2560×1080`.
+
+## 2026-12-15 (23:46), Antigravity (Gemini 4 Neon)
+- Done:
+  1. **Ported GPU→CPU water & texture readback hooks (`apps/calvados/src/hooks/{copyback.rs,pager.rs,mod.rs}`):**
+     - Ported `apps/larp/src/copyback.rs` to `apps/calvados/src/hooks/copyback.rs` (`extern "win64"`, `crate::patch::{replace, call_site}`, `larp_gpu::copyback::buffers`): replaces all 7 water/readback functions (`tex_water_query_item_create`, `tex_rtgt_cpu_view_init_q`, `tex_water_query_cpu_views_setup_q`, `tex_water_uav_target_create_cpu_view_q`, `tex_water_targets_a_clear_cpu_q`, `gctx_copy_from_texture_memory_q`, `tex_readback_item_free_copy_dest_q`) and patches the `tex_cpu_address_of_q` call site inside `tex_water_query_readback_step_q`.
+     - Wired `copyback::card_written` + `copyback::item_block` into `apps/calvados/src/hooks/pager.rs` (`readback_dest`) and registered `copyback::install` in `apps/calvados/src/hooks/mod.rs`.
+  2. **Fixed Vice City `streaming pressure: level=2` thrashing (`crates/larp-gpu/src/cardmem.rs`):**
+     - Raised macOS `unified_auto_budget` from `38%` (`12.16 GiB`, which tripped `level = 2` and wiped `kept_mb = 0` as soon as Vice City hit `12,389 MB`) to **`52%`** (`~16.64 GiB` / target `~16.1 GiB` on a 32 GiB Mac), keeping Vice City at `level = 0` while still preventing 31.6/32 GB macOS swap. Updated unit test `unified_memory_auto_budget_leaves_headroom_for_title_ram`.
+  3. **Eliminated `LATE_MOST=256` `larp-submit-ahead` stall + fixed 5× telemetry bug (`crates/larp-gpu/src/host.rs`):**
+     - Raised `LATE_MOST` on macOS from `256` to **`768`** (GTA VI submits `210–232` host lists/frame in Vice City / ocean, so `256` stalled `larp-submit-ahead` inside `relay_wait(WHY_MOST)` after 1.1 frames and blocked `PresentX`; safe with Apple Silicon D3DMetal's Tier-3 `2,097,152`-slot view heap).
+     - Fixed `submitahead::line` (and `drops` logging) to divide by the actual 5-second frame count (`self.intervals.len()`) instead of the 1-second `frames` count.
+- Why: The `5fbeec4` live run showed (1) a giant rectangular vertical-walled water trench around the boat + `Engine destroyed` because `copyback.rs` was never ported (`0.0 MB` copied back per frame -> CPU buoyancy queries read zero/stale XMem and sank the boat below the ocean surface), (2) slow world loading from `streaming pressure: level=2` / `kept_mb=0` under the tight `38%` VRAM cap, and (3) `larp-submit-ahead` stalling on `LATE_MOST=256` every frame.
+- Checked:
+  - `cargo build --release --offline -p calvados --target x86_64-apple-darwin` & `cargo test --offline -p calvados --target x86_64-apple-darwin`: all passed.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: **22/22 live M6 probes OK**.
+  - `scripts/calvados-check-imports.sh`: OK.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: verified `copies back (water & GPU readback)` installed byte-exact on `b99f876b74d4a77f…`.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+- Open: Live user run to confirm (1) boat floats normally on the ocean surface with non-zero `copying back` MB/frame and zero rectangular water trench / `Engine destroyed`, (2) `card memory summary` stays at `level=0` with `kept_mb > 0` in Vice City, and (3) accurate per-frame `submit ahead` wait times with `LATE_MOST=768`. Further raw-FPS GPU wins beyond `~18–28 RAW FPS` at `2560×1080 1/1` require reducing `mesh_fallback` over-shaded vertices or internal render resolution.

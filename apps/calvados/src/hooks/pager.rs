@@ -95,8 +95,6 @@ extern "win64" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 
 /// In place of `xmem_readback_item_alloc_dest_q(item)`: sizes the item and says where the
 /// CPU reads the texture, as larp's replacement does (see its comment for the layouts).
-/// Its branch for textures the card writes needs larp's copy-back hook, not ported yet:
-/// such a texture is read in place, as the others.
 extern "win64" fn readback_dest(item: *mut u8) -> u64 {
     let g = globals();
     let calls = &g.readback;
@@ -136,6 +134,22 @@ extern "win64" fn readback_dest(item: *mut u8) -> u64 {
         let depth = if item.add(0xE).read() == 3 { u32::from(item.add(0xC).cast::<u16>().read_unaligned()) } else { 1 };
         item.add(0x24).cast::<u32>().write_unaligned(depth.wrapping_mul(height).wrapping_mul(pitch >> shift));
         item.add(0x50).cast::<u64>().write_unaligned(0);
+        // Card-written texture (water heightfields, shallow-water targets, query items):
+        // serve from larp-gpu's readback block in plain linear layout at the item's pitch.
+        let resource = texture.add(0x20).cast::<usize>().read_unaligned();
+        if super::copyback::card_written(resource) {
+            let mut block = [0u64; 4];
+            let b = block.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
+            b.add(8).write(0);
+            b.add(0xC).write(b.add(0xC).read() & !0x10);
+            b.add(0xE).write(texture.add(0x10).read() & 3);
+            b.add(0x18).cast::<u32>().write_unaligned(u32::from(texture.add(0xE).cast::<u16>().read_unaligned()));
+            b.add(0x1C).write(item.add(0x48).read());
+            let layout = getter(b);
+            set_getter(item, layout);
+            return super::copyback::item_block(item as usize, resource, layout);
+        }
         let mut block = [0u64; 4];
         let b = block.as_mut_ptr().cast::<u8>();
         b.cast::<u64>().write_unaligned(texture.add(0x38).cast::<u64>().read_unaligned());

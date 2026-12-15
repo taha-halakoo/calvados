@@ -170,14 +170,15 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 /// On Apple Silicon unified memory, D3DMetal reports ~80% of total RAM as the GPU budget
-/// (e.g. 25.5 GiB on a 32 GiB Mac), ignoring that GTA VI's CPU working set (~13.5 GiB),
-/// Rosetta 2, and macOS share the exact same physical RAM. When the user leaves VRAM Budget
-/// on Auto (`ASKED == 0`), cap the automatic GPU budget to 38% of total physical RAM
-/// (minimum 6 GiB, e.g. ~12.16 GiB on a 32 GiB Mac) so total system RAM stays comfortably
-/// below 26/32 GiB instead of hitting 31.6/32 GiB and thrashing macOS swap.
+/// (e.g. 25.5 GiB on a 32 GiB Mac), ignoring that GTA VI's CPU working set, Rosetta 2,
+/// and macOS share the exact same physical RAM. When the user leaves VRAM Budget on Auto
+/// (`ASKED == 0`), cap the automatic GPU budget to 52% of total physical RAM (minimum 6 GiB,
+/// e.g. ~16.64 GiB / target ~16.1 GiB on a 32 GiB Mac): high enough that open-world Vice City
+/// (~12–14 GiB `card_mb`) stays at streaming pressure `level = 0` with `kept_mb` intact
+/// (38% / 12.16 GiB tripped `level = 2` thrashing), while still preventing 31.6/32 GiB swap.
 #[cfg(target_os = "macos")]
 fn unified_auto_budget(total_ram: u64) -> u64 {
-    ((total_ram.saturating_mul(38)) / 100).max(6u64 << 30)
+    ((total_ram.saturating_mul(52)) / 100).max(6u64 << 30)
 }
 
 #[cfg(target_os = "macos")]
@@ -850,11 +851,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn unified_memory_auto_budget_leaves_headroom_for_title_ram() {
-        // 32 GiB Mac -> ~12.16 GiB GPU budget (keeps total RAM well under 32 GiB, no swap thrash)
+        // 32 GiB Mac -> ~16.64 GiB GPU budget (keeps Vice City at level=0 while avoiding 31.6/32 GiB swap)
         let cap32 = unified_auto_budget(32u64 << 30);
-        assert!(cap32 >= (12u64 << 30) && cap32 <= (13u64 << 30), "32G cap={}", cap32 >> 20);
-        // 16 GiB Mac -> >= 6 GiB floor
+        assert!(cap32 >= (16u64 << 30) && cap32 <= (17u64 << 30), "32G cap={}", cap32 >> 20);
+        // 16 GiB Mac -> ~8.32 GiB GPU budget (>= 6 GiB floor)
         let cap16 = unified_auto_budget(16u64 << 30);
-        assert!(cap16 >= (6u64 << 30) && cap16 <= (7u64 << 30), "16G cap={}", cap16 >> 20);
+        assert!(cap16 >= (8u64 << 30) && cap16 <= (9u64 << 30), "16G cap={}", cap16 >> 20);
     }
 }

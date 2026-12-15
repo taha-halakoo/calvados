@@ -4231,6 +4231,13 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
+/// On macOS, GTA VI submits ~210–232 host lists per frame in Vice City / ocean, so 256
+/// stalled `larp-submit-ahead` inside `relay_wait(WHY_MOST)` after ~1.1 frames and blocked
+/// `PresentX`. With Apple Silicon D3DMetal's Tier-3 2,097,152-slot descriptor heap (2x
+/// NVIDIA's 1M heap), 768 safely keeps 3+ full frames in flight without slot exhaustion.
+#[cfg(target_os = "macos")]
+const LATE_MOST: usize = 768;
+#[cfg(not(target_os = "macos"))]
 const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
@@ -14480,14 +14487,15 @@ impl Meter {
             // Over the same 5 s window (drain here, not on every frame, so single-frame drops are never lost).
             #[cfg(any(feature = "diagnostics", target_os = "macos"))]
             let drops = crate::pipeline::take_drops();
+            let five_sec_frames = (self.intervals.len() as f64).max(frames);
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(five_sec_frames);
             crate::reflex::line();
             // On macOS without the diagnostics feature: why draws find no host pipeline
             // (a shader that does not translate, or the host refused the pipeline).
             #[cfg(all(target_os = "macos", not(feature = "diagnostics")))]
             for (why, n) in drops.iter().take(12) {
-                tracing::info!("draws dropped without a host pipeline: {:.1} a frame, {why}", *n as f64 / frames);
+                tracing::info!("draws dropped without a host pipeline: {:.1} a frame, {why}", *n as f64 / five_sec_frames);
             }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
