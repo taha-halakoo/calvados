@@ -376,10 +376,25 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
-    let unit = if backend == DLSS { 1 } else { GRID };
+    // On macOS, round DLSS/MetalFX render dimensions to even pixels (`unit = 2`) and clamp
+    // to `>= ceil(output / 3.0)` (MTLFXTemporalScaler's documented 3.0x maximum upscale ratio)
+    // so odd half-res render target sizes (e.g. 1135x475) and >3x scales never occur.
+    let unit = if backend == DLSS {
+        if cfg!(target_os = "macos") { 2 } else { 1 }
+    } else {
+        GRID
+    };
+    let min_side = |output: i32| -> i32 {
+        if cfg!(target_os = "macos") && backend == DLSS {
+            let ceil_third = (output + 2) / 3;
+            ((ceil_third + unit - 1) / unit).max(1)
+        } else {
+            1
+        }
+    };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
-        lines.min(output / unit).max(1) * unit
+        lines.min(output / unit).max(min_side(output)) * unit
     };
     (side(width), side(height))
 }
@@ -1666,15 +1681,16 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::debug!(
+            tracing::info!(
                 render = format_args!("{}x{}", render[0], render[1]),
                 upscale = format_args!("{}x{}", upscale[0], upscale[1]),
-                jitter = format_args!("{} {}", jitter[0], jitter[1]),
-                motion_scale = format_args!("{} {}", scale[0], scale[1]),
+                jitter = format_args!("{:.4} {:.4}", jitter[0], jitter[1]),
+                motion_scale = format_args!("{:.3} {:.3}", scale[0], scale[1]),
                 frame_ms,
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
+                reactive_given = !reactive.is_null(),
                 upscaler = if ctx.fsr.is_some() {
                     "FSR"
                 } else if ctx.xess.is_some() {
@@ -1882,10 +1898,35 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
                 let sr_reset = feature.needs_reset(dispatch, sr_reset);
                 set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-                // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.evaluated(dispatch, result);
-                (result, sr_reset)
+                #[cfg(target_os = "macos")]
+                {
+                    // Flush prior title render/compute encoders on D3DMetal before MetalFX
+                    // (`MDETemporalScaler`) reads Color/Depth/MotionVectors, and flush MetalFX's
+                    // writes immediately after so RCAS / tonemap never read stale pixels.
+                    use windows::Win32::Graphics::Direct3D12::*;
+                    let uav_all = || D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(None),
+                            }),
+                        },
+                    };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    // SAFETY: an open host list, a live feature and its map.
+                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    feature.evaluated(dispatch, result);
+                    (result, sr_reset)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    // SAFETY: an open host list, a live feature and its map.
+                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    feature.evaluated(dispatch, result);
+                    (result, sr_reset)
+                }
             };
             state.after_foreign(list);
             list.hold(Box::new(feature));
@@ -2314,6 +2355,214 @@ pub(crate) fn selftest() -> String {
         Ok(format!("ok (raw={raw:#010x}, rgb=[{r:.3},{g:.3},{b:.3}])"))
     })();
 
+    // 1c. Multi-frame MetalFX scale-factor probe on 3440x1440 R9G9B9E5 (reproduces 4.0x, 3.03x, 2.996x, 2.0x).
+    let sr_scales_status = (|| -> Result<String, String> {
+        let mut results = Vec::new();
+        let (out_w, out_h) = (3440u32, 1440u32);
+        let Some(out_tex) = make_tex(out_w, out_h, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+            return Err("out_tex alloc failed".into());
+        };
+        let Some(final_tex) = make_tex(out_w, out_h, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+            return Err("final_tex alloc failed".into());
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total_bytes = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&out_tex.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total_bytes)) };
+        let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb_opt: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_opt) }
+            .map_err(|e| format!("rb_s: {e}"))?;
+        let rb = rb_opt.ok_or("rb_s null")?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 3,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv_step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv0 = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step };
+        let rtv2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv0.ptr + rtv_step * 2 };
+        let tr = |r: &ID3D12Resource, b: D3D12_RESOURCE_STATES, a: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: b,
+                    StateAfter: a,
+                }),
+            },
+        };
+        let decode_r9 = |raw: u32| -> [f32; 3] {
+            let exp = (raw >> 27) as i32 - 24;
+            let s = 2.0f32.powi(exp);
+            [(raw & 0x1ff) as f32 * s, ((raw >> 9) & 0x1ff) as f32 * s, ((raw >> 18) & 0x1ff) as f32 * s]
+        };
+
+        for (in_w, in_h, pq, with_rcas) in [(1148u32, 480u32, 3i32, false), (1720, 720, 0, true)] {
+            let (Some(c), Some(d), Some(m)) = (
+                make_tex(in_w, in_h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_tex(in_w, in_h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_tex(in_w, in_h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ) else {
+                results.push(format!("{in_w}x{in_h}:alloc_err"));
+                continue;
+            };
+            unsafe {
+                host.device.CreateRenderTargetView(&c, None, rtv0);
+                host.device.CreateRenderTargetView(&d, None, rtv1);
+                host.device.CreateRenderTargetView(&m, None, rtv2);
+            }
+            let mut params = std::ptr::null_mut();
+            let mut handle = std::ptr::null_mut();
+            let create_list = host.new_list().map_err(|e| format!("cl: {e}"))?;
+            let create_r = {
+                let _held = lock();
+                let r = unsafe { (ngx.allocate)(&mut params) };
+                if !succeeded(r) || params.is_null() {
+                    r
+                } else {
+                    let map = Map { params, layout: ngx.layout };
+                    map.set_u32(c"CreationNodeMask", 1);
+                    map.set_u32(c"VisibilityNodeMask", 1);
+                    map.set_u32(c"Width", in_w);
+                    map.set_u32(c"Height", in_h);
+                    map.set_u32(c"OutWidth", out_w);
+                    map.set_u32(c"OutHeight", out_h);
+                    map.set_i32(c"PerfQualityValue", pq);
+                    map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE);
+                    unsafe { (ngx.create)(create_list.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) }
+                }
+            };
+            create_list.close();
+            host.execute(&[&create_list]);
+            if !succeeded(create_r) || handle.is_null() {
+                if !params.is_null() {
+                    let _held = lock();
+                    unsafe { let _ = (ngx.destroy)(params); }
+                }
+                results.push(format!("{in_w}x{in_h}:create={create_r:#x}"));
+                continue;
+            }
+            let frame_colors = [[0.9f32, 0.1, 0.1, 1.0], [0.1, 0.9, 0.1, 1.0], [0.1, 0.1, 0.9, 1.0]];
+            let mut f_out = Vec::new();
+            for (fi, col) in frame_colors.iter().enumerate() {
+                let list = host.new_list().map_err(|e| format!("fl: {e}"))?;
+                unsafe {
+                    if fi > 0 {
+                        list.list.ResourceBarrier(&[
+                            tr(&c, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            tr(&d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            tr(&m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        ]);
+                    }
+                    list.list.ClearRenderTargetView(rtv0, col, None);
+                    list.list.ClearRenderTargetView(rtv1, &[0.5, 0.0, 0.0, 0.0], None);
+                    list.list.ClearRenderTargetView(rtv2, &[0.0, 0.0, 0.0, 0.0], None);
+                    list.list.ResourceBarrier(&[
+                        tr(&c, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        tr(&d, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        tr(&m, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    ]);
+                }
+                let eval_r = {
+                    let _held = lock();
+                    let map = Map { params, layout: ngx.layout };
+                    set_eval_common(
+                        &map,
+                        c.as_raw(),
+                        out_tex.as_raw(),
+                        d.as_raw(),
+                        m.as_raw(),
+                        None,
+                        [0.0, 0.0],
+                        [1.0, 1.0],
+                        [in_w, in_h],
+                        16.6,
+                        1.0,
+                        fi == 0,
+                    );
+                    let uav_all = || D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(None),
+                            }),
+                        },
+                    };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    let r = unsafe { (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null()) };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    r
+                };
+                let read_tex = if with_rcas {
+                    let mut st = crate::draw::State::default();
+                    crate::sharpen::record_from(&list, &mut st, &out_tex, final_tex.as_raw(), true, 0.35, crate::sharpen::Mode::Rcas);
+                    &final_tex
+                } else {
+                    &out_tex
+                };
+                unsafe {
+                    list.list.ResourceBarrier(&[tr(read_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(read_tex.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.list.ResourceBarrier(&[tr(read_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                list.note_gpu_work();
+                list.keep(&c);
+                list.keep(&d);
+                list.keep(&m);
+                list.keep(&out_tex);
+                list.keep(&final_tex);
+                list.keep(&rb);
+                list.close();
+                host.execute(&[&list]);
+                let raw = unsafe {
+                    let mut p = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut p)).map_err(|e| format!("m: {e}"))?;
+                    let off = fp.Offset as usize + (out_h as usize / 2) * fp.Footprint.RowPitch as usize + (out_w as usize / 2) * 4;
+                    let v = *((p as *const u8).add(off) as *const u32);
+                    rb.Unmap(0, None);
+                    v
+                };
+                let rgb = decode_r9(raw);
+                f_out.push(format!("f{fi}(r={eval_r:#x})=[{:.2},{:.2},{:.2}]", rgb[0], rgb[1], rgb[2]));
+            }
+            let _held = lock();
+            unsafe {
+                let _ = (ngx.release)(handle);
+                let _ = (ngx.destroy)(params);
+            }
+            results.push(format!("{in_w}x{in_h}:{}", f_out.join(",")));
+        }
+        Ok(results.join(" | "))
+    })();
+
     // 2. Test Frame Generation (MetalFX Frame Interpolation or GPU Motion-Vector Frame Gen 2x)
     #[cfg(target_os = "macos")]
     let fg_status = (|| -> Result<String, String> {
@@ -2362,7 +2611,7 @@ pub(crate) fn selftest() -> String {
     #[cfg(not(target_os = "macos"))]
     let fg_status: Result<String, String> = Ok("n/a".into());
 
-    format!("SR={sr_status:?}, SR67={sr67_status:?}, FG={fg_status:?} ({prepared})")
+    format!("SR={sr_status:?}, SR67={sr67_status:?}, SR_SCALES={sr_scales_status:?}, FG={fg_status:?} ({prepared})")
 }
 
 #[cfg(test)]

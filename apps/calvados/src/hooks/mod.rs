@@ -13,6 +13,7 @@
 //! [`crate::patch`], larp-gpu for larp-hle).
 
 mod bvh;
+pub mod game_settings;
 mod heap_events;
 mod memory;
 mod mips;
@@ -24,7 +25,7 @@ mod rest;
 mod streamed;
 mod tables;
 pub mod ultrawide;
-mod upscaler;
+pub mod upscaler;
 mod watchdog;
 mod weather;
 
@@ -64,6 +65,11 @@ pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
         Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
         Ok(None) => {}
         Err(e) => eprintln!("calvados: hooks: upscaler not applied ({e}): title keeps its own upscaler"),
+    }
+    match game_settings::install(&hash, base) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: native game settings not applied ({e})"),
     }
     match memory::range_allocator(&hash, base) {
         Ok(()) => applied.push("range allocator locked"),

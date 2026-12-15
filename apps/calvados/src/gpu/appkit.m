@@ -55,6 +55,42 @@ static void install_appkit_exception_guard(void) {
 - (void)menuOpenControlCenter:(id)sender;
 - (void)menuToggleOverlay:(id)sender;
 @end
+static NSWindow *title_window;
+static NSView *title_view;
+static CAMetalLayer *title_layer;
+static CGFloat g_output_aspect = 16.0 / 9.0;
+static _Atomic uint32_t g_scaling_mode = 0; // 0 = Aspect Fit (no stretch), 1 = Fill/Crop, 2 = Stretch
+static _Atomic uint32_t g_target_display = 0; // 0 = Main/Primary display, 1..N = 1-based display index
+
+static void apply_layer_gravity_on_main(void) {
+    if (!title_layer) return;
+    uint32_t mode = atomic_load(&g_scaling_mode);
+    CALayerContentsGravity grav = kCAGravityResizeAspect;
+    NSViewLayerContentsPlacement place = NSViewLayerContentsPlacementScaleProportionallyToFit;
+    if (mode == 1) {
+        grav = kCAGravityResizeAspectFill;
+        place = NSViewLayerContentsPlacementScaleProportionallyToFill;
+    } else if (mode == 2) {
+        grav = kCAGravityResize;
+        place = NSViewLayerContentsPlacementScaleAxesIndependently;
+    }
+    title_layer.contentsGravity = grav;
+    title_layer.masksToBounds = YES;
+    if (title_view) {
+        title_view.layerContentsPlacement = place;
+    }
+}
+
+static NSScreen *screen_for_target_display(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) return [NSScreen mainScreen];
+    uint32_t target = atomic_load(&g_target_display);
+    if (target == 0) return [NSScreen mainScreen] ?: screens[0];
+    NSUInteger idx = (NSUInteger)(target - 1);
+    if (idx < screens.count) return screens[idx];
+    return [NSScreen mainScreen] ?: screens[0];
+}
+
 @implementation CalvadosWindowDelegate
 - (void)menuOpenControlCenter:(id)sender {
     (void)sender;
@@ -65,6 +101,40 @@ static void install_appkit_exception_guard(void) {
     (void)sender;
     extern void calvados_overlay_toggle(void);
     calvados_overlay_toggle();
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)note {
+    NSWindow *w = note.object;
+    if (w == title_window) {
+        w.contentAspectRatio = NSMakeSize(0, 0);
+        apply_layer_gravity_on_main();
+    }
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)note {
+    if (note.object == title_window) {
+        if (title_layer) title_layer.contentsScale = title_window.backingScaleFactor;
+        apply_layer_gravity_on_main();
+    }
+}
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+    NSWindow *w = note.object;
+    if (w == title_window) {
+        if (atomic_load(&g_scaling_mode) == 0 && g_output_aspect > 0.1) {
+            w.contentAspectRatio = NSMakeSize(g_output_aspect, 1.0);
+        }
+        if (title_layer) title_layer.contentsScale = w.backingScaleFactor;
+        apply_layer_gravity_on_main();
+    }
+}
+- (void)windowDidResize:(NSNotification *)note {
+    if (note.object == title_window) {
+        apply_layer_gravity_on_main();
+    }
+}
+- (void)windowDidChangeScreen:(NSNotification *)note {
+    if (note.object == title_window && title_layer) {
+        title_layer.contentsScale = title_window.backingScaleFactor;
+        apply_layer_gravity_on_main();
+    }
 }
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
@@ -89,8 +159,6 @@ static _Atomic uint32_t cursor_norm_y_bits = 0x3f000000u; // 0.5f
 static _Atomic int cursor_locked;   // 1 when game wants cursor capture for 1:1 mouse look
 static _Atomic int cursor_engaged;  // 1 only after clicking inside the game canvas (released on resign/Cmd/F6/Esc)
 static _Atomic int cursor_actually_locked; // 1 while CGAssociateMouse(false) + NSCursor hide is active
-static NSWindow *title_window;
-static CAMetalLayer *title_layer;
 void calvados_overlay_attach(NSWindow *window);
 void calvados_overlay_toggle(void);
 void calvados_overlay_next_corner(void);
@@ -577,6 +645,39 @@ uint32_t calvados_display_get_max_drawables(void) {
     return v;
 }
 
+void calvados_display_set_scaling_mode(uint32_t mode) {
+    uint32_t clamped = mode <= 2 ? mode : 0;
+    atomic_store(&g_scaling_mode, clamped);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        apply_layer_gravity_on_main();
+        if (title_window && (title_window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+            title_window.contentAspectRatio = (clamped == 0 && g_output_aspect > 0.1)
+                ? NSMakeSize(g_output_aspect, 1.0)
+                : NSMakeSize(0, 0);
+        }
+    });
+}
+
+uint32_t calvados_display_get_scaling_mode(void) {
+    return atomic_load(&g_scaling_mode);
+}
+
+void calvados_display_set_target(uint32_t target_index) {
+    atomic_store(&g_target_display, target_index);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!title_window || (title_window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+        NSScreen *scr = screen_for_target_display();
+        if (!scr) return;
+        NSRect vis = scr.visibleFrame;
+        NSRect fr = title_window.frame;
+        CGFloat x = vis.origin.x + (vis.size.width - fr.size.width) * 0.5;
+        CGFloat y = vis.origin.y + (vis.size.height - fr.size.height) * 0.5;
+        [title_window setFrameOrigin:NSMakePoint(x, y)];
+        if (title_layer) title_layer.contentsScale = title_window.backingScaleFactor;
+        apply_layer_gravity_on_main();
+    });
+}
+
 void calvados_display_set_fullscreen(int on) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!title_window) return;
@@ -654,12 +755,16 @@ void *calvados_window_create(const char *title, int width, int height) {
     NSString *name = [[NSString alloc] initWithUTF8String:title];
     on_main(^{
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSRect screen = NSScreen.mainScreen.visibleFrame;
+        NSScreen *scr = screen_for_target_display();
+        NSRect screen = scr ? scr.visibleFrame : NSScreen.mainScreen.visibleFrame;
         CGFloat aspect = (width > 0 && height > 0) ? (CGFloat)width / height : 16.0 / 9.0;
-        CGFloat w = screen.size.width * 0.75, h = w / aspect;
-        if (h > screen.size.height * 0.75) { h = screen.size.height * 0.75; w = h * aspect; }
+        g_output_aspect = aspect;
+        CGFloat w = screen.size.width * 0.78, h = w / aspect;
+        if (h > screen.size.height * 0.80) { h = screen.size.height * 0.80; w = h * aspect; }
+        CGFloat x = screen.origin.x + (screen.size.width - w) * 0.5;
+        CGFloat y = screen.origin.y + (screen.size.height - h) * 0.5;
         NSWindow *win = [[NSWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, w, h)
+            initWithContentRect:NSMakeRect(x, y, w, h)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                 NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                         backing:NSBackingStoreBuffered
@@ -667,17 +772,19 @@ void *calvados_window_create(const char *title, int width, int height) {
         win.releasedWhenClosed = NO;
         win.title = name;
         win.delegate = delegate;
-        win.contentAspectRatio = NSMakeSize(aspect, 1.0);
-        [win center];
+        win.backgroundColor = [NSColor blackColor];
+        if (atomic_load(&g_scaling_mode) == 0) {
+            win.contentAspectRatio = NSMakeSize(aspect, 1.0);
+        }
         // The content: a container holding the Metal view and, above it, the overlay's HUD.
         NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
         container.wantsLayer = YES;
+        container.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         win.contentView = container;
         [container release];
         NSView *view = [[[NSView alloc] initWithFrame:container.bounds] autorelease];
         view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [container addSubview:view];
-        view.wantsLayer = YES;
         CAMetalLayer *layer = [CAMetalLayer layer];
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         layer.device = device;
@@ -691,16 +798,19 @@ void *calvados_window_create(const char *title, int width, int height) {
         if ([layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
             layer.displaySyncEnabled = want_vsync;
         }
-        layer.contentsScale = win.backingScaleFactor;
         CGFloat scale = win.backingScaleFactor;
+        layer.contentsScale = scale;
         layer.drawableSize = CGSizeMake(width > 0 ? width : w * scale, height > 0 ? height : h * scale);
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        // The title's frames scaled to the window at their own aspect (bars where the
-        // display's differs: a 16:9 picture on a 21:9 display).
-        layer.contentsGravity = kCAGravityResizeAspect;
+        // Layer-hosting NSView: assign `view.layer = layer` BEFORE `view.wantsLayer = YES` so
+        // AppKit does NOT treat it as a layer-backed view and overwrite `contentsGravity` back
+        // to `kCAGravityResize` (stretching) on window resize or fullscreen transitions.
         view.layer = layer;
+        view.wantsLayer = YES;
         title_window = win;
+        title_view = view;
         title_layer = layer;
+        apply_layer_gravity_on_main();
         [win makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         // Allow entering macOS fullscreen anytime via the green title-bar button, while
@@ -739,7 +849,19 @@ void *calvados_window_layer(void *w) { return ((CalvadosWindow *)w)->layer; }
 void calvados_layer_configure(void *layer, unsigned long format, double width, double height) {
     CAMetalLayer *l = layer;
     if (format) l.pixelFormat = format;
-    if (width > 0 && height > 0) l.drawableSize = CGSizeMake(width, height);
+    if (width > 0 && height > 0) {
+        l.drawableSize = CGSizeMake(width, height);
+        g_output_aspect = width / height;
+        if (l == title_layer) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                apply_layer_gravity_on_main();
+                if (title_window && (title_window.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
+                    atomic_load(&g_scaling_mode) == 0) {
+                    title_window.contentAspectRatio = NSMakeSize(g_output_aspect, 1.0);
+                }
+            });
+        }
+    }
 }
 
 void calvados_layer_size(void *layer, double *width, double *height) {
@@ -753,8 +875,67 @@ void *calvados_layer_next_drawable(void *layer) {
     return [(CAMetalLayer *)layer nextDrawable];
 }
 
-// The main display's current mode, in pixels.
+// Number of online macOS displays (safe from any thread).
+uint32_t calvados_display_count(void) {
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(0, NULL, &count) != kCGErrorSuccess || count == 0) {
+        return 1;
+    }
+    return count;
+}
+
+// Info for online display `index` (0-based): physical pixel WxH, refresh Hz, main flag, and
+// human-readable display name. Safe from any thread.
+int32_t calvados_display_info(uint32_t index, uint32_t *width, uint32_t *height, uint32_t *hz,
+                              int32_t *is_main, char *name_out, size_t name_cap) {
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    CGDirectDisplayID did = CGMainDisplayID();
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess && index < count) {
+        did = ids[index];
+    } else if (index > 0) {
+        return 0;
+    }
+    CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
+    if (!m) return 0;
+    uint32_t pw = (uint32_t)CGDisplayModeGetPixelWidth(m);
+    uint32_t ph = (uint32_t)CGDisplayModeGetPixelHeight(m);
+    double r = CGDisplayModeGetRefreshRate(m);
+    CGDisplayModeRelease(m);
+    if (width) *width = pw;
+    if (height) *height = ph;
+    if (hz) *hz = r > 0 ? (uint32_t)(r + 0.5) : 60;
+    if (is_main) *is_main = (did == CGMainDisplayID()) ? 1 : 0;
+    if (name_out && name_cap > 0) {
+        name_out[0] = '\0';
+        if ([NSThread isMainThread]) {
+            @autoreleasepool {
+                for (NSScreen *scr in [NSScreen screens]) {
+                    NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+                    if (num && (CGDirectDisplayID)num.unsignedIntValue == did) {
+                        NSString *n = scr.localizedName;
+                        if (n.length > 0) {
+                            strncpy(name_out, n.UTF8String, name_cap - 1);
+                            name_out[name_cap - 1] = '\0';
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (name_out[0] == '\0') {
+            snprintf(name_out, name_cap, "Display %u%s", index + 1, (did == CGMainDisplayID()) ? " (Main)" : "");
+        }
+    }
+    return 1;
+}
+
+// The selected target display's current mode, in physical pixels (or the main display if 0).
 void calvados_main_display(uint32_t *width, uint32_t *height, uint32_t *hz) {
+    uint32_t target = atomic_load(&g_target_display);
+    if (target > 0 && calvados_display_info(target - 1, width, height, hz, NULL, NULL, 0)) {
+        return;
+    }
     CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
     *width = (uint32_t)CGDisplayModeGetPixelWidth(m);
     *height = (uint32_t)CGDisplayModeGetPixelHeight(m);

@@ -107,6 +107,13 @@ pub fn install(base: usize, image_size: usize) -> Result<Option<String>, String>
         &alloc_near,
         &write,
     )?;
+    // Apply persisted HUD layout mode immediately (init_early runs before ultrawide::install).
+    let saved_hud_mode = crate::settings::snapshot().hud_mode;
+    set_live_hud_mode(saved_hud_mode);
     let ui = larp_ultrawide::ui_size(res);
-    Ok(Some(format!("ultrawide {}x{} (UI {}x{}, {count} patches)", res.0, res.1, ui.0, ui.1)))
+    let label = crate::gpu::aspect_label(res.0, res.1);
+    Ok(Some(format!(
+        "any-aspect {}x{} ({label}, UI {}x{}, hud_mode={saved_hud_mode}, {count} patches)",
+        res.0, res.1, ui.0, ui.1
+    )))
 }

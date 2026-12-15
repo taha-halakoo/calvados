@@ -137,6 +137,16 @@ pub fn rt_live_trace() -> bool {
 pub fn rt_bvh_enabled() -> bool {
     rt::bvh_enabled()
 }
+
+/// Live-updates the frame-interval hitch warning threshold in milliseconds (`0` disables).
+pub fn set_hitch_threshold_ms(ms: u32) {
+    host::set_hitch_threshold_ms(ms);
+}
+
+/// Current frame-interval hitch warning threshold in milliseconds (`0` = disabled).
+pub fn hitch_threshold_ms() -> u32 {
+    host::hitch_threshold_ms()
+}
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -2026,5 +2036,105 @@ RWByteAddressBuffer o : register(u0);
         Ok(format!("ok (slot 1703935 BC7_SRGB=[{:.3},{:.3},{:.3},{:.3}])", rgba[0], rgba[1], rgba[2], rgba[3]))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?}")
+    // Probe 16: 64-bit image atomic lowering on macOS (`R32G32_UINT` UAV accessed as
+    // `RWTexture2D<uint4>` load + 64-bit UMax + store, avoiding D3DMetal's unsupported
+    // `dx.op.atomicBinOp.i64`). Verifies bit-exact 64-bit load/modify/store on Apple M6.
+    let uav64_probe: Result<String, String> = (|| {
+        let mut tex: Option<ID3D12Resource> = None;
+        let tdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        unsafe {
+            host.device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut tex)
+        }.map_err(|e| format!("tex: {e}"))?;
+        let tex = tex.ok_or("no tex")?;
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.map_err(|e| format!("heap: {e}"))?;
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateUnorderedAccessView(&tex, None::<&ID3D12Resource>, Some(&uav_desc), cpu) };
+        let out = make_buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let cs = r#"
+RWByteAddressBuffer o : register(u0);
+[numthreads(1,1,1)] void main() {
+    RWTexture2D<uint4> u = ResourceDescriptorHeap[0u];
+    u[uint2(1, 2)] = uint4(0x12345678u, 0x00000001u, 0u, 0u);
+    uint4 a = u[uint2(1, 2)];
+    uint64_t old64 = (uint64_t)a.x | ((uint64_t)a.y << 32);
+    uint64_t cand = 0x00000002CAFEBABEull;
+    uint64_t next64 = (cand > old64) ? cand : old64;
+    u[uint2(1, 2)] = uint4((uint)(next64 & 0xFFFFFFFFull), (uint)(next64 >> 32), 0u, 0u);
+    uint4 b = u[uint2(1, 2)];
+    o.Store4(0, uint4(a.x, a.y, b.x, b.y));
+}
+"#;
+        let bc = host::compile(cs, windows::core::s!("main"), windows::core::s!("cs_6_6")).map_err(|e| format!("cs66: {e}"))?;
+        let rdesc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        };
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut err: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        unsafe { D3D12SerializeRootSignature(&rdesc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err)).map_err(|e| format!("ser: {e}"))? };
+        let blob = blob.ok_or("no rs blob")?;
+        let root: ID3D12RootSignature = unsafe {
+            let slice = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            host.device.CreateRootSignature(0, slice).map_err(|e| format!("rs: {e}"))?
+        };
+        let pso = make_cs_pso(&root, &bc)?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&rb, 0, &out, 0, 16);
+        }
+        list.note_gpu_work();
+        list.keep(&tex); list.keep(&out); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let words = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("map: {e}"))?;
+            let w = std::slice::from_raw_parts(p as *const u32, 4);
+            let v = [w[0], w[1], w[2], w[3]];
+            rb.Unmap(0, None);
+            v
+        };
+        if words != [0x12345678, 0x00000001, 0xCAFEBABE, 0x00000002] {
+            return Err(format!("MISMATCH words={words:#x?}"));
+        }
+        Ok(format!("ok (old={:#x}:{:#x} umax={:#x}:{:#x})", words[1], words[0], words[3], words[2]))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?}")
 }

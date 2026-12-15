@@ -10,7 +10,10 @@
 
 typedef struct {
     char resolution[32];
+    uint32_t display_index;
+    uint32_t scaling_mode;
     int32_t ultrawide;
+    int32_t loading_art_fill;
     int32_t fullscreen;
     int32_t vsync;
     uint32_t max_drawables;
@@ -24,6 +27,19 @@ typedef struct {
     double sharpen_strength;
     uint32_t sharpen_mode;
     uint32_t frame_gen;
+
+    int32_t game_motion_blur;
+    int32_t game_gi_quality;
+    int32_t game_reflection_quality;
+    int32_t game_shadow_quality;
+    int32_t game_rt_shadows;
+    int32_t game_volumetrics_quality;
+    int32_t game_lighting_quality;
+    int32_t game_bvh_quality;
+    int32_t game_hair_quality;
+    float game_draw_scale;
+    int32_t game_title_scaling_mode;
+    uint32_t game_frame_rate_cap;
 
     int32_t rt_live_trace;
     int32_t rt_bvh_startup;
@@ -54,6 +70,7 @@ typedef struct {
     int32_t watchdog_fed;
     int32_t convert_check;
     char guard_mode[16];
+    uint32_t hitch_threshold_ms;
 } CalvadosCSettings;
 
 typedef struct {
@@ -67,6 +84,11 @@ typedef struct {
     int32_t cursor_unlocked;
     uint32_t mods_enabled;
     uint32_t mods_total;
+    uint32_t monitor_w;
+    uint32_t monitor_h;
+    uint32_t monitor_hz;
+    float cam_aspect;
+    float cam_fov;
 } CalvadosLiveStats;
 
 typedef struct {
@@ -108,6 +130,9 @@ extern void calvados_open_path(int32_t which);
 extern void calvados_overlay_frames(CalvadosFramesSnap *out);
 extern void calvados_input_force_unlock(void);
 extern void calvados_input_pad_name(char *out, size_t cap);
+extern uint32_t calvados_display_count(void);
+extern int32_t calvados_display_info(uint32_t index, uint32_t *w, uint32_t *h, uint32_t *hz,
+                                     int32_t *is_main, char *name_out, size_t name_cap);
 
 static _Atomic int g_panel_open = 0;
 static NSWindow *g_parent_window = nil;
@@ -290,7 +315,10 @@ enum {
     TAG_HDR,
     TAG_HUD_MODE,
     TAG_RESOLUTION,
+    TAG_DISPLAY_INDEX,
+    TAG_SCALING_MODE,
     TAG_ULTRAWIDE,
+    TAG_LOADING_ART,
     TAG_FOV_SCALE,
     TAG_HUD_SCALE,
 
@@ -300,6 +328,8 @@ enum {
     TAG_SHARPEN_MODE = 220,
     TAG_SHARPEN_STRENGTH,
     TAG_FRAME_GEN,
+    TAG_GAME_TITLE_SCALE,
+    TAG_GAME_FPS_CAP,
 
     TAG_RT_LIVE = 300,
     TAG_RT_BVH,
@@ -311,6 +341,16 @@ enum {
     TAG_POSTFX_VIG,
     TAG_POSTFX_EDGES,
     TAG_POSTFX_HAZE,
+    TAG_GAME_MOTION_BLUR = 320,
+    TAG_GAME_GI,
+    TAG_GAME_REFL,
+    TAG_GAME_SHADOWS,
+    TAG_GAME_RT_SHADOWS,
+    TAG_GAME_VOLUMETRICS,
+    TAG_GAME_LIGHTING,
+    TAG_GAME_BVH,
+    TAG_GAME_HAIR,
+    TAG_GAME_DRAW_SCALE,
 
     TAG_AUDIO_VOL = 400,
     TAG_AUDIO_MUTE,
@@ -331,12 +371,20 @@ enum {
     TAG_WATCHDOG,
     TAG_CONVERT_CHECK,
     TAG_GUARD_MODE,
+    TAG_HITCH_THRESHOLD,
 };
 
 static const char *kResPresets[] = {
-    "auto", "native", "3440x1440", "2560x1440", "2560x1080", "1920x1080", "1280x720"
+    "auto", "native",
+    "3840x2160", "2560x1440", "1920x1080", "1280x720",
+    "3456x2234", "3024x1964", "2560x1600", "1920x1200",
+    "5120x2160", "3440x1440", "2560x1080",
+    "5120x1440", "3840x1080"
 };
-static const int kResCount = 7;
+static const int kResCount = 15;
+
+static const uint32_t kHitchValues[] = { 0, 65, 100, 150, 250, 500 };
+static const int kHitchCount = 6;
 
 static const uint32_t kVramValues[] = { 0, 8, 12, 16, 20, 24 };
 static const int kVramCount = 6;
@@ -567,6 +615,16 @@ static CalvadosControlCenter *g_cc = nil;
         meshLbl.stringValue = [NSString stringWithFormat:@"Mesh Fallback: %llu pipelines  •  %llu dispatches  •  %llu batched passes",
             (unsigned long long)st.mesh_pipelines, (unsigned long long)st.mesh_dispatches, (unsigned long long)st.mesh_batches];
     }
+    NSTextField *dispLbl = _valLabels[@9004];
+    if (dispLbl) {
+        double monA = st.monitor_h > 0 ? (double)st.monitor_w / st.monitor_h : 0.0;
+        double outA = fr.height > 0 ? (double)fr.width / fr.height : 0.0;
+        NSString *camStr = (st.cam_aspect > 0.1f)
+            ? [NSString stringWithFormat:@"Camera: %.3f:1 (FOV %.1f°)", st.cam_aspect, st.cam_fov]
+            : @"Camera: waiting for in-world";
+        dispLbl.stringValue = [NSString stringWithFormat:@"Monitor: %ux%u (%.2f:1 @ %u Hz)   |   Output: %ux%u (%.2f:1)   |   %@",
+            st.monitor_w, st.monitor_h, monA, st.monitor_hz, fr.width, fr.height, outA, camStr];
+    }
 }
 
 - (void)commitConfigWithNote:(NSString *)note {
@@ -583,8 +641,10 @@ static CalvadosControlCenter *g_cc = nil;
     case TAG_VSYNC:         _cfg.vsync = on; [self commitConfigWithNote:on ? @"VSync ON (live)" : @"VSync OFF — lowest latency (live)"]; break;
     case TAG_FULLSCREEN:    _cfg.fullscreen = on; [self commitConfigWithNote:on ? @"Switched to Fullscreen (live)" : @"Switched to Windowed (live)"]; break;
     case TAG_HDR:           _cfg.hdr = on; [self commitConfigWithNote:on ? @"HDR requested (live)" : @"HDR off (live)"]; break;
-    case TAG_ULTRAWIDE:     _cfg.ultrawide = on; [self commitConfigWithNote:@"Ultrawide auto-patches updated (applies on next launch)"]; break;
+    case TAG_ULTRAWIDE:     _cfg.ultrawide = on; [self commitConfigWithNote:@"Any-Aspect / Ultrawide patches updated (applies on next launch)"]; break;
+    case TAG_LOADING_ART:   _cfg.loading_art_fill = on; [self commitConfigWithNote:on ? @"Loading art: Fill / Zoom (applies on next launch)" : @"Loading art: Fit 16:9 Pillarboxed (applies on next launch)"]; break;
     case TAG_RT_LIVE:       _cfg.rt_live_trace = on; [self commitConfigWithNote:on ? @"Hardware Ray Queries ON (live)" : @"Ray Queries BYPASSED — empty TLAS (live)"]; break;
+    case TAG_GAME_MOTION_BLUR: _cfg.game_motion_blur = on; [self commitConfigWithNote:on ? @"GTA VI Motion Blur ON (live/reset)" : @"GTA VI Motion Blur OFF — crisp characters (live/reset)"]; break;
     case TAG_RT_BVH:        _cfg.rt_bvh_startup = on; [self commitConfigWithNote:@"Startup BVH building saved (applies on next launch)"]; break;
     case TAG_MESH_BATCH:    _cfg.mesh_batch = on; [self commitConfigWithNote:on ? @"Mesh Fallback Batching ON (live)" : @"Mesh Fallback Batching OFF (live)"]; break;
     case TAG_ASYNC_COMPUTE: _cfg.async_compute = on; [self commitConfigWithNote:@"Async Compute Queue saved (applies on next launch)"]; break;
@@ -622,6 +682,14 @@ static CalvadosControlCenter *g_cc = nil;
             [self commitConfigWithNote:[NSString stringWithFormat:@"Resolution set to %s (applies on next launch)", kResPresets[idx]]];
         }
         break;
+    case TAG_DISPLAY_INDEX:
+        _cfg.display_index = (uint32_t)(idx >= 0 ? idx : 0);
+        [self commitConfigWithNote:_cfg.display_index == 0 ? @"Target monitor: Primary Display (live move; auto-res on next launch)" : [NSString stringWithFormat:@"Target monitor: Display %u (live move; auto-res on next launch)", _cfg.display_index]];
+        break;
+    case TAG_SCALING_MODE:
+        _cfg.scaling_mode = (uint32_t)(idx >= 0 && idx <= 2 ? idx : 0);
+        [self commitConfigWithNote:_cfg.scaling_mode == 0 ? @"Window scaling: Aspect Fit — never stretches (live)" : (_cfg.scaling_mode == 1 ? @"Window scaling: Fill / Crop (live)" : @"Window scaling: Stretch to Fill (live)")];
+        break;
     case TAG_UPSCALER:
         _cfg.upscaler = (idx == 0) ? 1 : 0;
         [self commitConfigWithNote:_cfg.upscaler ? @"Upscaler: MetalFX Temporal Scaler (live)" : @"Upscaler: Game TAA2 (live)"];
@@ -634,6 +702,30 @@ static CalvadosControlCenter *g_cc = nil;
         _cfg.frame_gen = (uint32_t)idx;
         [self commitConfigWithNote:idx == 0 ? @"Frame Gen OFF — minimum latency (live)" : @"Frame Gen 2x MVFI/MetalFX ON (live)"];
         break;
+    case TAG_GAME_TITLE_SCALE: {
+        const int32_t vals[] = { -1, 1, 2, 3, 0 };
+        if (idx >= 0 && idx < 5) {
+            _cfg.game_title_scaling_mode = vals[idx];
+            [self commitConfigWithNote:@"GTA VI TAA2 internal render scale updated (live/reset)"];
+        }
+        break;
+    }
+    case TAG_GAME_FPS_CAP: {
+        const uint32_t vals[] = { 0, 30, 40, 60 };
+        if (idx >= 0 && idx < 4) {
+            _cfg.game_frame_rate_cap = vals[idx];
+            [self commitConfigWithNote:vals[idx] == 0 ? @"GTA VI frame-rate cap: Title Default (live)" : [NSString stringWithFormat:@"GTA VI frame-rate cap = %u FPS (live)", vals[idx]]];
+        }
+        break;
+    }
+    case TAG_GAME_GI:          _cfg.game_gi_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Global Illumination quality updated (live/reset)"]; break;
+    case TAG_GAME_REFL:        _cfg.game_reflection_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Reflection quality updated (live/reset)"]; break;
+    case TAG_GAME_SHADOWS:     _cfg.game_shadow_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Shadow quality updated (live/reset)"]; break;
+    case TAG_GAME_RT_SHADOWS:  _cfg.game_rt_shadows = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI RT Shadows quality updated (live)"]; break;
+    case TAG_GAME_VOLUMETRICS: _cfg.game_volumetrics_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Volumetrics quality updated (live/reset)"]; break;
+    case TAG_GAME_LIGHTING:    _cfg.game_lighting_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Lighting quality updated (live)"]; break;
+    case TAG_GAME_BVH:         _cfg.game_bvh_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI RT BVH quality updated (live)"]; break;
+    case TAG_GAME_HAIR:        _cfg.game_hair_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Hair Simulation quality updated (live)"]; break;
     case TAG_MIP_DROP:
         _cfg.texture_mip_drop = (uint32_t)idx;
         [self commitConfigWithNote:[NSString stringWithFormat:@"Texture Mip Drop = %ld (live)", (long)idx]];
@@ -664,6 +756,12 @@ static CalvadosControlCenter *g_cc = nil;
         }
         break;
     }
+    case TAG_HITCH_THRESHOLD:
+        if (idx >= 0 && idx < kHitchCount) {
+            _cfg.hitch_threshold_ms = kHitchValues[idx];
+            [self commitConfigWithNote:_cfg.hitch_threshold_ms == 0 ? @"Hitch WARN logging disabled (live)" : [NSString stringWithFormat:@"Hitch WARN threshold = %u ms (live)", _cfg.hitch_threshold_ms]];
+        }
+        break;
     default: break;
     }
 }
@@ -686,6 +784,11 @@ static CalvadosControlCenter *g_cc = nil;
         _cfg.render_scale = v;
         if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
         [self commitConfigWithNote:[NSString stringWithFormat:@"Render Scale = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_GAME_DRAW_SCALE:
+        _cfg.game_draw_scale = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"GTA VI Draw Distance / LOD Scale = %.0f%% (live)", v * 100.0]];
         break;
     case TAG_SHARPEN_STRENGTH:
         _cfg.sharpen_strength = v;
@@ -712,7 +815,7 @@ static CalvadosControlCenter *g_cc = nil;
 }
 
 - (void)scalePresetAction:(NSButton *)sender {
-    const double presets[] = { 0.33, 0.50, 0.58, 0.67, 0.77, 1.00 };
+    const double presets[] = { 0.34, 0.50, 0.58, 0.67, 0.77, 1.00 };
     NSInteger i = sender.tag - TAG_SCALE_PRESET_BASE;
     if (i >= 0 && i < 6) {
         _cfg.render_scale = presets[i];
@@ -724,7 +827,7 @@ static CalvadosControlCenter *g_cc = nil;
 - (void)presetProfileAction:(NSButton *)sender {
     calvados_settings_apply_preset((int32_t)sender.tag);
     calvados_settings_get(&_cfg);
-    const char *names[] = { "Competitive Max FPS", "Balanced Ultrawide", "Quality" };
+    const char *names[] = { "Mac Performance (Max FPS)", "Balanced Ultrawide", "High Quality (Stock)" };
     NSInteger idx = sender.tag;
     [self setStatus:[NSString stringWithFormat:@"Applied preset: %s (live + saved)", (idx >= 0 && idx < 3) ? names[idx] : "Preset"] isError:NO];
     [self scheduleRebuild];
@@ -926,10 +1029,10 @@ static CalvadosControlCenter *g_cc = nil;
         NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 124));
         [c2 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"One-Click Real-Time Profiles", 12.5, NSFontWeightSemibold, col_text())];
         [c2 addSubview:make_label(NSMakeRect(14, 30, 610, 16), @"Instantly adjusts Render Scale, Sharpening, Frame Gen, RT Ray Queries, Mip Drop & Low-Latency Swapchain.", 11.0, NSFontWeightRegular, col_dim())];
-        [c2 addSubview:make_btn(NSMakeRect(14, 58, 195, 30), @"Competitive / Max FPS", self, @selector(presetProfileAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(14, 58, 195, 30), @"Mac Performance (Max FPS)", self, @selector(presetProfileAction:), 0)];
         [c2 addSubview:make_btn(NSMakeRect(220, 58, 195, 30), @"Balanced Ultrawide", self, @selector(presetProfileAction:), 1)];
-        [c2 addSubview:make_btn(NSMakeRect(426, 58, 195, 30), @"High Quality (75%)", self, @selector(presetProfileAction:), 2)];
-        [c2 addSubview:make_label(NSMakeRect(14, 94, 610, 16), @"Max FPS: 38% scale + RT bypass + mip 1   |   Balanced: 50% scale + RT on   |   Quality: 75% scale + RT on", 10.5, NSFontWeightRegular, col_dim())];
+        [c2 addSubview:make_btn(NSMakeRect(426, 58, 195, 30), @"High Quality (Stock)", self, @selector(presetProfileAction:), 2)];
+        [c2 addSubview:make_label(NSMakeRect(14, 94, 610, 16), @"Max FPS: 50% MetalFX + Low GI/Shadows/Vol + 60% Draw + Blur Off  |  Balanced: 58% + Med  |  Quality: 67% + Stock", 10.2, NSFontWeightRegular, col_dim())];
         [doc addSubview:c2];
         y += 138;
 
@@ -950,48 +1053,97 @@ static CalvadosControlCenter *g_cc = nil;
 
     } else if (_activeTab == 1) {
         // ---- TAB 1: DISPLAY & GRAPHICS ----
-        y = [self addSectionHeader:doc y:y title:@"Display & Graphics" sub:@"Swapchain pacing, window mode, ultrawide resolution, camera FOV, and UI scaling."];
+        y = [self addSectionHeader:doc y:y title:@"Display & Graphics" sub:@"True multi-monitor & any-aspect support (16:9, 16:10, 21:9, 32:9), aspect-fit scaling, FOV, and HUD."];
 
-        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 182));
+        NSView *c0 = make_card(NSMakeRect(20, y, docW - 40, 38));
+        NSTextField *dispLbl = make_label(NSMakeRect(14, 10, docW - 68, 18), @"Reading monitor & camera aspect...", 11.5, NSFontWeightMedium, col_accent());
+        [c0 addSubview:dispLbl];
+        _valLabels[@9004] = dispLbl;
+        [doc addSubview:c0];
+        y += 50;
+
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 250));
         CGFloat cy = 12;
+        NSMutableArray<NSString *> *monItems = [NSMutableArray arrayWithObject:@"Primary Display (Main)"];
+        uint32_t dCount = calvados_display_count();
+        for (uint32_t i = 0; i < dCount && i < 16; i++) {
+            uint32_t mw = 0, mh = 0, mhz = 60;
+            int32_t isMain = 0;
+            char mname[96] = {0};
+            if (calvados_display_info(i, &mw, &mh, &mhz, &isMain, mname, sizeof mname)) {
+                [monItems addObject:[NSString stringWithFormat:@"%u: %s (%ux%u @ %uHz)", i + 1, mname, mw, mh, mhz]];
+            }
+        }
+        NSInteger monSel = (_cfg.display_index < monItems.count) ? (NSInteger)_cfg.display_index : 0;
+        cy = [self addPopupRow:c1 y:cy title:@"Target Monitor" items:monItems sel:monSel tag:TAG_DISPLAY_INDEX live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"Window Scaling Mode" items:@[@"Aspect Fit (Never Stretch — Bars if Diff)", @"Fill / Crop (Keep Aspect)", @"Stretch to Fill Window"] sel:_cfg.scaling_mode tag:TAG_SCALING_MODE live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"VSync (CAMetalLayer displaySyncEnabled)" on:_cfg.vsync tag:TAG_VSYNC live:YES];
         cy = [self addPopupRow:c1 y:cy title:@"Swapchain Drawables" items:@[@"2 — Double-Buffered (Lowest Latency)", @"3 — Triple-Buffered (Smoother Pacing)"] sel:(_cfg.max_drawables == 3 ? 1 : 0) tag:TAG_MAX_DRAWABLES live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"Fullscreen Window" on:_cfg.fullscreen tag:TAG_FULLSCREEN live:YES];
         cy = [self addToggleRow:c1 y:cy title:@"HDR Output (High Dynamic Range)" on:_cfg.hdr tag:TAG_HDR live:YES];
         [self addPopupRow:c1 y:cy title:@"Ultrawide HUD Layout Mode" items:@[@"Scaled (4K Proportions)", @"Native Screen Size", @"HUD / Minimap Only"] sel:_cfg.hud_mode tag:TAG_HUD_MODE live:YES];
         [doc addSubview:c1];
-        y += 196;
+        y += 264;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 152));
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 184));
         cy = 12;
         NSInteger resIdx = 0;
         for (int i = 0; i < kResCount; i++) {
             if (strcasecmp(_cfg.resolution, kResPresets[i]) == 0) { resIdx = i; break; }
         }
-        cy = [self addPopupRow:c2 y:cy title:@"Target Output Resolution" items:@[@"Auto (Display / Ultrawide)", @"Native Display", @"3440x1440 (21:9 UWQHD)", @"2560x1440 (16:9 QHD)", @"2560x1080 (21:9 UWFHD)", @"1920x1080 (16:9 FHD)", @"1280x720 (16:9 HD)"] sel:resIdx tag:TAG_RESOLUTION live:NO];
-        cy = [self addToggleRow:c2 y:cy title:@"Auto-Enable Ultrawide Aspect & UI Patches" on:_cfg.ultrawide tag:TAG_ULTRAWIDE live:NO];
+        NSArray<NSString *> *resLabels = @[
+            @"Auto (Match Monitor Aspect)",
+            @"Native Display (Raw Pixels)",
+            @"3840x2160 (16:9 4K UHD)",
+            @"2560x1440 (16:9 QHD)",
+            @"1920x1080 (16:9 FHD)",
+            @"1280x720 (16:9 HD)",
+            @"3456x2234 (16:10 MacBook Pro 16\")",
+            @"3024x1964 (16:10 MacBook Pro 14\")",
+            @"2560x1600 (16:10 WQXGA)",
+            @"1920x1200 (16:10 WUXGA)",
+            @"5120x2160 (21:9 5K2K Ultrawide)",
+            @"3440x1440 (21:9 UWQHD)",
+            @"2560x1080 (21:9 UWFHD)",
+            @"5120x1440 (32:9 Super-Ultrawide)",
+            @"3840x1080 (32:9 DFHD)"
+        ];
+        cy = [self addPopupRow:c2 y:cy title:@"Target Output Resolution" items:resLabels sel:resIdx tag:TAG_RESOLUTION live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"Auto-Enable Any-Aspect / Ultrawide Camera & UI Patches" on:_cfg.ultrawide tag:TAG_ULTRAWIDE live:NO];
+        cy = [self addToggleRow:c2 y:cy title:@"Zoom Loading Screen Art to Fill (Unchecked = 16:9 Pillarboxed)" on:_cfg.loading_art_fill tag:TAG_LOADING_ART live:NO];
         cy = [self addSliderRow:c2 y:cy title:@"Camera FOV Scale" min:0.50 max:2.00 val:_cfg.fov_scale fmt:[NSString stringWithFormat:@"%.2fx", _cfg.fov_scale] tag:TAG_FOV_SCALE live:NO];
         [self addSliderRow:c2 y:cy title:@"HUD Scale Multiplier" min:0.80 max:2.00 val:_cfg.hud_scale fmt:[NSString stringWithFormat:@"%.2fx", _cfg.hud_scale] tag:TAG_HUD_SCALE live:NO];
         [doc addSubview:c2];
-        y += 166;
+        y += 198;
 
     } else if (_activeTab == 2) {
         // ---- TAB 2: UPSCALER & FRAME GENERATION ----
         y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"Apple MetalFX Temporal Scaler, AMD RCAS/CAS sharpening, and 2x MVFI Frame Generation — all live."];
 
-        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 162));
+        NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 230));
         CGFloat cy = 12;
         cy = [self addPopupRow:c1 y:cy title:@"Upscaler Backend" items:@[@"Apple MetalFX Temporal Scaler", @"Game Built-in TAA2"] sel:(_cfg.upscaler == 0 ? 1 : 0) tag:TAG_UPSCALER live:YES];
-        cy = [self addSliderRow:c1 y:cy title:@"Internal Render Scale" min:0.25 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
+        cy = [self addSliderRow:c1 y:cy title:@"MetalFX Render Scale (<=3x)" min:0.34 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
         [c1 addSubview:make_label(NSMakeRect(14, cy + 4, 120, 18), @"Quick Presets:", 11.5, NSFontWeightRegular, col_dim())];
-        NSArray<NSString *> *pLabels = @[@"33% Ultra", @"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"100% Native"];
+        NSArray<NSString *> *pLabels = @[@"34% Ultra", @"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"100% Native"];
         for (NSInteger i = 0; i < 6; i++) {
             [c1 addSubview:make_btn(NSMakeRect(130 + i * 84, cy, 80, 24), pLabels[i], self, @selector(scalePresetAction:), TAG_SCALE_PRESET_BASE + i)];
         }
-        cy += 36;
-        [c1 addSubview:make_label(NSMakeRect(14, cy, 610, 20), @"Changing render scale triggers GTA VI's native frame reset cleanly on the render thread.", 11.0, NSFontWeightRegular, col_dim())];
+        cy += 34;
+        NSInteger tsSel = 0;
+        if (_cfg.game_title_scaling_mode == 1) tsSel = 1;
+        else if (_cfg.game_title_scaling_mode == 2) tsSel = 2;
+        else if (_cfg.game_title_scaling_mode == 3) tsSel = 3;
+        else if (_cfg.game_title_scaling_mode == 0) tsSel = 4;
+        cy = [self addPopupRow:c1 y:cy title:@"Game TAA2 Render Scale" items:@[@"Title Default (2/3)", @"1/2 Scale (Fastest TAA2)", @"2/3 Scale (Stock)", @"3/4 Scale", @"1/1 Scale (Full Native)"] sel:tsSel tag:TAG_GAME_TITLE_SCALE live:YES];
+        NSInteger fpsSel = 0;
+        if (_cfg.game_frame_rate_cap == 30) fpsSel = 1;
+        else if (_cfg.game_frame_rate_cap == 40) fpsSel = 2;
+        else if (_cfg.game_frame_rate_cap >= 60) fpsSel = 3;
+        cy = [self addPopupRow:c1 y:cy title:@"In-Game Frame-Rate Cap" items:@[@"Title Default (30)", @"30 FPS", @"40 FPS", @"60 FPS"] sel:fpsSel tag:TAG_GAME_FPS_CAP live:YES];
+        [c1 addSubview:make_label(NSMakeRect(14, cy, 610, 18), @"MetalFX enforces even dimensions & <=3.0x ratio; TAA2 scale applies when Game Built-in TAA2 is active.", 10.5, NSFontWeightRegular, col_dim())];
         [doc addSubview:c1];
-        y += 176;
+        y += 244;
 
         NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 128));
         cy = 12;
@@ -1004,6 +1156,24 @@ static CalvadosControlCenter *g_cc = nil;
     } else if (_activeTab == 3) {
         // ---- TAB 3: RAY TRACING & SHADERS ----
         y = [self addSectionHeader:doc y:y title:@"Ray Tracing, Shaders & GPU Memory" sub:@"Hardware DXR ray-query bypass, mesh-fallback batching, mip drop, VRAM cap, and shader strips."];
+
+        NSView *c0 = make_card(NSMakeRect(20, y, docW - 40, 366));
+        CGFloat cy0 = 10;
+        [c0 addSubview:make_label(NSMakeRect(14, cy0, 560, 18), @"GTA VI Native Engine Quality (frame_settings_mgr_apply — Live)", 12.5, NSFontWeightSemibold, col_text())];
+        cy0 += 24;
+        NSArray<NSString *> *qItems = @[@"Title Default", @"Low (Fastest)", @"Medium", @"High", @"Ultra"];
+        cy0 = [self addToggleRow:c0 y:cy0 title:@"Motion Blur (Off removes low-FPS character smearing)" on:_cfg.game_motion_blur tag:TAG_GAME_MOTION_BLUR live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Global Illumination (RTGI)" items:qItems sel:(_cfg.game_gi_quality + 1) tag:TAG_GAME_GI live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Reflection Quality" items:qItems sel:(_cfg.game_reflection_quality + 1) tag:TAG_GAME_REFL live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Shadow Quality (Sun + Local)" items:qItems sel:(_cfg.game_shadow_quality + 1) tag:TAG_GAME_SHADOWS live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"RT Shadows Quality" items:qItems sel:(_cfg.game_rt_shadows + 1) tag:TAG_GAME_RT_SHADOWS live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Volumetrics & Fog Quality" items:qItems sel:(_cfg.game_volumetrics_quality + 1) tag:TAG_GAME_VOLUMETRICS live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Lighting Quality" items:qItems sel:(_cfg.game_lighting_quality + 1) tag:TAG_GAME_LIGHTING live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"RT BVH Structure Quality" items:qItems sel:(_cfg.game_bvh_quality + 1) tag:TAG_GAME_BVH live:YES];
+        cy0 = [self addPopupRow:c0 y:cy0 title:@"Hair Simulation Quality" items:qItems sel:(_cfg.game_hair_quality + 1) tag:TAG_GAME_HAIR live:YES];
+        [self addSliderRow:c0 y:cy0 title:@"Draw Distance / LOD Scale" min:0.20 max:1.50 val:_cfg.game_draw_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.game_draw_scale * 100.0] tag:TAG_GAME_DRAW_SCALE live:YES];
+        [doc addSubview:c0];
+        y += 380;
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 240));
         CGFloat cy = 12;
@@ -1158,16 +1328,21 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c1];
         y += 132;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 116));
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 150));
         cy = 12;
         cy = [self addToggleRow:c2 y:cy title:@"Feed Game Watchdog (CALVADOS_WATCHDOG=fed — prevents compile timeouts)" on:_cfg.watchdog_fed tag:TAG_WATCHDOG live:NO];
         cy = [self addToggleRow:c2 y:cy title:@"D3DMetal Pipeline Convert Check (CALVADOS_CONVERT_CHECK)" on:_cfg.convert_check tag:TAG_CONVERT_CHECK live:NO];
         NSInteger gIdx = 0;
         if (strcasecmp(_cfg.guard_mode, "off") == 0) gIdx = 1;
         else if (strcasecmp(_cfg.guard_mode, "all") == 0) gIdx = 2;
-        [self addPopupRow:c2 y:cy title:@"XMem Memory Guard Mode" items:@[@"arena (Recommended on Rosetta)", @"off (Copy Whole)", @"all (Debug Only)"] sel:gIdx tag:TAG_GUARD_MODE live:NO];
+        cy = [self addPopupRow:c2 y:cy title:@"XMem Memory Guard Mode" items:@[@"arena (Recommended on Rosetta)", @"off (Copy Whole)", @"all (Debug Only)"] sel:gIdx tag:TAG_GUARD_MODE live:NO];
+        NSInteger hIdx = 3; // 150 ms default
+        for (int i = 0; i < kHitchCount; i++) {
+            if (_cfg.hitch_threshold_ms == kHitchValues[i]) { hIdx = i; break; }
+        }
+        [self addPopupRow:c2 y:cy title:@"Hitch Warning Log Threshold" items:@[@"Off (No Hitch Log Spam)", @"65 ms (Strict 60 FPS)", @"100 ms", @"150 ms (Recommended)", @"250 ms (Major Stutters)", @"500 ms (Freezes Only)"] sel:hIdx tag:TAG_HITCH_THRESHOLD live:YES];
         [doc addSubview:c2];
-        y += 130;
+        y += 164;
 
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
         [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open settings.ini", self, @selector(openPathAction:), 5)];

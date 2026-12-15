@@ -18,7 +18,10 @@ use crate::host::mnk::PromptMode;
 pub struct Settings {
     // ---- Display & Graphics ----
     pub resolution: String,       // "auto", "native", or "WxH" (restart)
-    pub ultrawide: bool,          // auto-enable ultrawide patches (restart)
+    pub display_index: u32,       // 0=Main display, 1..N=1-based macOS display index (live move + next launch auto-res)
+    pub scaling_mode: u32,        // 0=Aspect Fit (no stretch), 1=Fill/Crop, 2=Stretch (live)
+    pub ultrawide: bool,          // auto-enable any-aspect/ultrawide patches (restart)
+    pub loading_art_fill: bool,   // false=Fit 16:9 pillarboxed, true=Fill zoomed (restart)
     pub fullscreen: bool,         // windowed by default (live)
     pub vsync: bool,              // CAMetalLayer displaySyncEnabled (live)
     pub max_drawables: u32,       // 2 (low latency) or 3 (smooth) (live)
@@ -29,10 +32,24 @@ pub struct Settings {
 
     // ---- Upscaler & Frame Generation ----
     pub upscaler: u32,            // 1=MetalFX Temporal, 0=Game TAA2 (live)
-    pub render_scale: f64,        // 0.25..=1.0 (live)
+    pub render_scale: f64,        // 0.34..=1.0 (live; MetalFX <= 3.0x)
     pub sharpen_strength: f64,    // 0.0..=1.0 (live)
     pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
     pub frame_gen: u32,           // 0=Off, 1=2x MVFI/MetalFX (live)
+
+    // ---- GTA VI Native Engine Graphics (`frame_settings_mgr_apply`, boot + live) ----
+    pub game_motion_blur: bool,        // false=Off (kills low-FPS character smear)
+    pub game_gi_quality: i32,          // -1=Default, 0=Low, 1=Med, 2=High, 3=Ultra
+    pub game_reflection_quality: i32,  // -1..=3
+    pub game_shadow_quality: i32,      // -1..=3 (sun + local + soft shadows)
+    pub game_rt_shadows: i32,          // -1..=3 (RT sun + local + dynamic shadows)
+    pub game_volumetrics_quality: i32, // -1..=3
+    pub game_lighting_quality: i32,    // -1..=3
+    pub game_bvh_quality: i32,         // -1..=3
+    pub game_hair_quality: i32,        // -1..=3
+    pub game_draw_scale: f32,          // 0.20..=1.50 (1.0 = default)
+    pub game_title_scaling_mode: i32,  // -1=Default, 0=1/1, 1=1/2, 2=2/3, 3=3/4
+    pub game_frame_rate_cap: u32,      // 0=Default, else 30/40/60
 
     // ---- Ray Tracing, Shaders & Post-Processing ----
     pub rt_live_trace: bool,      // live ray-query toggle (empty TLAS when off) (live)
@@ -68,13 +85,17 @@ pub struct Settings {
     pub watchdog_fed: bool,       // CALVADOS_WATCHDOG=fed (restart)
     pub convert_check: bool,      // CALVADOS_CONVERT_CHECK (restart)
     pub guard_mode: String,       // "arena" | "off" | "all" (restart)
+    pub hitch_threshold_ms: u32,  // 0=Off, else ms threshold for hitch WARN logs (live)
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             resolution: "auto".to_owned(),
+            display_index: 0,
+            scaling_mode: 0,
             ultrawide: true,
+            loading_art_fill: false,
             fullscreen: false,
             vsync: false,
             max_drawables: 2,
@@ -88,6 +109,19 @@ impl Default for Settings {
             sharpen_strength: 0.35,
             sharpen_mode: 0,
             frame_gen: 0,
+
+            game_motion_blur: false,
+            game_gi_quality: -1,
+            game_reflection_quality: -1,
+            game_shadow_quality: -1,
+            game_rt_shadows: -1,
+            game_volumetrics_quality: -1,
+            game_lighting_quality: -1,
+            game_bvh_quality: -1,
+            game_hair_quality: -1,
+            game_draw_scale: 1.0,
+            game_title_scaling_mode: -1,
+            game_frame_rate_cap: 0,
 
             rt_live_trace: true,
             rt_bvh_startup: true,
@@ -118,6 +152,7 @@ impl Default for Settings {
             watchdog_fed: true,
             convert_check: true,
             guard_mode: "arena".to_owned(),
+            hitch_threshold_ms: 150,
         }
     }
 }
@@ -159,7 +194,10 @@ impl Settings {
             let val = v.trim();
             match key.as_str() {
                 "resolution" => if !val.is_empty() { s.resolution = val.to_owned(); },
+                "display_index" => if let Ok(n) = val.parse::<u32>() { s.display_index = n.min(16); },
+                "scaling_mode" => if let Ok(n) = val.parse::<u32>() { s.scaling_mode = n.min(2); },
                 "ultrawide" => if let Some(b) = parse_bool(val) { s.ultrawide = b; },
+                "loading_art_fill" => if let Some(b) = parse_bool(val) { s.loading_art_fill = b; },
                 "fullscreen" => if let Some(b) = parse_bool(val) { s.fullscreen = b; },
                 "vsync" => if let Some(b) = parse_bool(val) { s.vsync = b; },
                 "max_drawables" => if let Ok(n) = val.parse::<u32>() { s.max_drawables = n.clamp(2, 3); },
@@ -169,10 +207,23 @@ impl Settings {
                 "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = n.min(2); },
 
                 "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = if n == 0 { 0 } else { 1 }; },
-                "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.25, 1.0); },
+                "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.34, 1.0); },
                 "sharpen_strength" => if let Ok(f) = val.parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); },
                 "sharpen_mode" => if let Ok(n) = val.parse::<u32>() { s.sharpen_mode = n.min(1); },
                 "frame_gen" => if let Ok(n) = val.parse::<u32>() { s.frame_gen = n.min(1); },
+
+                "game_motion_blur" => if let Some(b) = parse_bool(val) { s.game_motion_blur = b; },
+                "game_gi_quality" => if let Ok(n) = val.parse::<i32>() { s.game_gi_quality = n.clamp(-1, 3); },
+                "game_reflection_quality" => if let Ok(n) = val.parse::<i32>() { s.game_reflection_quality = n.clamp(-1, 3); },
+                "game_shadow_quality" => if let Ok(n) = val.parse::<i32>() { s.game_shadow_quality = n.clamp(-1, 3); },
+                "game_rt_shadows" => if let Ok(n) = val.parse::<i32>() { s.game_rt_shadows = n.clamp(-1, 3); },
+                "game_volumetrics_quality" => if let Ok(n) = val.parse::<i32>() { s.game_volumetrics_quality = n.clamp(-1, 3); },
+                "game_lighting_quality" => if let Ok(n) = val.parse::<i32>() { s.game_lighting_quality = n.clamp(-1, 3); },
+                "game_bvh_quality" => if let Ok(n) = val.parse::<i32>() { s.game_bvh_quality = n.clamp(-1, 3); },
+                "game_hair_quality" => if let Ok(n) = val.parse::<i32>() { s.game_hair_quality = n.clamp(-1, 3); },
+                "game_draw_scale" => if let Ok(f) = val.parse::<f32>() { s.game_draw_scale = f.clamp(0.20, 1.50); },
+                "game_title_scaling_mode" => if let Ok(n) = val.parse::<i32>() { s.game_title_scaling_mode = n.clamp(-1, 10); },
+                "game_frame_rate_cap" => if let Ok(n) = val.parse::<u32>() { s.game_frame_rate_cap = n.min(120); },
 
                 "rt_live_trace" => if let Some(b) = parse_bool(val) { s.rt_live_trace = b; },
                 "rt_bvh_startup" => if let Some(b) = parse_bool(val) { s.rt_bvh_startup = b; },
@@ -208,6 +259,7 @@ impl Settings {
                         s.guard_mode = g;
                     }
                 }
+                "hitch_threshold_ms" => if let Ok(n) = val.parse::<u32>() { s.hitch_threshold_ms = n.min(5000); },
                 _ => {}
             }
         }
@@ -223,7 +275,10 @@ impl Settings {
 
 [Display]
 resolution = {}
+display_index = {}
+scaling_mode = {}
 ultrawide = {}
+loading_art_fill = {}
 fullscreen = {}
 vsync = {}
 max_drawables = {}
@@ -240,6 +295,18 @@ sharpen_mode = {}
 frame_gen = {}
 
 [Graphics]
+game_motion_blur = {}
+game_gi_quality = {}
+game_reflection_quality = {}
+game_shadow_quality = {}
+game_rt_shadows = {}
+game_volumetrics_quality = {}
+game_lighting_quality = {}
+game_bvh_quality = {}
+game_hair_quality = {}
+game_draw_scale = {:.2}
+game_title_scaling_mode = {}
+game_frame_rate_cap = {}
 rt_live_trace = {}
 rt_bvh_startup = {}
 mesh_batch = {}
@@ -273,9 +340,13 @@ vibration_intensity = {:.2}
 watchdog_fed = {}
 convert_check = {}
 guard_mode = {}
+hitch_threshold_ms = {}
 ",
             self.resolution,
+            self.display_index,
+            self.scaling_mode,
             b(self.ultrawide),
+            b(self.loading_art_fill),
             b(self.fullscreen),
             b(self.vsync),
             self.max_drawables,
@@ -288,6 +359,18 @@ guard_mode = {}
             self.sharpen_strength,
             self.sharpen_mode,
             self.frame_gen,
+            b(self.game_motion_blur),
+            self.game_gi_quality,
+            self.game_reflection_quality,
+            self.game_shadow_quality,
+            self.game_rt_shadows,
+            self.game_volumetrics_quality,
+            self.game_lighting_quality,
+            self.game_bvh_quality,
+            self.game_hair_quality,
+            self.game_draw_scale,
+            self.game_title_scaling_mode,
+            self.game_frame_rate_cap,
             b(self.rt_live_trace),
             b(self.rt_bvh_startup),
             b(self.mesh_batch),
@@ -313,6 +396,7 @@ guard_mode = {}
             b(self.watchdog_fed),
             b(self.convert_check),
             self.guard_mode,
+            self.hitch_threshold_ms,
         )
     }
 }
@@ -342,12 +426,18 @@ pub fn init_early() {
 
     // Respect explicit command-line env vars by mirroring them into the active snapshot.
     if let Ok(v) = std::env::var("CALVADOS_RESOLUTION") { s.resolution = v; }
+    if let Ok(v) = std::env::var("CALVADOS_DISPLAY") && let Ok(n) = v.trim().parse::<u32>() { s.display_index = n.min(16); }
     if let Ok(v) = std::env::var("CALVADOS_ULTRAWIDE") && let Some(b) = parse_bool(&v) { s.ultrawide = b; }
+    if let Ok(v) = std::env::var("CALVADOS_LOADING_ART") { s.loading_art_fill = v.trim().eq_ignore_ascii_case("fill"); }
+    if let Ok(v) = std::env::var("LARP_HITCH_MS") && let Ok(n) = v.trim().parse::<u32>() { s.hitch_threshold_ms = n.min(5000); }
     if std::env::var_os("CALVADOS_FULLSCREEN").is_some() { s.fullscreen = true; }
     if let Ok(v) = std::env::var("LARP_VSYNC") && let Some(b) = parse_bool(&v) { s.vsync = b; }
     if let Ok(v) = std::env::var("CALVADOS_FOV") && let Ok(f) = v.trim().parse::<f64>() { s.fov_scale = f.clamp(0.5, 2.0); }
     if let Ok(v) = std::env::var("CALVADOS_HUD_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.hud_scale = f.clamp(0.8, 2.0); }
-    if let Ok(v) = std::env::var("CALVADOS_RENDER_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.render_scale = f.clamp(0.25, 1.0); }
+    if let Ok(v) = std::env::var("CALVADOS_RENDER_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.render_scale = f.clamp(0.34, 1.0); }
+    if let Ok(v) = std::env::var("CALVADOS_MOTION_BLUR") && let Some(b) = parse_bool(&v) { s.game_motion_blur = b; }
+    if let Ok(v) = std::env::var("LARP_DRAW_SCALE") && let Ok(f) = v.trim().parse::<f32>() { s.game_draw_scale = f.clamp(0.20, 1.50); }
+    if let Ok(v) = std::env::var("LARP_FRAME_RATE") && let Ok(n) = v.trim().parse::<u32>() { s.game_frame_rate_cap = n.min(120); }
     if let Ok(v) = std::env::var("CALVADOS_SHARPEN") && let Ok(f) = v.trim().parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); }
     if let Ok(v) = std::env::var("CALVADOS_FRAME_GEN") && let Some(b) = parse_bool(&v) { s.frame_gen = u32::from(b); }
     if let Ok(v) = std::env::var("CALVADOS_RT") && v.trim().eq_ignore_ascii_case("off") {
@@ -365,12 +455,18 @@ pub fn init_early() {
     if let Ok(v) = std::env::var("CALVADOS_GUARD") { s.guard_mode = v; }
 
     // Push startup-time settings into env vars only if not explicitly set on CLI.
+    crate::gpu::set_target_display(s.display_index);
+    crate::gpu::set_scaling_mode(s.scaling_mode);
     if !s.resolution.eq_ignore_ascii_case("auto") {
         set_env_if_unset("CALVADOS_RESOLUTION", &s.resolution);
     }
     if !s.ultrawide {
         set_env_if_unset("CALVADOS_ULTRAWIDE", "0");
     }
+    if s.loading_art_fill {
+        set_env_if_unset("CALVADOS_LOADING_ART", "fill");
+    }
+    set_env_if_unset("LARP_HITCH_MS", &s.hitch_threshold_ms.to_string());
     if s.fullscreen {
         set_env_if_unset("CALVADOS_FULLSCREEN", "1");
     }
@@ -409,6 +505,7 @@ pub fn init_early() {
     }
 
     // Apply pre-entry larp-gpu & host settings immediately.
+    push_game_settings(&s);
     larp_gpu::shader_cache::ask_depth_of_field(s.postfx_dof);
     larp_gpu::shader_cache::ask_vignette(s.postfx_vignette);
     larp_gpu::shader_cache::ask_dark_edges(s.postfx_dark_edges);
@@ -422,6 +519,7 @@ pub fn init_early() {
     }
     larp_gpu::rt_set_live_trace(s.rt_live_trace);
     larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
+    larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
     crate::host::wasapi::set_master_volume(s.master_volume);
     crate::host::wasapi::set_muted(s.muted);
     crate::host::gameinput::set_vibration_enabled(s.vibration_enabled);
@@ -483,11 +581,14 @@ pub fn reset_defaults() {
 /// Pushes all live-adjustable fields of `s` into the active runtime subsystems.
 pub fn apply_live(s: &Settings) {
     // Display (AppKit CAMetalLayer & window)
+    crate::gpu::set_target_display(s.display_index);
+    crate::gpu::set_scaling_mode(s.scaling_mode);
     crate::gpu::set_vsync(s.vsync);
     crate::gpu::set_max_drawables(s.max_drawables);
     crate::gpu::set_fullscreen(s.fullscreen);
     larp_gpu::hdr::ask_hdr(s.hdr);
     crate::hooks::ultrawide::set_live_hud_mode(s.hud_mode);
+    larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
 
     // Upscaler & Frame Generation
     larp_gpu::dlss::ask_upscaler(Some(if s.upscaler == 0 {
@@ -500,9 +601,13 @@ pub fn apply_live(s: &Settings) {
     larp_gpu::sharpen::ask_mode(s.sharpen_mode);
     larp_gpu::dlssfg::ask(s.frame_gen);
 
+    // GTA VI Native Engine Graphics (`frame_settings_mgr_apply` + live `needs_update`)
+    push_game_settings(s);
+
     // Ray Tracing, Shaders & Memory
     larp_gpu::rt_set_live_trace(s.rt_live_trace);
     larp_gpu::meshfallback::set_batch_enabled(s.mesh_batch);
+    larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
     larp_gpu::cardmem::ask_texture_drop(s.texture_mip_drop);
     larp_gpu::cardmem::ask(if s.vram_budget_gb == 0 {
         None
@@ -531,6 +636,23 @@ pub fn apply_live(s: &Settings) {
     crate::host::gameinput::set_vibration_intensity(s.vibration_intensity);
 }
 
+fn push_game_settings(s: &Settings) {
+    crate::hooks::game_settings::set_config(crate::hooks::game_settings::NativeGraphics {
+        motion_blur: s.game_motion_blur,
+        gi_quality: s.game_gi_quality,
+        reflection_quality: s.game_reflection_quality,
+        shadow_quality: s.game_shadow_quality,
+        rt_shadows: s.game_rt_shadows,
+        volumetrics_quality: s.game_volumetrics_quality,
+        lighting_quality: s.game_lighting_quality,
+        bvh_quality: s.game_bvh_quality,
+        hair_quality: s.game_hair_quality,
+        draw_scale: s.game_draw_scale,
+        title_scaling_mode: s.game_title_scaling_mode,
+        frame_rate_cap: s.game_frame_rate_cap,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Settings;
@@ -539,7 +661,10 @@ mod tests {
     fn ini_roundtrip_preserves_every_field() {
         let orig = Settings {
             resolution: "2560x1080".to_owned(),
+            display_index: 2,
+            scaling_mode: 1,
             ultrawide: false,
+            loading_art_fill: true,
             fullscreen: true,
             vsync: true,
             max_drawables: 3,
@@ -552,6 +677,18 @@ mod tests {
             sharpen_strength: 0.55,
             sharpen_mode: 1,
             frame_gen: 1,
+            game_motion_blur: true,
+            game_gi_quality: 0,
+            game_reflection_quality: 1,
+            game_shadow_quality: 2,
+            game_rt_shadows: 0,
+            game_volumetrics_quality: 1,
+            game_lighting_quality: 0,
+            game_bvh_quality: 1,
+            game_hair_quality: 0,
+            game_draw_scale: 0.65,
+            game_title_scaling_mode: 1,
+            game_frame_rate_cap: 60,
             rt_live_trace: false,
             rt_bvh_startup: false,
             mesh_batch: false,
@@ -577,11 +714,15 @@ mod tests {
             watchdog_fed: false,
             convert_check: false,
             guard_mode: "off".to_owned(),
+            hitch_threshold_ms: 250,
         };
         let ini = orig.to_ini();
         let parsed = Settings::parse_ini(&ini);
         assert_eq!(parsed.resolution, orig.resolution);
+        assert_eq!(parsed.display_index, orig.display_index);
+        assert_eq!(parsed.scaling_mode, orig.scaling_mode);
         assert_eq!(parsed.ultrawide, orig.ultrawide);
+        assert_eq!(parsed.loading_art_fill, orig.loading_art_fill);
         assert_eq!(parsed.fullscreen, orig.fullscreen);
         assert_eq!(parsed.vsync, orig.vsync);
         assert_eq!(parsed.max_drawables, orig.max_drawables);
@@ -594,6 +735,18 @@ mod tests {
         assert!((parsed.sharpen_strength - orig.sharpen_strength).abs() < 1e-3);
         assert_eq!(parsed.sharpen_mode, orig.sharpen_mode);
         assert_eq!(parsed.frame_gen, orig.frame_gen);
+        assert_eq!(parsed.game_motion_blur, orig.game_motion_blur);
+        assert_eq!(parsed.game_gi_quality, orig.game_gi_quality);
+        assert_eq!(parsed.game_reflection_quality, orig.game_reflection_quality);
+        assert_eq!(parsed.game_shadow_quality, orig.game_shadow_quality);
+        assert_eq!(parsed.game_rt_shadows, orig.game_rt_shadows);
+        assert_eq!(parsed.game_volumetrics_quality, orig.game_volumetrics_quality);
+        assert_eq!(parsed.game_lighting_quality, orig.game_lighting_quality);
+        assert_eq!(parsed.game_bvh_quality, orig.game_bvh_quality);
+        assert_eq!(parsed.game_hair_quality, orig.game_hair_quality);
+        assert!((parsed.game_draw_scale - orig.game_draw_scale).abs() < 1e-3);
+        assert_eq!(parsed.game_title_scaling_mode, orig.game_title_scaling_mode);
+        assert_eq!(parsed.game_frame_rate_cap, orig.game_frame_rate_cap);
         assert_eq!(parsed.rt_live_trace, orig.rt_live_trace);
         assert_eq!(parsed.rt_bvh_startup, orig.rt_bvh_startup);
         assert_eq!(parsed.mesh_batch, orig.mesh_batch);
@@ -619,5 +772,6 @@ mod tests {
         assert_eq!(parsed.watchdog_fed, orig.watchdog_fed);
         assert_eq!(parsed.convert_check, orig.convert_check);
         assert_eq!(parsed.guard_mode, orig.guard_mode);
+        assert_eq!(parsed.hitch_threshold_ms, orig.hitch_threshold_ms);
     }
 }

@@ -286,9 +286,13 @@ static NSShadow *hud_shadow(void) {
 }
 
 static NSDictionary *attrs(CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSFont *font = [NSFont monospacedSystemFontOfSize:size weight:weight];
+    if (!font) font = [NSFont systemFontOfSize:size weight:weight];
+    if (!font) font = [NSFont systemFontOfSize:size];
+    NSColor *fg = color ? color : [NSColor whiteColor];
     return @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:size weight:weight],
-        NSForegroundColorAttributeName: color,
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: fg,
         NSShadowAttributeName: hud_shadow(),
     };
 }

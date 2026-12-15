@@ -13779,11 +13779,20 @@ impl<'a> Lower<'a> {
             let q = m.bin(entry, Bin::Mul, ax, yy);
             m.bin(entry, Bin::Sub, p, q)
         };
-        let flat = m.cmp(entry, pred::OEQ, det, zero);
-        let d1 = m.bin(entry, Bin::SDiv, n1, det);
-        let d1 = m.select(entry, flat, zero, d1);
-        let d2 = m.bin(entry, Bin::SDiv, n2, det);
-        let d2 = m.select(entry, flat, zero, d2);
+        // Guard against both exact-zero and near-singular/NaN Jacobians (sliver or grazing
+        // triangles on high-poly cloth/character meshes): `OGT(|det|, 1e-10)` is false for
+        // `|det| <= 1e-10` AND for `NaN`, and `safe_det = select(ok, det, 1.0)` prevents `fdiv`
+        // from ever producing Inf/NaN before the select under Metal fast-math.
+        let abs_det = self.s.op(entry, "unary.f32", Attr::ReadNone, f32t, 6, &[det]); // FAbs
+        let m = &mut self.s.m;
+        let eps = m.f32(1e-10_f32.to_bits());
+        let one = m.f32(1.0_f32.to_bits());
+        let ok = m.cmp(entry, pred::OGT, abs_det, eps);
+        let safe_det = m.select(entry, ok, det, one);
+        let d1 = m.bin(entry, Bin::SDiv, n1, safe_det);
+        let d1 = m.select(entry, ok, d1, zero);
+        let d2 = m.bin(entry, Bin::SDiv, n2, safe_det);
+        let d2 = m.select(entry, ok, d2, zero);
         let p0 = {
             let p = m.bin(entry, Bin::Mul, y, d1);
             let q = m.bin(entry, Bin::Mul, z, d2);
@@ -13957,6 +13966,77 @@ impl<'a> Lower<'a> {
             };
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
+            // macOS / D3DMetal (`libmetalirconverter`) rejects `dx.op.atomicBinOp.i64` and
+            // `dx.op.atomicCompareExchange.i64` on typed textures (`code 7: IR contains
+            // unsupported instruction`), marking the entire PSO a no-op (dropping hair/cloth
+            // visibility G-buffer shaders in GTA VI). Lower 64-bit image atomics on macOS
+            // to `R32G32_UINT` (`ElementType::U32`, 4-channel `0x405`) `textureLoad.i32` +
+            // 64-bit integer ALU + `textureStore.i32`, avoiding `ATOMIC_TYPED64`/`ATOMIC_HEAP64`.
+            if wide && cfg!(target_os = "macos") {
+                self.s.flags |= flags::INT64 | flags::TYPED_UAV_LOADS;
+                let ty = self.s.m.int(64);
+                let original = self.join64(vals[0], vals[1]);
+                let value = if op == "sub" {
+                    let zero = self.s.m.int_const(ty, 0);
+                    self.s.m.bin(c, Bin::Sub, zero, original)
+                } else {
+                    original
+                };
+                let comparand = compare.then(|| self.join64(vals[2], vals[3]));
+                let h = self.handle(site, src, false, (kind | 0x1000, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let cur = self.cur;
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let load_args = [h, iu, cs[0], cs[1], cs[2], iu, iu, iu];
+                let loaded = self.s.op(cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &load_args);
+                let old_lo = self.s.m.extract(cur, loaded, 0);
+                let old_hi = self.s.m.extract(cur, loaded, 1);
+                let old64 = self.join64(old_lo, old_hi);
+                let next64 = if let Some(cmp_val) = comparand {
+                    let eq = self.s.m.cmp(cur, pred::EQ, old64, cmp_val);
+                    self.s.m.select(cur, eq, value, old64)
+                } else {
+                    match op {
+                        "add" | "sub" => self.s.m.bin(cur, Bin::Add, old64, value),
+                        "and" => self.s.m.bin(cur, Bin::And, old64, value),
+                        "or" => self.s.m.bin(cur, Bin::Or, old64, value),
+                        "xor" => self.s.m.bin(cur, Bin::Xor, old64, value),
+                        "smin" => {
+                            let lt = self.s.m.cmp(cur, pred::SLT, value, old64);
+                            self.s.m.select(cur, lt, value, old64)
+                        }
+                        "smax" => {
+                            let gt = self.s.m.cmp(cur, pred::SGT, value, old64);
+                            self.s.m.select(cur, gt, value, old64)
+                        }
+                        "umin" => {
+                            let lt = self.s.m.cmp(cur, pred::IULT, value, old64);
+                            self.s.m.select(cur, lt, value, old64)
+                        }
+                        "umax" => {
+                            let gt = self.s.m.cmp(cur, pred::IUGT, value, old64);
+                            self.s.m.select(cur, gt, value, old64)
+                        }
+                        "swap" => value,
+                        _ => unreachable!(),
+                    }
+                };
+                let (next_lo, next_hi) = self.split64(next64);
+                let zero32 = self.s.m.i32(0);
+                let store_args = [h, cs[0], cs[1], cs[2], next_lo, next_hi, zero32, zero32, self.s.m.i8(0xF)];
+                let void = self.s.t.void;
+                self.s.op(cur, "textureStore.i32", Attr::NoUnwind, void, 67, &store_args);
+                if cache.glc {
+                    let old = self.end_guarded(at, &[(old64, original)])[0];
+                    let (lo, hi) = self.split64(old);
+                    self.write(inst, Reg::V(reg), lo, None);
+                    self.write(inst, Reg::V(reg + 1), hi, None);
+                } else {
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view

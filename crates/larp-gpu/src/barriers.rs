@@ -398,8 +398,20 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    // Match `AccessBefore`/`AccessAfter` to `layout` per D3D12 Enhanced Barriers rules:
+    // `ACCESS_COMMON` (0) is only valid in `LAYOUT_COMMON` and does not flush prior UAV
+    // writes (such as MetalFX Temporal Scaler writing `sharpen_src` before RCAS reads it).
+    const ACCESS_RENDER_TARGET: u32 = 0x8;
+    let (sync, held) = match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_RENDER_TARGET => (SYNC_ALL, ACCESS_RENDER_TARGET),
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_ALL, ACCESS_DEPTH_STENCIL_WRITE),
+        LAYOUT_SHADER_RESOURCE => (SYNC_ALL, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_DEST => (SYNC_ALL, ACCESS_COPY_DEST),
+        LAYOUT_COPY_SOURCE => (SYNC_ALL, ACCESS_COPY_SOURCE),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },

@@ -12,8 +12,17 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 static RENDER_BEGIN: AtomicUsize = AtomicUsize::new(0);
 static VIEWPORTS: OnceLock<(larp_game::hooks::Viewports, usize, usize)> = OnceLock::new();
+static LIVE_CAM_ASPECT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIVE_CAM_FOV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Parses `CALVADOS_RENDER_SCALE` / `LARP_RENDER_SCALE`: preset name or float in `0.33..=1.0`.
+/// Returns `(aspect, fov_degrees)` last read from GTA VI's live viewport table, if in-world.
+pub fn live_camera_aspect_fov() -> Option<(f32, f32)> {
+    let a = f32::from_bits(LIVE_CAM_ASPECT_BITS.load(Ordering::Relaxed));
+    let f = f32::from_bits(LIVE_CAM_FOV_BITS.load(Ordering::Relaxed));
+    (a > 0.1 && a.is_finite() && f > 1.0 && f.is_finite()).then_some((a, f))
+}
+
+/// Parses `CALVADOS_RENDER_SCALE` / `LARP_RENDER_SCALE`: preset name or float in `0.34..=1.0`.
 /// Default on macOS: `0.50` (Performance, e.g. 1720x720 -> 3440x1440 via MetalFX).
 fn render_scale_env() -> f64 {
     let raw = std::env::var("CALVADOS_RENDER_SCALE")
@@ -22,12 +31,12 @@ fn render_scale_env() -> f64 {
     let t = raw.trim().to_ascii_lowercase();
     match t.as_str() {
         "" | "performance" | "perf" => 0.50,
-        "ultra-performance" | "ultra_performance" | "ultraperf" | "up" => 1.0 / 3.0,
+        "ultra-performance" | "ultra_performance" | "ultraperf" | "up" => 0.34,
         "balanced" | "bal" => 0.58,
         "quality" | "qual" => 0.67,
         "ultra-quality" | "ultra_quality" | "uq" => 0.77,
         "native" | "dlaa" => 1.0,
-        _ => t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(1.0 / 3.0, 1.0)).unwrap_or(0.50),
+        _ => t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.34, 1.0)).unwrap_or(0.50),
     }
 }
 
@@ -118,6 +127,18 @@ fn camera() -> Option<larp_gpu::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        if aspect > 0.1 && aspect.is_finite() {
+            LIVE_CAM_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
+            LIVE_CAM_FOV_BITS.store(fov_degrees.to_bits(), Ordering::Relaxed);
+            static LOGGED_CAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_CAM.swap(true, Ordering::Relaxed) {
+                let (ow, oh) = crate::gpu::output_size();
+                let out_aspect = f64::from(ow) / f64::from(oh.max(1));
+                eprintln!(
+                    "calvados: camera: live projection aspect={aspect:.4} fov={fov_degrees:.1} deg (output {ow}x{oh} = {out_aspect:.4})"
+                );
+            }
+        }
         Some(larp_gpu::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }

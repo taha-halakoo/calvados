@@ -3779,6 +3779,8 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(target_os = "macos")]
             said_once(format!("draw dropped: no host pipeline (mesh {mesh})"));
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
+            crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
         if p.compute || p.mesh != mesh {

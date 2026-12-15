@@ -3292,6 +3292,7 @@ fn buffer_uav(
     let format = desc.Format;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    let title_num_elements = buffer.NumElements;
     let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = if buffer.StructureByteStride > 0 {
         u64::from(buffer.StructureByteStride)
@@ -3343,15 +3344,24 @@ fn buffer_uav(
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "unordered buffer view: the host would refuse it, left null"
-        );
+        if title_num_elements == 0 && count == 0 {
+            tracing::debug!(
+                format = desc.Format.0,
+                first,
+                width,
+                "unordered buffer view: title passed NumElements=0, left null"
+            );
+        } else {
+            once!(
+                format = desc.Format.0,
+                first,
+                count,
+                stride,
+                raw,
+                width,
+                "unordered buffer view: the host would refuse it, left null"
+            );
+        }
         return None;
     }
     let host = host()?;

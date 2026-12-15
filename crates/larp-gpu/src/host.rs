@@ -1639,15 +1639,34 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     }
 }
 
+static HITCH_THRESHOLD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn default_hitch_ms() -> u64 {
+    if cfg!(target_os = "macos") { 150 } else { 65 }
+}
+
 fn hitch_threshold_us() -> u64 {
-    static THRESH: OnceLock<u64> = OnceLock::new();
-    *THRESH.get_or_init(|| {
-        std::env::var("LARP_HITCH_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(65)
-            .saturating_mul(1000)
-    })
+    let cur = HITCH_THRESHOLD_US.load(Ordering::Relaxed);
+    if cur != u64::MAX {
+        return cur;
+    }
+    let init = std::env::var("LARP_HITCH_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(default_hitch_ms)
+        .saturating_mul(1000);
+    let _ = HITCH_THRESHOLD_US.compare_exchange(u64::MAX, init, Ordering::Relaxed, Ordering::Relaxed);
+    HITCH_THRESHOLD_US.load(Ordering::Relaxed)
+}
+
+/// Live-updates the frame-interval hitch warning threshold in milliseconds (`0` disables).
+pub(crate) fn set_hitch_threshold_ms(ms: u32) {
+    HITCH_THRESHOLD_US.store(u64::from(ms).saturating_mul(1000), Ordering::Relaxed);
+}
+
+/// Current frame-interval hitch warning threshold in milliseconds (`0` = disabled).
+pub(crate) fn hitch_threshold_ms() -> u32 {
+    (hitch_threshold_us() / 1000).min(u64::from(u32::MAX)) as u32
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -14456,11 +14475,11 @@ impl Meter {
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
-        // Over the same frames as the counts above.
-        #[cfg(any(feature = "diagnostics", target_os = "macos"))]
-        let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Over the same 5 s window (drain here, not on every frame, so single-frame drops are never lost).
+            #[cfg(any(feature = "diagnostics", target_os = "macos"))]
+            let drops = crate::pipeline::take_drops();
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();

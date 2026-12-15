@@ -13,7 +13,10 @@ use crate::settings::{self, Settings};
 #[repr(C)]
 pub struct CSettings {
     pub resolution: [c_char; 32],
+    pub display_index: u32,
+    pub scaling_mode: u32,
     pub ultrawide: i32,
+    pub loading_art_fill: i32,
     pub fullscreen: i32,
     pub vsync: i32,
     pub max_drawables: u32,
@@ -27,6 +30,19 @@ pub struct CSettings {
     pub sharpen_strength: f64,
     pub sharpen_mode: u32,
     pub frame_gen: u32,
+
+    pub game_motion_blur: i32,
+    pub game_gi_quality: i32,
+    pub game_reflection_quality: i32,
+    pub game_shadow_quality: i32,
+    pub game_rt_shadows: i32,
+    pub game_volumetrics_quality: i32,
+    pub game_lighting_quality: i32,
+    pub game_bvh_quality: i32,
+    pub game_hair_quality: i32,
+    pub game_draw_scale: f32,
+    pub game_title_scaling_mode: i32,
+    pub game_frame_rate_cap: u32,
 
     pub rt_live_trace: i32,
     pub rt_bvh_startup: i32,
@@ -57,6 +73,7 @@ pub struct CSettings {
     pub watchdog_fed: i32,
     pub convert_check: i32,
     pub guard_mode: [c_char; 16],
+    pub hitch_threshold_ms: u32,
 }
 
 /// Live runtime telemetry displayed in the Control Center.
@@ -72,6 +89,11 @@ pub struct CLiveStats {
     pub cursor_unlocked: i32,
     pub mods_enabled: u32,
     pub mods_total: u32,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
+    pub monitor_hz: u32,
+    pub cam_aspect: f32,
+    pub cam_fov: f32,
 }
 
 #[repr(C)]
@@ -103,7 +125,10 @@ fn read_cstr(ptr: *const c_char) -> String {
 fn to_c(s: &Settings) -> CSettings {
     let mut out = CSettings {
         resolution: [0; 32],
+        display_index: s.display_index,
+        scaling_mode: s.scaling_mode,
         ultrawide: i32::from(s.ultrawide),
+        loading_art_fill: i32::from(s.loading_art_fill),
         fullscreen: i32::from(s.fullscreen),
         vsync: i32::from(s.vsync),
         max_drawables: s.max_drawables,
@@ -117,6 +142,19 @@ fn to_c(s: &Settings) -> CSettings {
         sharpen_strength: s.sharpen_strength,
         sharpen_mode: s.sharpen_mode,
         frame_gen: s.frame_gen,
+
+        game_motion_blur: i32::from(s.game_motion_blur),
+        game_gi_quality: s.game_gi_quality,
+        game_reflection_quality: s.game_reflection_quality,
+        game_shadow_quality: s.game_shadow_quality,
+        game_rt_shadows: s.game_rt_shadows,
+        game_volumetrics_quality: s.game_volumetrics_quality,
+        game_lighting_quality: s.game_lighting_quality,
+        game_bvh_quality: s.game_bvh_quality,
+        game_hair_quality: s.game_hair_quality,
+        game_draw_scale: s.game_draw_scale,
+        game_title_scaling_mode: s.game_title_scaling_mode,
+        game_frame_rate_cap: s.game_frame_rate_cap,
 
         rt_live_trace: i32::from(s.rt_live_trace),
         rt_bvh_startup: i32::from(s.rt_bvh_startup),
@@ -147,6 +185,7 @@ fn to_c(s: &Settings) -> CSettings {
         watchdog_fed: i32::from(s.watchdog_fed),
         convert_check: i32::from(s.convert_check),
         guard_mode: [0; 16],
+        hitch_threshold_ms: s.hitch_threshold_ms,
     };
     write_cstr(&mut out.resolution, &s.resolution);
     write_cstr(&mut out.guard_mode, &s.guard_mode);
@@ -164,6 +203,8 @@ pub extern "C" fn calvados_settings_get(out: *mut CSettings) {
     s.vsync = crate::gpu::get_vsync();
     s.max_drawables = crate::gpu::get_max_drawables();
     s.fullscreen = crate::gpu::is_fullscreen();
+    s.scaling_mode = crate::gpu::get_scaling_mode();
+    s.hitch_threshold_ms = larp_gpu::hitch_threshold_ms();
     let (ov_vis, ov_mode, ov_corner) = crate::gpu::get_overlay_state();
     s.overlay_visible = ov_vis;
     s.overlay_mode = ov_mode;
@@ -185,7 +226,10 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         if !res.is_empty() {
             s.resolution = res;
         }
+        s.display_index = c.display_index.min(16);
+        s.scaling_mode = c.scaling_mode.min(2);
         s.ultrawide = c.ultrawide != 0;
+        s.loading_art_fill = c.loading_art_fill != 0;
         s.fullscreen = c.fullscreen != 0;
         s.vsync = c.vsync != 0;
         s.max_drawables = c.max_drawables.clamp(2, 3);
@@ -195,10 +239,23 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.hud_mode = (c.hud_mode as u8).min(2);
 
         s.upscaler = if c.upscaler == 0 { 0 } else { 1 };
-        s.render_scale = c.render_scale.clamp(0.25, 1.0);
+        s.render_scale = c.render_scale.clamp(0.34, 1.0);
         s.sharpen_strength = c.sharpen_strength.clamp(0.0, 1.0);
         s.sharpen_mode = c.sharpen_mode.min(1);
         s.frame_gen = c.frame_gen.min(1);
+
+        s.game_motion_blur = c.game_motion_blur != 0;
+        s.game_gi_quality = c.game_gi_quality.clamp(-1, 3);
+        s.game_reflection_quality = c.game_reflection_quality.clamp(-1, 3);
+        s.game_shadow_quality = c.game_shadow_quality.clamp(-1, 3);
+        s.game_rt_shadows = c.game_rt_shadows.clamp(-1, 3);
+        s.game_volumetrics_quality = c.game_volumetrics_quality.clamp(-1, 3);
+        s.game_lighting_quality = c.game_lighting_quality.clamp(-1, 3);
+        s.game_bvh_quality = c.game_bvh_quality.clamp(-1, 3);
+        s.game_hair_quality = c.game_hair_quality.clamp(-1, 3);
+        s.game_draw_scale = c.game_draw_scale.clamp(0.20, 1.50);
+        s.game_title_scaling_mode = c.game_title_scaling_mode.clamp(-1, 10);
+        s.game_frame_rate_cap = c.game_frame_rate_cap.min(120);
 
         s.rt_live_trace = c.rt_live_trace != 0;
         s.rt_bvh_startup = c.rt_bvh_startup != 0;
@@ -231,6 +288,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         if matches!(guard.as_str(), "arena" | "off" | "all") {
             s.guard_mode = guard;
         }
+        s.hitch_threshold_ms = c.hitch_threshold_ms.min(5000);
     });
 }
 
@@ -239,26 +297,16 @@ pub extern "C" fn calvados_settings_reset_defaults() {
     settings::reset_defaults();
 }
 
-/// One-click performance presets: `0` = Competitive Max FPS, `1` = Balanced Ultrawide, `2` = Quality Native.
+/// One-click performance presets: `0` = Mac Performance (Max FPS), `1` = Balanced Ultrawide, `2` = High Quality.
 #[unsafe(no_mangle)]
 pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
     settings::update_and_apply(|s| match preset {
         0 => {
-            // Competitive / Max FPS (keeps Live RT ON so GTA VI's RTGI interiors stay lit)
+            // Mac Performance (Max FPS): keeps Live RTGI ON so interiors stay lit, dials GTA VI's
+            // native engine quality knobs (GI/Reflections/Shadows/RT Shadows/Volumetrics/BVH) to Low,
+            // disables Motion Blur, cuts Draw Scale to 60%, and uses MetalFX 50% (VSync/HDR off).
             s.vsync = false;
-            s.max_drawables = 2;
-            s.upscaler = 1;
-            s.render_scale = 0.45;
-            s.sharpen_strength = 0.35;
-            s.sharpen_mode = 0;
-            s.frame_gen = 0;
-            s.rt_live_trace = true;
-            s.mesh_batch = true;
-            s.texture_mip_drop = 1;
-        }
-        1 => {
-            // Balanced Ultrawide
-            s.vsync = false;
+            s.hdr = false;
             s.max_drawables = 2;
             s.upscaler = 1;
             s.render_scale = 0.50;
@@ -268,19 +316,69 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.rt_live_trace = true;
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
+            s.game_motion_blur = false;
+            s.game_gi_quality = 0;
+            s.game_reflection_quality = 0;
+            s.game_shadow_quality = 0;
+            s.game_rt_shadows = 0;
+            s.game_volumetrics_quality = 0;
+            s.game_lighting_quality = 0;
+            s.game_bvh_quality = 0;
+            s.game_hair_quality = 0;
+            s.game_draw_scale = 0.60;
+            s.game_title_scaling_mode = 1; // 1/2 if user switches to Game TAA2
+            s.game_frame_rate_cap = 60;
+        }
+        1 => {
+            // Balanced Ultrawide
+            s.vsync = false;
+            s.hdr = false;
+            s.max_drawables = 2;
+            s.upscaler = 1;
+            s.render_scale = 0.58;
+            s.sharpen_strength = 0.35;
+            s.sharpen_mode = 0;
+            s.frame_gen = 0;
+            s.rt_live_trace = true;
+            s.mesh_batch = true;
+            s.texture_mip_drop = 0;
+            s.game_motion_blur = false;
+            s.game_gi_quality = 1;
+            s.game_reflection_quality = 0;
+            s.game_shadow_quality = 1;
+            s.game_rt_shadows = 1;
+            s.game_volumetrics_quality = 0;
+            s.game_lighting_quality = 1;
+            s.game_bvh_quality = 1;
+            s.game_hair_quality = 1;
+            s.game_draw_scale = 0.80;
+            s.game_title_scaling_mode = 2; // 2/3
+            s.game_frame_rate_cap = 60;
         }
         2 => {
-            // Quality
+            // High Quality (Console Stock engine quality + MetalFX Quality + Motion Blur Off)
             s.vsync = false;
             s.max_drawables = 2;
             s.upscaler = 1;
-            s.render_scale = 0.75;
+            s.render_scale = 0.67;
             s.sharpen_strength = 0.25;
             s.sharpen_mode = 0;
             s.frame_gen = 0;
             s.rt_live_trace = true;
             s.mesh_batch = true;
             s.texture_mip_drop = 0;
+            s.game_motion_blur = false;
+            s.game_gi_quality = -1;
+            s.game_reflection_quality = -1;
+            s.game_shadow_quality = -1;
+            s.game_rt_shadows = -1;
+            s.game_volumetrics_quality = -1;
+            s.game_lighting_quality = -1;
+            s.game_bvh_quality = -1;
+            s.game_hair_quality = -1;
+            s.game_draw_scale = 1.0;
+            s.game_title_scaling_mode = -1;
+            s.game_frame_rate_cap = 0;
         }
         _ => {}
     });
@@ -295,6 +393,8 @@ pub extern "C" fn calvados_settings_live_stats(out: *mut CLiveStats) {
     let (mesh_pipelines, mesh_dispatches, mesh_batches) = larp_gpu::meshfallback::stats();
     let mods = crate::mods::list();
     let mods_enabled = mods.iter().filter(|m| m.enabled).count() as u32;
+    let (monitor_w, monitor_h, monitor_hz) = crate::gpu::main_display();
+    let (cam_aspect, cam_fov) = crate::hooks::upscaler::live_camera_aspect_fov().unwrap_or((0.0, 0.0));
     // SAFETY: valid writable `CLiveStats`.
     unsafe {
         out.write(CLiveStats {
@@ -308,6 +408,11 @@ pub extern "C" fn calvados_settings_live_stats(out: *mut CLiveStats) {
             cursor_unlocked: i32::from(crate::host::mnk::user_unlocked()),
             mods_enabled,
             mods_total: mods.len() as u32,
+            monitor_w,
+            monitor_h,
+            monitor_hz,
+            cam_aspect,
+            cam_fov,
         });
     }
 }

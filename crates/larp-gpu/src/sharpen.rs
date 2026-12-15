@@ -531,7 +531,21 @@ pub(crate) fn record_from(
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
+    #[cfg(not(target_os = "macos"))]
     let [src_to_srv, src_to_uav] = crate::barriers::around(src, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
+    #[cfg(target_os = "macos")]
+    let legacy_tr = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
     let zone_name = match mode {
         Mode::Rcas => "layer: AMD RCAS sharpening of DLSS's picture",
         Mode::Cas => "layer: AMD CAS sharpening of DLSS's picture",
@@ -547,6 +561,16 @@ pub(crate) fn record_from(
         crate::shows::wrote(cpu(0), Some(src), "as sharpener's view of DLSS's direct scratch output");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
+        #[cfg(target_os = "macos")]
+        {
+            // `src` (`pass.copy`) is a private committed resource created in legacy
+            // `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` and written by D3DMetal's MetalFX
+            // (`MDETemporalScaler`); use matching legacy transition barriers so D3DMetal
+            // always flushes MetalFX's encoder writes before RCAS/CAS reads `src`.
+            let to_srv = legacy_tr(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            l.ResourceBarrier(&[to_srv]);
+        }
+        #[cfg(not(target_os = "macos"))]
         crate::barriers::record_textures(l, &[src_to_srv]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -554,6 +578,12 @@ pub(crate) fn record_from(
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(GROUP_DIM), height.div_ceil(GROUP_DIM), 1);
+        #[cfg(target_os = "macos")]
+        {
+            let to_uav = legacy_tr(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l.ResourceBarrier(&[to_uav]);
+        }
+        #[cfg(not(target_os = "macos"))]
         crate::barriers::record_textures(l, &[src_to_uav]);
     }
     list.keep(src);
