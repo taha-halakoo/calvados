@@ -7,7 +7,7 @@ Last updated: 2026-12-15 (13:55), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| *(none)* | | | |
+| Antigravity (Gemini 4 Neon) | Root-cause & fix cloth black triangles + hair/wall blocky artifacts, MetalFX flashing frames, and 59ms GPU + 26ms per-frame stall overhead | `crates/larp-shader/src/emit/, crates/larp-gpu/src/{dlss,sharpen,host,cardzones,draw,rt}.rs, apps/calvados/src/hooks/{upscaler,game_settings}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
