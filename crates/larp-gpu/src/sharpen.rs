@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+#[cfg(not(target_os = "macos"))]
 use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
@@ -100,7 +101,13 @@ const GROUP_DIM: u32 = 8;
 const VIEWS: u32 = 64;
 
 /// The first subresource, as a barrier's range.
+#[cfg(not(target_os = "macos"))]
 const FIRST: [u32; 6] = [0; 6];
+
+/// Number of scratch UAV textures kept in a ring so consecutive frames in flight
+/// on macOS/D3DMetal never overwrite a scratch texture while an earlier frame's
+/// RCAS/CAS compute pass is still reading it.
+const COPY_SLOTS: usize = 4;
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -297,7 +304,8 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
-    copy: Mutex<Option<ID3D12Resource>>,
+    copy: Mutex<[Option<ID3D12Resource>; COPY_SLOTS]>,
+    copy_next: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -365,7 +373,8 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()],
-                copy: Mutex::new(None),
+                copy: Mutex::new([const { None }; COPY_SLOTS]),
+                copy_next: AtomicU32::new(0),
             })
         }
     }
@@ -393,10 +402,12 @@ impl Pass {
         }
     }
 
-    /// Our scratch UAV texture matching `desc`'s size and format.
+    /// Our scratch UAV texture matching `desc`'s size and format, ring-buffered across
+    /// `COPY_SLOTS` frames so in-flight GPU frames never race on the same texture.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
-        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = copy.as_ref() {
+        let idx = (self.copy_next.fetch_add(1, Relaxed) as usize) % COPY_SLOTS;
+        let mut copies = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = copies[idx].as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
             if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
@@ -440,17 +451,20 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-        MADE.fetch_add(1, Relaxed);
-        tracing::info!(
-            size = format_args!("{}x{}", desc.Width, desc.Height),
-            format = desc.Format.0,
-            filter = mode.label(),
-            space = if hdr { "linear HDR" } else { "SDR" },
-            strength = strength(),
-            "sharpening: {} on DLSS's picture; scratch target made",
-            mode.label(),
-        );
-        *copy = Some(made.clone());
+        let n = MADE.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                size = format_args!("{}x{}", desc.Width, desc.Height),
+                format = desc.Format.0,
+                filter = mode.label(),
+                space = if hdr { "linear HDR" } else { "SDR" },
+                strength = strength(),
+                ring_slots = COPY_SLOTS,
+                "sharpening: {} on DLSS's picture; scratch target made",
+                mode.label(),
+            );
+        }
+        copies[idx] = Some(made.clone());
         Some(made)
     }
 }
@@ -581,7 +595,36 @@ pub(crate) fn record_from(
         #[cfg(target_os = "macos")]
         {
             let to_uav = legacy_tr(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            l.ResourceBarrier(&[to_uav]);
+            // Also flush RCAS/CAS UAV writes to `output` (`title_out`) before the title's
+            // subsequent tonemap/composite pass reads it (both legacy UAV and Enhanced Global
+            // barrier so D3DMetal flushes the compute encoder cleanly).
+            let out_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(output.clone())),
+                    }),
+                },
+            };
+            l.ResourceBarrier(&[to_uav, out_uav]);
+            if let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() {
+                let gb = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                        | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                        | D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                };
+                let grp = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &gb },
+                };
+                l7.Barrier(&[grp]);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         crate::barriers::record_textures(l, &[src_to_uav]);

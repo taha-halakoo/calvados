@@ -15614,6 +15614,68 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        if mesh && self.s.is_mesh_compute() {
+            // Coalesce all channels of this GFX10 `exp` instruction into contiguous 1..=4
+            // dword vector `rawBufferStore.i32` writes to `SLOT_MESH_OUT`, cutting mesh-compute
+            // output store instructions and address math by ~3-4x on Apple Silicon.
+            let mut entries: Vec<(u32, V)> = Vec::with_capacity(stores.len());
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                let (comp, slot) = {
+                    let els = elements(self, primitive);
+                    els[id].usage |= 1 << col;
+                    let row = super::shader::out_row(els, id);
+                    let elem_col = u32::from(els[id].col);
+                    (els[id].comp, row * 4 + elem_col + u32::from(col))
+                };
+                if comp == 8 {
+                    let f = match self.floats.get(&value) {
+                        Some(&f) if half.is_none() => f,
+                        _ => self.as_float(x),
+                    };
+                    let h = self.s.m.half();
+                    let narrowed = self.s.m.cast(self.cur, Cast::FpTrunc, f, h);
+                    let widened = self.s.m.cast(self.cur, Cast::FpExt, narrowed, self.s.t.f32);
+                    x = self.s.m.cast(self.cur, Cast::Bitcast, widened, self.s.t.i32);
+                }
+                if let Some(existing) = entries.iter_mut().find(|(s, _)| *s == slot) {
+                    existing.1 = x;
+                } else {
+                    entries.push((slot, x));
+                }
+            }
+            entries.sort_unstable_by_key(|&(s, _)| s);
+            let idx = self.mesh_thread();
+            let cur = self.cur;
+            let mut i = 0;
+            while i < entries.len() {
+                let start = entries[i].0;
+                let mut vals = [entries[i].1; 4];
+                let mut len = 1usize;
+                while i + len < entries.len()
+                    && len < 4
+                    && entries[i + len].0 == start + len as u32
+                {
+                    vals[len] = entries[i + len].1;
+                    len += 1;
+                }
+                self.s.mesh_out_store_vec(cur, primitive, idx, start, &vals[..len]);
+                self.mesh_wrote(u8::from(primitive));
+                i += len;
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),

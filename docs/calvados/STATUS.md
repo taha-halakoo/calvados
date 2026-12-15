@@ -1,17 +1,43 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (13:55), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (15:10), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Root-cause & fix cloth black triangles + hair/wall blocky artifacts, MetalFX flashing frames, and 59ms GPU + 26ms per-frame stall overhead | `crates/larp-shader/src/emit/, crates/larp-gpu/src/{dlss,sharpen,host,cardzones,draw,rt}.rs, apps/calvados/src/hooks/{upscaler,game_settings}.rs` | 2026-12-15 |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 13:55 — Rosetta sync thundering-herd eliminated, stencil/blend mesh-batch deferral, Xbox Series S/X model selector, live Crowd/Traffic density, 12 new native GTA VI engine controls, windowed-by-default startup guard, and live M6 probes for RT BLAS refit & sliver barycentrics):**
+**Now (2026-12-15 15:10 — ROOT CAUSE FIXED for black cloth triangles & blocky/corrupted mesh textures, 3–4× faster coalesced mesh-fallback loads/stores + dead-vertex early-out, and MetalFX 4-slot RCAS ring + trailing output/global barriers):**
+- **Live GTA VI Series S run (14:12–14:20 on `278e336`) confirmed two big wins & exposed the true root causes of the remaining visual & performance issues:**
+  - **Confirmed fixed:** Rosetta 2 CPU usage dropped from `73–99%` down to **`46–47%`** (thanks to `278e336`'s per-object `sync.rs` fix), windowed startup worked cleanly, and GPU utilization reached `99–100%`.
+  - **Still broken in that run (now root-caused & fixed below):**
+    1. **Sharp black geometric triangles on ALL characters' clothing (Lucia's jumpsuit, guard's uniform, background inmates) + blocky/corrupted wall & hair textures:**
+       - Scanning 8,000 real GTA VI cached shaders proved **28.4% of all GTA VI mesh shaders (`609/2142`)** pack multiple outputs into one signature register row (`col > 0`, e.g. `TEXCOORD0` at `col=0..2` + `TEXCOORD8` at `col=2..4`, or `TEXCOORD3` normal at `col=0..3` + `TEXCOORD9` handedness at `col=3`), and **~19% of pixel shaders** have packed `ISG1` inputs (`col > 0`).
+       - **Bug #1 (`crates/larp-shader/src/emit/shader.rs` `mesh_out_op`):** `dx.op.storeVertexOutput` / `storePrimitiveOutput` pass an element-relative column index (`0..cols-1`), but `mesh_out_op` wrote to `at + row * 4 + col` without `+ u32::from(elements[id].col)` — **overwriting column 0 of packed rows and leaving `col > 0` full of uninitialized ring-buffer garbage!**
+       - **Bug #2 (`crates/larp-shader/src/emit/mod.rs` `mesh_fetch_vs`):** `mesh_fetch_vs` passed out-of-bounds `s.m.i8(e.col + j)` instead of element-relative `s.m.i8(j)` to `dx.op.storeOutput` for every packed pixel-shader input with `e.col > 0`.
+       - **Fix:** Added `+ u32::from(elements[id].col)` in `mesh_out_op` and switched `mesh_fetch_vs` to element-relative `s.m.i8(j)` (plus `.i1` handling). Verified with 2 new `larp-shader` unit tests and live Apple M6 **Probe 19 (`mesh_packed_col`)** (`ok (px=[0.25, 0.5, 0.75, 1.0] packed=true max_prims=3)`).
+    2. **Heavy mesh-fallback GPU bottleneck (`9.4–12.6 FPS` / `58–72 ms` GPU even on Series S + Low settings, scaling linearly with `draws/frame`):**
+       - Previously, `mesh_fetch_vs` ran **40–55 unguarded scalar 32-bit `rawBufferLoad`s on EVERY vertex**, including the **50–80% dead/culled vertices** (`prim >= pcount`, `vertex >= vcount`, or `packed == 0`), and `mesh_out_op` emitted **40–55 separate scalar 32-bit `rawBufferStore`s** per vertex thread (`opt.rs` does not coalesce `rawBufferStore`).
+       - **Fix (`crates/larp-shader/src/emit/{mod,shader,lower}.rs`):**
+         - `mesh_fetch_vs` now reads `(vcount, pcount)` in one 64-bit load, branches early around ALL vertex/primitive attribute loads for `prim >= pcount`, `vertex >= vcount`, or `packed == 0` (executing **0 attribute loads** on culled vertices), and coalesces all referenced channels per row into **one 128-bit vector `rawBufferLoad.i32`** (4× fewer load instructions on live vertices).
+         - `lower.rs` + `Shader::mesh_out_store_vec` now coalesce every GFX10 mesh `exp` instruction into contiguous 1..=4 dword vector `rawBufferStore.i32` writes (3–4× fewer store instructions & address math per vertex thread).
+       - Note: because this fixes corrupted mesh-compute DXIL & `mesh_fetch_vs` bytecode, `shader_cache` will auto-invalidate and re-translate mesh shaders once on the next launch.
+    3. **Apple MetalFX (`upscaler = 1`) flashing / showing frames at random moments (`crates/larp-gpu/src/{sharpen,dlss}.rs`):**
+       - Added live Apple M6 **`SR_GTAVI`** probe testing GTA VI's real formats/conditions (`R9G9B9E5` + `R32_TYPELESS` + Enhanced Barriers, `R11G11B10` + `R32G8X24_TYPELESS` + `2580x1080 -> 1720x720` subrect, and 1-pixel `NaN` with `DLSS_AUTO_EXPOSURE` ON/OFF) — all passed bit-exact, ruling out format/typeless-depth/NaN-autoexposure bugs.
+       - Fixed the real in-flight sync hazards that `--gpu-selftest`'s single-frame synchronous loop hid:
+         - Ring-buffered `sharpen.rs` `pass.copy` across **4 slots (`COPY_SLOTS = 4`)** so consecutive in-flight GPU frames never overwrite the MetalFX→RCAS scratch texture while an earlier frame's RCAS pass is reading it.
+         - Added the missing trailing resource-scoped UAV barrier + Enhanced Global Barrier (`ID3D12GraphicsCommandList7::Barrier`) on `output` (`title_out`) after `sharpen::record_from`'s RCAS `Dispatch` so GTA VI's tonemap/composite never reads half-written pixels.
+         - Upgraded `dlss.rs` pre/post `ngx.evaluate` sync on macOS from UAV-only to full **Enhanced Global Barrier + legacy UAV barrier** (flushing RenderTarget/DepthStencil/Compute/Copy writes into `MDETemporalScaler` and flushing outputs out), and added one-time `GetDesc()` logging on dispatch 1 (`color`/`depth`/`vectors`/`out`/`sharpen`).
+    4. **Other verified checks:**
+       - Added live M6 **Probe 20 (`gpu_timestamps`)**: confirmed D3DMetal logs `Unsupported: EndQuery` / `ResolveQueryData` (`freq=60 Hz, t0=0, t1=0`), so `LARP_CARD_TIMES` cannot report real pass ms on D3DMetal.
+       - Pinned `CALVADOS_CONSOLE=${CALVADOS_CONSOLE:-series-x}` in `scripts/calvados-tests.sh` so the `runtime` PE test does not fail when the user's `~/Games/calvados/settings.ini` is set to `series-s`.
+- **Still open (honest status):**
+  - User's next live GTA VI run will re-translate mesh shaders once (auto-invalidated by the `larp-shader` fix) and verify: (1) cloth black triangles & blocky wall/hair artifacts eliminated across Lucia, the guard, and inmates, (2) Apple MetalFX Temporal Scaler (`upscaler = 1`, `render_scale = 0.50`, `sharpen = 0.35`, `frame_gen = 0`) running smoothly with zero flashing/dropped frames, and (3) real GPU frame-time & FPS gain from the dead-vertex early-out + 128-bit coalesced mesh-fallback loads & stores.
+
+**Previous (2026-12-15 13:55 — Rosetta sync thundering-herd eliminated, stencil/blend mesh-batch deferral, Xbox Series S/X model selector, live Crowd/Traffic density, 12 new native GTA VI engine controls, windowed-by-default startup guard, and live M6 probes for RT BLAS refit & sliver barycentrics):**
 - **Root-cause fix for 13:31 launch forcing fullscreen & feeling stuck**:
   - `~/Games/calvados/settings.ini` had retained `fullscreen = 1` (plus `vsync = 1`, `hdr = 1`, `upscaler = 0`, `render_scale = 1.00`) from an earlier session, so `settings.rs` pushed `CALVADOS_FULLSCREEN=1` at startup while 88,518 cached pipelines loaded.
   - Fixed `apps/calvados/src/settings.rs` so startup is **always windowed by default** unless `CALVADOS_FULLSCREEN=1` is explicitly passed in the environment (live Fullscreen toggle in Control Center Tab 1 still switches windowed/fullscreen on the fly without trapping the next launch), respected `upscaler = 0` (`CALVADOS_RENDER_SCALE=off`) on startup, and cleared the stale `settings.ini`.

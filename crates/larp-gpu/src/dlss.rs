@@ -1900,23 +1900,65 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
                 #[cfg(target_os = "macos")]
                 {
-                    // Flush prior title render/compute encoders on D3DMetal before MetalFX
-                    // (`MDETemporalScaler`) reads Color/Depth/MotionVectors, and flush MetalFX's
-                    // writes immediately after so RCAS / tonemap never read stale pixels.
+                    // Flush prior title render/depth/compute/copy encoders on D3DMetal before
+                    // MetalFX (`MDETemporalScaler`) reads Color/Depth/MotionVectors, and flush
+                    // MetalFX's writes immediately after so RCAS or Enhanced-Barrier tonemap
+                    // never read stale pixels.
                     use windows::Win32::Graphics::Direct3D12::*;
-                    let uav_all = || D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
+                    let flush_all = |l: &ID3D12GraphicsCommandList| {
+                        let uav_all = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        };
+                        unsafe { l.ResourceBarrier(&[uav_all]) };
+                        if let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() {
+                            let gb = D3D12_GLOBAL_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                                AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET
+                                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
+                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    | D3D12_BARRIER_ACCESS_RENDER_TARGET
+                                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            };
+                            let grp = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &gb },
+                            };
+                            unsafe { l7.Barrier(&[grp]) };
+                        }
                     };
-                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    if dispatch == 1 {
+                        let desc_str = |raw_res: *mut c_void| -> String {
+                            if let Some(r) = unsafe { ID3D12Resource::from_raw_borrowed(&raw_res) } {
+                                let d = unsafe { r.GetDesc() };
+                                format!("{}x{} fmt={} flags={:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)
+                            } else {
+                                "null".to_owned()
+                            }
+                        };
+                        tracing::info!(
+                            color = desc_str(color),
+                            depth = desc_str(depth),
+                            vectors = desc_str(vectors),
+                            out = desc_str(out),
+                            sharpen = sharpen_src.is_some(),
+                            "DLSS/MetalFX: first dispatch resource descriptors"
+                        );
+                    }
+                    flush_all(&list.list);
                     // SAFETY: an open host list, a live feature and its map.
                     let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    flush_all(&list.list);
                     feature.evaluated(dispatch, result);
                     (result, sr_reset)
                 }
@@ -2563,6 +2605,468 @@ pub(crate) fn selftest() -> String {
         Ok(results.join(" | "))
     })();
 
+    // 1c. Test GTA VI's exact MetalFX conditions on Apple M6:
+    //  - Case A: R9G9B9E5 color (UAV-cleared) + R32_TYPELESS depth (DSV-cleared) + non-zero jitter
+    //            + Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier) instead of legacy barriers
+    //  - Case B: R11G11B10_FLOAT color + R32G8X24_TYPELESS depth + subrect (tex 2580x1080, render 1720x720)
+    //  - Case C: 3 frames submitted back-to-back in flight (sharing out_tex) with RCAS
+    let sr_gtavi_status = (|| -> Result<String, String> {
+        let (out_w, out_h) = (3440u32, 1440u32);
+        let (in_w, in_h) = (1720u32, 720u32);
+        let decode_r9 = |raw: u32| -> [f32; 3] {
+            let exp = (raw >> 27) as i32 - 24;
+            let s = 2.0f32.powi(exp);
+            [(raw & 0x1ff) as f32 * s, ((raw >> 9) & 0x1ff) as f32 * s, ((raw >> 18) & 0x1ff) as f32 * s]
+        };
+        let tr = |r: &ID3D12Resource, b: D3D12_RESOURCE_STATES, a: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: b,
+                    StateAfter: a,
+                }),
+            },
+        };
+        let (Some(out_tex), Some(final_tex)) = (
+            make_tex(out_w, out_h, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            make_tex(out_w, out_h, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ) else {
+            return Err("out alloc failed".into());
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        unsafe { host.device.GetCopyableFootprints(&out_tex.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+        let rb_hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        unsafe { host.device.CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb) }
+            .map_err(|e| format!("rb: {e}"))?;
+        let rb = rb.ok_or("no rb")?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 4,
+                ..Default::default()
+            })
+        }.map_err(|e| format!("rtv: {e}"))?;
+        let dsv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        }.map_err(|e| format!("dsv: {e}"))?;
+        let rtv_step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv_base = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let dsv_base = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let rtv0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_base };
+        let rtv1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_base + rtv_step };
+        let dsv0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_base };
+
+        let mut cases = Vec::new();
+        for (label, tw, th, cfmt, dfmt, dsv_fmt, use_enhanced) in [
+            ("R9+R32T+EB", in_w, in_h, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, true),
+            ("R11+R32G8T+Subrect", 2580u32, 1080u32, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, true),
+            ("R11+R32T+Legacy", in_w, in_h, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, false),
+        ] {
+            let (Some(c), Some(d), Some(m)) = (
+                make_tex(tw, th, cfmt, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_tex(tw, th, dfmt, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                make_tex(tw, th, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ) else {
+                cases.push(format!("{label}:alloc_err"));
+                continue;
+            };
+            let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: dsv_fmt,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            unsafe {
+                host.device.CreateRenderTargetView(&c, None, rtv0);
+                host.device.CreateRenderTargetView(&m, None, rtv1);
+                host.device.CreateDepthStencilView(&d, Some(&dsv_desc), dsv0);
+            }
+            let mut params = std::ptr::null_mut();
+            let mut handle = std::ptr::null_mut();
+            let cl = host.new_list().map_err(|e| format!("cl: {e}"))?;
+            let cr = {
+                let _held = lock();
+                let r = unsafe { (ngx.allocate)(&mut params) };
+                if !succeeded(r) || params.is_null() {
+                    r
+                } else {
+                    let map = Map { params, layout: ngx.layout };
+                    map.set_u32(c"CreationNodeMask", 1);
+                    map.set_u32(c"VisibilityNodeMask", 1);
+                    map.set_u32(c"Width", tw);
+                    map.set_u32(c"Height", th);
+                    map.set_u32(c"OutWidth", out_w);
+                    map.set_u32(c"OutHeight", out_h);
+                    map.set_i32(c"PerfQualityValue", 0);
+                    map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE);
+                    map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
+                    map.set_i32(c"FreeMemOnReleaseFeature", 1);
+                    unsafe { (ngx.create)(cl.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) }
+                }
+            };
+            cl.close();
+            host.execute(&[&cl]);
+            if !succeeded(cr) || handle.is_null() {
+                if !params.is_null() {
+                    let _held = lock();
+                    unsafe { let _ = (ngx.destroy)(params); }
+                }
+                cases.push(format!("{label}:create={cr:#x}"));
+                continue;
+            }
+            let frame_colors = [[0.9f32, 0.1, 0.1, 1.0], [0.1, 0.9, 0.1, 1.0], [0.1, 0.1, 0.9, 1.0]];
+            let jitters = [[0.25f32, -0.1667], [-0.25, 0.3333], [0.125, -0.3889]];
+            let mut f_out = Vec::new();
+            for (fi, col) in frame_colors.iter().enumerate() {
+                let list = host.new_list().map_err(|e| format!("fl: {e}"))?;
+                unsafe {
+                    if fi > 0 {
+                        if use_enhanced {
+                            if let Ok(l7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+                                let t_barriers = [
+                                    D3D12_TEXTURE_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                                        SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                                        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                        AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                                        LayoutBefore: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                        LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                                        pResource: std::mem::ManuallyDrop::new(Some(c.clone())),
+                                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                    },
+                                    D3D12_TEXTURE_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                                        SyncAfter: D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                                        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                        AccessAfter: D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                                        LayoutBefore: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                        LayoutAfter: D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                                        pResource: std::mem::ManuallyDrop::new(Some(d.clone())),
+                                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                    },
+                                    D3D12_TEXTURE_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                                        SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                                        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                        AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                                        LayoutBefore: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                        LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                                        pResource: std::mem::ManuallyDrop::new(Some(m.clone())),
+                                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                    },
+                                ];
+                                let grp = D3D12_BARRIER_GROUP {
+                                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                                    NumBarriers: 3,
+                                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t_barriers.as_ptr() },
+                                };
+                                l7.Barrier(&[grp]);
+                            }
+                        } else {
+                            list.list.ResourceBarrier(&[
+                                tr(&c, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                tr(&d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                                tr(&m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            ]);
+                        }
+                    }
+                    list.list.ClearRenderTargetView(rtv0, col, None);
+                    list.list.ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                    list.list.ClearRenderTargetView(rtv1, &[0.0, 0.0, 0.0, 0.0], None);
+                    if use_enhanced {
+                        if let Ok(l7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+                            let t_barriers = [
+                                D3D12_TEXTURE_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                    LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                                    LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                    pResource: std::mem::ManuallyDrop::new(Some(c.clone())),
+                                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                },
+                                D3D12_TEXTURE_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    AccessBefore: D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                    LayoutBefore: D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                                    LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                    pResource: std::mem::ManuallyDrop::new(Some(d.clone())),
+                                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                },
+                                D3D12_TEXTURE_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                    LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                                    LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                                    pResource: std::mem::ManuallyDrop::new(Some(m.clone())),
+                                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                                },
+                            ];
+                            let grp = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                                NumBarriers: 3,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t_barriers.as_ptr() },
+                            };
+                            l7.Barrier(&[grp]);
+                        }
+                    } else {
+                        list.list.ResourceBarrier(&[
+                            tr(&c, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            tr(&d, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            tr(&m, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ]);
+                    }
+                }
+                let eval_r = {
+                    let _held = lock();
+                    let map = Map { params, layout: ngx.layout };
+                    set_eval_common(
+                        &map,
+                        c.as_raw(),
+                        out_tex.as_raw(),
+                        d.as_raw(),
+                        m.as_raw(),
+                        None,
+                        jitters[fi],
+                        [1.0, 1.0],
+                        [in_w, in_h],
+                        16.6,
+                        1.0,
+                        fi == 0,
+                    );
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                    let uav_all = || D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(None),
+                            }),
+                        },
+                    };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    let r = unsafe { (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null()) };
+                    unsafe { list.list.ResourceBarrier(&[uav_all()]) };
+                    r
+                };
+                let mut st = crate::draw::State::default();
+                crate::sharpen::record_from(&list, &mut st, &out_tex, final_tex.as_raw(), true, 0.35, crate::sharpen::Mode::Rcas);
+                unsafe {
+                    list.list.ResourceBarrier(&[tr(&final_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(final_tex.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.list.ResourceBarrier(&[tr(&final_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                list.note_gpu_work();
+                list.keep(&c);
+                list.keep(&d);
+                list.keep(&m);
+                list.keep(&out_tex);
+                list.keep(&final_tex);
+                list.keep(&rb);
+                list.close();
+                host.execute(&[&list]);
+                let raw = unsafe {
+                    let mut p = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut p)).map_err(|e| format!("m: {e}"))?;
+                    let off = fp.Offset as usize + (out_h as usize / 2) * fp.Footprint.RowPitch as usize + (out_w as usize / 2) * 4;
+                    let v = *((p as *const u8).add(off) as *const u32);
+                    rb.Unmap(0, None);
+                    v
+                };
+                let rgb = decode_r9(raw);
+                f_out.push(format!("f{fi}(r={eval_r:#x})=[{:.2},{:.2},{:.2}]", rgb[0], rgb[1], rgb[2]));
+            }
+            let _held = lock();
+            unsafe {
+                let _ = (ngx.release)(handle);
+                let _ = (ngx.destroy)(params);
+            }
+            cases.push(format!("{label}:{}", f_out.join(",")));
+        }
+        // Case D: Test whether 1 single NaN pixel at (0,0) in color poisons the ENTIRE frame
+        // when `DLSS_AUTO_EXPOSURE` is enabled vs disabled on Apple M6 MetalFX.
+        for (ae_label, ae_flag) in [("NaN_AE_ON", DLSS_AUTO_EXPOSURE), ("NaN_AE_OFF", 0)] {
+            let (Some(c), Some(d), Some(m)) = (
+                make_tex(in_w, in_h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_tex(in_w, in_h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_tex(in_w, in_h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ) else {
+                cases.push(format!("{ae_label}:alloc_err"));
+                continue;
+            };
+            let mut cfp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut ctot = 0u64;
+            unsafe { host.device.GetCopyableFootprints(&c.GetDesc(), 0, 1, 0, Some(&mut cfp), None, None, Some(&mut ctot)) };
+            let up_hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let up_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: ctot,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut up: Option<ID3D12Resource> = None;
+            unsafe { host.device.CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up) }
+                .map_err(|e| format!("up: {e}"))?;
+            let up = up.ok_or("no up")?;
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut p)).map_err(|e| format!("upm: {e}"))?;
+                let pitch = cfp.Footprint.RowPitch as usize;
+                // f16 0.8 = 0x3A66, 0.4 = 0x3666, 0.2 = 0x3266, 1.0 = 0x3C00
+                let px_good: [u16; 4] = [0x3A66, 0x3666, 0x3266, 0x3C00];
+                for y in 0..in_h as usize {
+                    let row = std::slice::from_raw_parts_mut((p as *mut u8).add(cfp.Offset as usize + y * pitch) as *mut u16, in_w as usize * 4);
+                    for x in 0..in_w as usize {
+                        row[x * 4..x * 4 + 4].copy_from_slice(&px_good);
+                    }
+                }
+                // Inject a single f16 NaN (0x7E00) at pixel (0, 0) only!
+                let first = std::slice::from_raw_parts_mut((p as *mut u8).add(cfp.Offset as usize) as *mut u16, 4);
+                first[0] = 0x7E00;
+                up.Unmap(0, None);
+            }
+            unsafe {
+                host.device.CreateRenderTargetView(&d, None, rtv0);
+                host.device.CreateRenderTargetView(&m, None, rtv1);
+            }
+            let mut params = std::ptr::null_mut();
+            let mut handle = std::ptr::null_mut();
+            let cl = host.new_list().map_err(|e| format!("cl: {e}"))?;
+            let cr = {
+                let _held = lock();
+                let r = unsafe { (ngx.allocate)(&mut params) };
+                if !succeeded(r) || params.is_null() {
+                    r
+                } else {
+                    let map = Map { params, layout: ngx.layout };
+                    map.set_u32(c"CreationNodeMask", 1);
+                    map.set_u32(c"VisibilityNodeMask", 1);
+                    map.set_u32(c"Width", in_w);
+                    map.set_u32(c"Height", in_h);
+                    map.set_u32(c"OutWidth", out_w);
+                    map.set_u32(c"OutHeight", out_h);
+                    map.set_i32(c"PerfQualityValue", 0);
+                    map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | ae_flag);
+                    unsafe { (ngx.create)(cl.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) }
+                }
+            };
+            cl.close();
+            host.execute(&[&cl]);
+            if !succeeded(cr) || handle.is_null() {
+                if !params.is_null() { let _held = lock(); unsafe { let _ = (ngx.destroy)(params); } }
+                cases.push(format!("{ae_label}:create={cr:#x}"));
+                continue;
+            }
+            let list = host.new_list().map_err(|e| format!("nl: {e}"))?;
+            unsafe {
+                list.list.ResourceBarrier(&[tr(&c, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let s_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: cfp },
+                };
+                let d_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(c.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&d_loc, 0, 0, 0, &s_loc, None);
+                list.list.ClearRenderTargetView(rtv0, &[0.5, 0.0, 0.0, 0.0], None);
+                list.list.ClearRenderTargetView(rtv1, &[0.0, 0.0, 0.0, 0.0], None);
+                list.list.ResourceBarrier(&[
+                    tr(&c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    tr(&d, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    tr(&m, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+            }
+            let eval_r = {
+                let _held = lock();
+                let map = Map { params, layout: ngx.layout };
+                set_eval_common(&map, c.as_raw(), out_tex.as_raw(), d.as_raw(), m.as_raw(), None, [0.0, 0.0], [1.0, 1.0], [in_w, in_h], 16.6, 1.0, true);
+                let r = unsafe { (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null()) };
+                r
+            };
+            unsafe {
+                list.list.ResourceBarrier(&[tr(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(out_tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[tr(&out_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            list.note_gpu_work();
+            list.keep(&up); list.keep(&c); list.keep(&d); list.keep(&m); list.keep(&out_tex); list.keep(&rb);
+            list.close();
+            host.execute(&[&list]);
+            let raw = unsafe {
+                let mut p = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut p)).map_err(|e| format!("m: {e}"))?;
+                let off = fp.Offset as usize + (out_h as usize / 2) * fp.Footprint.RowPitch as usize + (out_w as usize / 2) * 4;
+                let v = *((p as *const u8).add(off) as *const u32);
+                rb.Unmap(0, None);
+                v
+            };
+            let rgb = decode_r9(raw);
+            let _held = lock();
+            unsafe {
+                let _ = (ngx.release)(handle);
+                let _ = (ngx.destroy)(params);
+            }
+            cases.push(format!("{ae_label}(r={eval_r:#x})=[{:.2},{:.2},{:.2}]", rgb[0], rgb[1], rgb[2]));
+        }
+        Ok(cases.join(" | "))
+    })();
+
     // 2. Test Frame Generation (MetalFX Frame Interpolation or GPU Motion-Vector Frame Gen 2x)
     #[cfg(target_os = "macos")]
     let fg_status = (|| -> Result<String, String> {
@@ -2611,7 +3115,7 @@ pub(crate) fn selftest() -> String {
     #[cfg(not(target_os = "macos"))]
     let fg_status: Result<String, String> = Ok("n/a".into());
 
-    format!("SR={sr_status:?}, SR67={sr67_status:?}, SR_SCALES={sr_scales_status:?}, FG={fg_status:?} ({prepared})")
+    format!("SR={sr_status:?}, SR67={sr67_status:?}, SR_SCALES={sr_scales_status:?}, SR_GTAVI={sr_gtavi_status:?}, FG={fg_status:?} ({prepared})")
 }
 
 #[cfg(test)]

@@ -89,7 +89,7 @@ for t in $tests; do
     if ! x86_64-w64-mingw32-gcc -O1 -o "$out/$t.exe" "$src/$t.c" -L"$out" -ld3d12_xs -lxmem -lacphal -lxapu -lchad -lxaudio2_9 -lmfplat -lmfreadwrite -lole32 2>"$out/$t.build.txt"; then
         echo "  FAIL $t (build: $out/$t.build.txt)"; fail=$((fail + 1)); continue
     fi
-    (cd "$out" && perl -e 'alarm 120; exec @ARGV' "$bin" "./$t.exe" >"$t.txt" 2>&1)
+    (cd "$out" && CALVADOS_CONSOLE="${CALVADOS_CONSOLE:-series-x}" perl -e 'alarm 120; exec @ARGV' "$bin" "./$t.exe" >"$t.txt" 2>&1)
     line=$(grep -E "TEST (PASSED|FAILED)|SELF-TEST" "$out/$t.txt" | tail -1)
     case "$line" in
         *PASSED*) echo "  ok   $t: $line"; pass=$((pass + 1)) ;;

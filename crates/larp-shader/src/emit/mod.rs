@@ -508,77 +508,164 @@ pub fn mesh_fetch_vs(ms: &[u8], ps: Option<&[u8]>) -> Result<HostShader, ShaderE
     let base = s.m.bin(b, Bin::Mul, group, gd);
     let h = s.root_uav_handle(SLOT_MESH_OUT);
     let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-    let load = |s: &mut shader::Shader, dword: bitcode::V| {
+    let load_vec = |s: &mut shader::Shader, blk: usize, dword: bitcode::V, mask: u8| {
         let four = s.m.i32(4);
-        let byte = s.m.bin(b, Bin::Mul, dword, four);
-        let (u, mask, align) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
-        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, byte, u, mask, align]);
-        s.m.extract(b, r, 0)
+        let byte = s.m.bin(blk, Bin::Mul, dword, four);
+        let (u, m, align) = (s.m.undef(i32t), s.m.i8(mask), s.m.i32(4));
+        s.op(blk, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, byte, u, m, align])
     };
-    let one = k(&mut s, 1);
-    let at = s.m.bin(b, Bin::Add, base, one);
-    let pcount = load(&mut s, at);
-    let at = s.m.bin(b, Bin::Add, base, zero);
-    let vcount = load(&mut s, at);
-    let four = k(&mut s, 4);
-    let at = s.m.bin(b, Bin::Add, base, four);
-    let at = s.m.bin(b, Bin::Add, at, prim);
-    let packed = load(&mut s, at);
-    let eight = k(&mut s, 8);
-    let shift = s.m.bin(b, Bin::Mul, corner, eight);
-    let vertex = s.m.bin(b, Bin::LShr, packed, shift);
-    let ff = k(&mut s, 0xff);
-    let vertex = s.m.bin(b, Bin::And, vertex, ff);
+    // Read `(vcount, pcount)` in one 64-bit vector load (dwords 0 and 1 of the group block).
+    let counts = load_vec(&mut s, b, base, 0x3);
+    let vcount = s.m.extract(b, counts, 0);
+    let pcount = s.m.extract(b, counts, 1);
     let p_in = s.m.cmp(b, pred::IULT, prim, pcount);
-    let v_in = s.m.cmp(b, pred::IULT, vertex, vcount);
-    let valid = s.m.bin(b, Bin::And, p_in, v_in);
-    // The vertex's and the primitive's first dwords.
-    let vd = k(&mut s, layout.vertex_dwords);
-    let v_at = s.m.bin(b, Bin::Mul, vertex, vd);
-    let va = k(&mut s, layout.vertices_at());
-    let v_at = s.m.bin(b, Bin::Add, v_at, va);
-    let v_at = s.m.bin(b, Bin::Add, v_at, base);
-    let pd = k(&mut s, layout.primitive_dwords);
-    let p_at = s.m.bin(b, Bin::Mul, prim, pd);
-    let pa = k(&mut s, layout.primitives_at());
-    let p_at = s.m.bin(b, Bin::Add, p_at, pa);
-    let p_at = s.m.bin(b, Bin::Add, p_at, base);
+
+    // Branch around all vertex/primitive attribute loads for out-of-range or empty
+    // primitives (`prim >= pcount`, `vertex >= vcount`, or `packed == 0`), avoiding
+    // dozens of dead ring-buffer loads per culled triangle.
+    let check_bb = s.m.new_block();
+    let load_bb = s.m.new_block();
+    let dead_bb = s.m.new_block();
+    let exit_bb = s.m.new_block();
+    s.m.terminate(b, Term::CondBr(p_in, check_bb, dead_bb));
+
+    let four = k(&mut s, 4);
+    let at = s.m.bin(check_bb, Bin::Add, base, four);
+    let at = s.m.bin(check_bb, Bin::Add, at, prim);
+    let packed_ret = load_vec(&mut s, check_bb, at, 0x1);
+    let packed = s.m.extract(check_bb, packed_ret, 0);
+    let eight = k(&mut s, 8);
+    let shift = s.m.bin(check_bb, Bin::Mul, corner, eight);
+    let vertex = s.m.bin(check_bb, Bin::LShr, packed, shift);
+    let ff = k(&mut s, 0xff);
+    let vertex = s.m.bin(check_bb, Bin::And, vertex, ff);
+    let v_in = s.m.cmp(check_bb, pred::IULT, vertex, vcount);
+    let nz = s.m.cmp(check_bb, pred::NE, packed, zero);
+    let valid = s.m.bin(check_bb, Bin::And, v_in, nz);
+    s.m.terminate(check_bb, Term::CondBr(valid, load_bb, dead_bb));
+
+    // Match each pixel-stage input to its source `(is_prim, row, src_col)` in the mesh
+    // output buffer and coalesce all reads from the same row into one vector load.
     let same = |a: &container::SigElement, e: &container::SigElement| {
         a.kind == e.kind && a.index == e.index && a.name.eq_ignore_ascii_case(&e.name)
     };
-    for (id, e) in outputs.iter().enumerate() {
+    let mut channel_srcs: Vec<Vec<Option<(bool, u32, u8)>>> = Vec::with_capacity(outputs.len());
+    let mut row_max_col: std::collections::BTreeMap<(bool, u32), u8> =
+        std::collections::BTreeMap::new();
+    let mut needs_v = false;
+    let mut needs_p = false;
+    for e in &outputs {
         let source = match m_out.iter().position(|m| same(m, e)) {
-            Some(i) => Some((&m_out, i, v_at)),
-            None => m_prims.iter().position(|m| same(m, e)).map(|i| (&m_prims, i, p_at)),
+            Some(i) => Some((false, &m_out, i)),
+            None => m_prims.iter().position(|m| same(m, e)).map(|i| (true, &m_prims, i)),
         };
+        let mut chs = Vec::with_capacity(usize::from(e.cols));
         for j in 0..e.cols {
-            let value = match source {
-                Some((list, i, first)) if j < list[i].cols => {
-                    let dword = shader::out_row(list, i) * 4 + u32::from(list[i].col + j);
-                    let d = k(&mut s, dword);
-                    let at = s.m.bin(b, Bin::Add, first, d);
-                    load(&mut s, at)
+            let src = match source {
+                Some((is_prim, list, i)) if j < list[i].cols => {
+                    let row = shader::out_row(list, i);
+                    let src_col = list[i].col + j;
+                    if is_prim {
+                        needs_p = true;
+                    } else {
+                        needs_v = true;
+                    }
+                    row_max_col
+                        .entry((is_prim, row))
+                        .and_modify(|m| *m = (*m).max(src_col))
+                        .or_insert(src_col);
+                    Some((is_prim, row, src_col))
                 }
-                _ => zero,
+                _ => None,
             };
-            // Position: zero for a primitive not drawn (all three corners alike).
-            let value = if e.kind == 3 { s.m.select(b, valid, value, zero) } else { value };
-            let (suffix, x) = match e.comp {
-                9 => (".f32", s.m.cast(b, Cast::Bitcast, value, s.t.f32)),
-                8 => {
-                    let f = s.m.cast(b, Cast::Bitcast, value, s.t.f32);
-                    let half = s.m.half();
-                    (".f16", s.m.cast(b, Cast::FpTrunc, f, half))
+            chs.push(src);
+        }
+        channel_srcs.push(chs);
+    }
+
+    // `load_bb`: compute vertex / primitive base dwords and issue one coalesced vector
+    // `rawBufferLoad.i32` per referenced row (4x fewer loads than scalar channel reads).
+    let v_at = if needs_v {
+        let vd = k(&mut s, layout.vertex_dwords);
+        let v_at = s.m.bin(load_bb, Bin::Mul, vertex, vd);
+        let va = k(&mut s, layout.vertices_at());
+        let v_at = s.m.bin(load_bb, Bin::Add, v_at, va);
+        Some(s.m.bin(load_bb, Bin::Add, v_at, base))
+    } else {
+        None
+    };
+    let p_at = if needs_p {
+        let pd = k(&mut s, layout.primitive_dwords);
+        let p_at = s.m.bin(load_bb, Bin::Mul, prim, pd);
+        let pa = k(&mut s, layout.primitives_at());
+        let p_at = s.m.bin(load_bb, Bin::Add, p_at, pa);
+        Some(s.m.bin(load_bb, Bin::Add, p_at, base))
+    } else {
+        None
+    };
+    let mut loaded_rows: std::collections::HashMap<(bool, u32), bitcode::V> =
+        std::collections::HashMap::with_capacity(row_max_col.len());
+    for ((is_prim, row), max_col) in row_max_col {
+        let first = if is_prim { p_at.unwrap() } else { v_at.unwrap() };
+        let row_off = k(&mut s, row * 4);
+        let at = s.m.bin(load_bb, Bin::Add, first, row_off);
+        // DXIL `rawBufferLoad` mask must be a contiguous prefix (`1`, `3`, `7`, or `15`).
+        let mask = (1u8 << (max_col + 1)) - 1;
+        let vec_ret = load_vec(&mut s, load_bb, at, mask);
+        loaded_rows.insert((is_prim, row), vec_ret);
+    }
+    let mut loaded_channels: Vec<Vec<Option<bitcode::V>>> = Vec::with_capacity(outputs.len());
+    for chs in &channel_srcs {
+        let mut vals = Vec::with_capacity(chs.len());
+        for &src in chs {
+            let v = src.map(|(is_prim, row, src_col)| {
+                s.m.extract(load_bb, loaded_rows[&(is_prim, row)], u32::from(src_col))
+            });
+            vals.push(v);
+        }
+        loaded_channels.push(vals);
+    }
+    s.m.terminate(load_bb, Term::Br(exit_bb));
+    s.m.terminate(dead_bb, Term::Br(exit_bb));
+
+    // `exit_bb`: merge live vs dead (zero) values via phis and emit `storeOutput` with
+    // element-relative column index `j` (DXIL `dx.op.storeOutput` takes `0..e.cols - 1`).
+    let mut exit_vals: Vec<Vec<bitcode::V>> = Vec::with_capacity(outputs.len());
+    for vals in &loaded_channels {
+        let mut merged = Vec::with_capacity(vals.len());
+        for &opt_v in vals {
+            let v = match opt_v {
+                Some(lv) => {
+                    let phi = s.m.phi(exit_bb, i32t);
+                    s.m.set_phi(phi, vec![(lv, load_bb), (zero, dead_bb)]);
+                    phi
                 }
+                None => zero,
+            };
+            merged.push(v);
+        }
+        exit_vals.push(merged);
+    }
+    for (id, e) in outputs.iter().enumerate() {
+        for j in 0..e.cols {
+            let value = exit_vals[id][usize::from(j)];
+            let (suffix, x) = match e.comp {
+                9 => (".f32", s.m.cast(exit_bb, Cast::Bitcast, value, s.t.f32)),
+                8 => {
+                    let f = s.m.cast(exit_bb, Cast::Bitcast, value, s.t.f32);
+                    let half = s.m.half();
+                    (".f16", s.m.cast(exit_bb, Cast::FpTrunc, f, half))
+                }
+                1 => (".i1", s.m.cmp(exit_bb, pred::NE, value, zero)),
                 _ => (".i32", value),
             };
-            let args = [s.m.i32(id as u32), zero, s.m.i8(e.col + j), x];
+            let args = [s.m.i32(id as u32), zero, s.m.i8(j), x];
             let void = s.t.void;
-            s.op(b, &format!("storeOutput{suffix}"), Attr::NoUnwind, void, 5, &args);
+            s.op(exit_bb, &format!("storeOutput{suffix}"), Attr::NoUnwind, void, 5, &args);
         }
     }
     s.outputs = outputs;
-    s.m.terminate(b, Term::Ret);
+    s.m.terminate(exit_bb, Term::Ret);
     Ok(HostShader {
         stage: HwStage::Vs,
         dxil: s.finish(),

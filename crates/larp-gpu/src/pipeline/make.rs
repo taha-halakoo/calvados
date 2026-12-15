@@ -2033,7 +2033,7 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
 /// Disabled by default: lowering `"D3D Background Thread 0..N"` below `NORMAL`
 /// causes multi-second priority-inversion stalls whenever `larp-list-*` waits
 /// synchronously inside `CreateGraphicsPipelineState`.
-fn sync_driver_compiler_priority(bulk: bool) {
+fn sync_driver_compiler_priority(_bulk: bool) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| {
         std::env::var("LARP_THROTTLE_NV_COMPILER")

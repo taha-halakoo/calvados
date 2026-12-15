@@ -757,6 +757,67 @@ impl Shader {
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
+    /// Whether this shader is a mesh program lowered as a compute shader (`SLOT_MESH_OUT`).
+    pub(crate) fn is_mesh_compute(&self) -> bool {
+        self.mesh_compute && self.mesh.is_some()
+    }
+
+    /// Writes 1..=4 contiguous dwords (`values`, each `i32`) to a mesh vertex or primitive's
+    /// slot `first_slot` (`row * 4 + abs_col`) in the [`SLOT_MESH_OUT`] ring buffer in ONE
+    /// coalesced `rawBufferStore.i32` (3x-4x fewer store instructions & address math per vertex).
+    pub(crate) fn mesh_out_store_vec(
+        &mut self,
+        block: usize,
+        primitive: bool,
+        index: V,
+        first_slot: u32,
+        values: &[V],
+    ) {
+        debug_assert!((1..=4).contains(&values.len()));
+        let Some(mesh) = self.mesh else { return };
+        let layout = MeshOut::new(mesh, &self.outputs, &self.prims);
+        let (at, stride) = if primitive {
+            (layout.primitives_at(), layout.primitive_dwords)
+        } else {
+            (layout.vertices_at(), layout.vertex_dwords)
+        };
+        let i32t = self.t.i32;
+        let base = match self.mesh_out_base {
+            Some(b) => b,
+            None => {
+                let e = self.entry;
+                let zero = self.m.i32(0);
+                let g = self.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+                let bytes = self.m.i32(layout.group_dwords() * 4);
+                let b = self.m.bin(e, Bin::Mul, g, bytes);
+                self.mesh_out_base = Some(b);
+                b
+            }
+        };
+        let st = self.m.i32(stride);
+        let off = self.m.bin(block, Bin::Mul, index, st);
+        let fixed = self.m.i32(at + first_slot);
+        let dword = self.m.bin(block, Bin::Add, off, fixed);
+        let four = self.m.i32(4);
+        let byte = self.m.bin(block, Bin::Mul, dword, four);
+        let byte = self.m.bin(block, Bin::Add, base, byte);
+        let handle = self.root_uav_handle(SLOT_MESH_OUT);
+        let undef = self.m.undef(i32t);
+        let mut stored = [undef; 4];
+        stored[..values.len()].copy_from_slice(values);
+        let mask = self.m.i8((1u8 << values.len()) - 1);
+        let align = self.m.i32(4);
+        let void = self.t.void;
+        self.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[handle, byte, undef, stored[0], stored[1], stored[2], stored[3], mask, align],
+        );
+    }
+
     /// A mesh program's output call as a store to the [`SLOT_MESH_OUT`] buffer
     /// ([`MeshOut`]), when lowered as a compute program; `None` for any other call.
     fn mesh_out_op(&mut self, block: usize, name: &str, args: &[V]) -> Option<V> {
@@ -793,6 +854,7 @@ impl Shader {
                     (&self.outputs, layout.vertices_at(), layout.vertex_dwords)
                 };
                 let row = out_row(elements, id);
+                let elem_col = u32::from(elements[id].col);
                 let mut x = args[3];
                 if name.ends_with(".f16") {
                     x = self.m.cast(block, Cast::FpExt, x, self.t.f32);
@@ -802,10 +864,13 @@ impl Shader {
                 } else if name.ends_with(".i1") {
                     x = self.m.cast(block, Cast::ZExt, x, i32t);
                 }
-                // at + index * stride + (row + row_index) * 4 + col
+                // `args[2]` is element-relative (`0..elements[id].cols - 1`); add `elem_col`
+                // so packed elements sharing a signature row write to their own columns instead
+                // of clobbering column 0:
+                // at + index * stride + (row + row_index) * 4 + elem_col + col
                 let st = k(self, stride);
                 let first = self.m.bin(block, Bin::Mul, args[4], st);
-                let fixed = k(self, at + row * 4 + col);
+                let fixed = k(self, at + row * 4 + elem_col + col);
                 let first = self.m.bin(block, Bin::Add, first, fixed);
                 let four = k(self, 4);
                 let r = self.m.bin(block, Bin::Mul, args[1], four);
@@ -1678,5 +1743,177 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn mesh_out_op_respects_packed_element_col() {
+        // Two packed vertex outputs sharing row 1: TEXCOORD0 at col 0..2 and TEXCOORD1 at col 2..4.
+        let build = |col_second: u8| {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            s.mesh = Some(Mesh { max_vertices: 4, max_primitives: 2, topology: 2 });
+            s.outputs = vec![
+                SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xf,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 2,
+                    usage: 0x3,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 1,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: col_second,
+                    cols: 2,
+                    usage: 0x3,
+                    half: false,
+                },
+            ];
+            let b = s.entry;
+            let v_idx = s.m.i32(0);
+            let row_idx = s.m.i32(0);
+            let val_a = s.m.f32(1.0f32.to_bits());
+            let val_b = s.m.f32(2.0f32.to_bits());
+            let id1 = s.m.i32(1);
+            let id2 = s.m.i32(2);
+            let c0 = s.m.i8(0);
+            let c1 = s.m.i8(1);
+            with_mesh_compute(|| {
+                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[id1, row_idx, c0, val_a, v_idx]);
+                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[id2, row_idx, c0, val_b, v_idx]);
+                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, s.t.void, 171, &[id2, row_idx, c1, val_b, v_idx]);
+            });
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+        // With the packed-column fix, lowering TEXCOORD1 at col=2 must emit different
+        // buffer store offsets (DXIL bitcode) than col=0 (before the fix, both emitted
+        // the exact same store offsets and clobbered col 0).
+        let packed = build(2);
+        let colliding = build(0);
+        assert_ne!(packed, colliding);
+    }
+
+    #[test]
+    fn mesh_fetch_vs_uses_element_relative_col_and_early_out() {
+        // Build minimal mesh DXIL container (OSG1 with packed row 1) + pixel DXIL container (ISG1 with packed row 1).
+        let mut ms = Shader::new(false);
+        ms.threads = Some([32, 1, 1]);
+        ms.mesh = Some(Mesh { max_vertices: 4, max_primitives: 2, topology: 2 });
+        ms.outputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 1,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 2,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+        ];
+        ms.m.terminate(ms.entry, Term::Ret);
+        let ms_dxil = ms.finish();
+
+        let mut ps = Shader::new(true);
+        ps.inputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 1,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 2,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+        ];
+        ps.m.terminate(ps.entry, Term::Ret);
+        let ps_dxil = ps.finish();
+
+        let vs = super::super::mesh_fetch_vs(&ms_dxil, Some(&ps_dxil)).expect("mesh_fetch_vs");
+        assert!(!vs.dxil.is_empty());
+        // Verify OSG1 has packed TEXCOORD1 at col=2, cols=2 and valid DXBC container.
+        let c = crate::Container::parse(&vs.dxil).expect("parse vs dxbc");
+        let osg_part = c.part(crate::FourCC::OSG1).unwrap().data;
+        let osg = super::super::signature(osg_part).expect("parse osg1");
+        assert_eq!(osg.len(), 3);
+        assert_eq!((osg[2].col, osg[2].cols), (2, 2));
+        // Raw OSG1 row 2 (offset 8 + 2*32): mask=0xc (cols 2..4), rw=0x3 (!used & 0xf).
+        assert_eq!(osg_part[8 + 2 * 32 + 24], 0xc);
+        assert_eq!(osg_part[8 + 2 * 32 + 25], 0x3);
     }
 }

@@ -2446,5 +2446,225 @@ float4 main(float4 pos : SV_Position, float a : TEXCOORD0, float3 bary : SV_Bary
         Ok(format!("covered={covered} bad={bad} max_err={max_err:.4} worst={worst:?}"))
     })();
 
-    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?}")
+    // Probe 19: End-to-end live M6 verification of `larp_shader::emit::mesh_fetch_vs` with
+    // packed signature columns (`TEXCOORD0` at row 1 col 0..2, `TEXCOORD1` at row 1 col 2..4),
+    // odd `max_primitives = 3` (testing 4-byte-aligned 128-bit vector `rawBufferLoad` + early-out
+    // branch on both dead `prim >= pcount` and empty `(0,0,0)` primitives).
+    let mesh_packed_col_probe = (|| -> Result<String, String> {
+        // 1. Compile a real HLSL PS with packed row 1: float2 a : TEXCOORD0 (col 0..2), float2 b : TEXCOORD1 (col 2..4)
+        //    Wait: DXC packs two float2 semantics into the same register row when total registers are packed,
+        //    or we can check the compiled PS ISG1 and also test our hand-packed MS+PS pair directly.
+        let ps_hlsl = r#"
+struct In {
+    float4 pos : SV_Position;
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
+};
+float4 main(In i) : SV_Target0 {
+    return float4(i.uv0.x, i.uv0.y, i.uv1.x, i.uv1.y);
+}
+"#;
+        let ps_bc = host::compile(ps_hlsl, windows::core::s!("main"), windows::core::s!("ps_6_6")).map_err(|e| format!("ps: {e}"))?;
+        // Build matching mesh DXIL header (OSG1 + PSV0) with max_vertices=4, max_primitives=3 (odd!)
+        // and packed outputs: SV_Position (row 0 col 0..4), TEXCOORD0 (row 1 col 0..2), TEXCOORD1 (row 1 col 2..4).
+        let ms_hlsl = r#"
+struct V {
+    float4 pos : SV_Position;
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
+};
+[numthreads(3, 1, 1)]
+[outputtopology("triangle")]
+void main(uint gtid : SV_GroupThreadID, out vertices V verts[4], out indices uint3 tris[3]) {
+    SetMeshOutputCounts(3, 1);
+    float4 p[3] = { float4(-1, -1, 0, 1), float4(3, -1, 0, 1), float4(-1, 3, 0, 1) };
+    verts[gtid].pos = p[gtid];
+    verts[gtid].uv0 = float2(0.25, 0.50);
+    verts[gtid].uv1 = float2(0.75, 1.00);
+    if (gtid == 0) tris[0] = uint3(0, 1, 2);
+}
+"#;
+        let ms_bc = host::compile(ms_hlsl, windows::core::s!("main"), windows::core::s!("ms_6_6")).map_err(|e| format!("ms: {e}"))?;
+        let layout = larp_shader::emit::mesh_out(&ms_bc).map_err(|e| format!("mesh_out: {e:?}"))?;
+        let fetch_vs = larp_shader::emit::mesh_fetch_vs(&ms_bc, Some(&ps_bc)).map_err(|e| format!("mesh_fetch_vs: {e:?}"))?;
+        // Populate the mesh output buffer as `mesh_out_op` does (respecting `elem_col`):
+        // group 0: vcount=3, pcount=2 (prim 0 = (0,1,2) live; prim 1 = (0,0,0) empty; prim 2 >= pcount dead!)
+        let group_dwords = layout.group_dwords() as usize;
+        let mut init_words = vec![0u32; group_dwords];
+        init_words[0] = 3; // vcount
+        init_words[1] = 2; // pcount (prim 0 valid, prim 1 packed==0, prim 2 >= pcount)
+        init_words[4] = 0u32 | (1u32 << 8) | (2u32 << 16); // prim 0: (0, 1, 2)
+        init_words[5] = 0u32; // prim 1: (0, 0, 0) culled/empty
+        // Parse MS OSG1 to place SV_Position, TEXCOORD0, TEXCOORD1 at their exact (row * 4 + col) dwords.
+        let ms_c = larp_shader::Container::parse(&ms_bc).map_err(|e| format!("ms parse: {e:?}"))?;
+        let osg_data = ms_c.part(larp_shader::FourCC::OSG1).ok_or("no OSG1")?.data;
+        let elem_cnt = u32::from_le_bytes(osg_data[0..4].try_into().unwrap()) as usize;
+        let pos_verts: [[f32; 4]; 3] = [[-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]];
+        let va = layout.vertices_at() as usize;
+        let vd = layout.vertex_dwords as usize;
+        let mut saw_packed = false;
+        for ei in 0..elem_cnt {
+            let eo = 8 + ei * 32;
+            let name_off = u32::from_le_bytes(osg_data[eo + 4..eo + 8].try_into().unwrap()) as usize;
+            let sem_idx = u32::from_le_bytes(osg_data[eo + 8..eo + 12].try_into().unwrap());
+            let reg = u32::from_le_bytes(osg_data[eo + 20..eo + 24].try_into().unwrap()) as usize;
+            let mask = osg_data[eo + 24];
+            let col = mask.trailing_zeros() as usize;
+            if col > 0 { saw_packed = true; }
+            let end = osg_data[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
+            let name = std::str::from_utf8(&osg_data[name_off..name_off + end]).unwrap_or("");
+            for vi in 0..3usize {
+                let base = va + vi * vd + reg * 4 + col;
+                if name.eq_ignore_ascii_case("SV_Position") {
+                    for k in 0..4 { init_words[base + k] = pos_verts[vi][k].to_bits(); }
+                } else if name.eq_ignore_ascii_case("TEXCOORD") && sem_idx == 0 {
+                    init_words[base] = 0.25f32.to_bits();
+                    init_words[base + 1] = 0.50f32.to_bits();
+                } else if name.eq_ignore_ascii_case("TEXCOORD") && sem_idx == 1 {
+                    init_words[base] = 0.75f32.to_bits();
+                    init_words[base + 1] = 1.00f32.to_bits();
+                }
+            }
+        }
+        let buf_bytes = (init_words.len() * 4).max(256) as u64;
+        let up = make_buf(D3D12_HEAP_TYPE_UPLOAD, buf_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let gpu_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, buf_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).map_err(|e| format!("up map: {e}"))?;
+            std::ptr::copy_nonoverlapping(init_words.as_ptr() as *const u8, p as *mut u8, init_words.len() * 4);
+            up.Unmap(0, None);
+        }
+        let rt = make_tex(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 4 * 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }.map_err(|e| format!("rtv heap: {e}"))?;
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateRenderTargetView(&rt, None, rtv) };
+        // Root sig: root UAV at u<SLOT_MESH_OUT> space1 (`larp_shader::emit::ROOT_CBV_SPACE` = 1)
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: u32::from(larp_shader::emit::SLOT_MESH_OUT),
+                    RegisterSpace: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &param,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut rs_blob = None;
+        unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None) }.map_err(|e| format!("rs ser: {e}"))?;
+        let rs_blob = rs_blob.ok_or("no rs blob")?;
+        let rs: ID3D12RootSignature = unsafe {
+            host.device.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()))
+        }.map_err(|e| format!("rs: {e}"))?;
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: fetch_vs.dxil.as_ptr().cast(), BytecodeLength: fetch_vs.dxil.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_bc.as_ptr().cast(), BytecodeLength: ps_bc.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        pso_desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let pso: ID3D12PipelineState = unsafe { host.device.CreateGraphicsPipelineState(&pso_desc) }.map_err(|e| format!("pso: {e}"))?;
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        unsafe { host.device.GetCopyableFootprints(&rt.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, None) };
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.CopyBufferRegion(&gpu_buf, 0, &up, 0, buf_bytes);
+            list.list.ResourceBarrier(&[transition(&gpu_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+            list.list.SetGraphicsRootSignature(&rs);
+            list.list.SetPipelineState(&pso);
+            list.list.SetGraphicsRootUnorderedAccessView(0, gpu_buf.GetGPUVirtualAddress());
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+            list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            // Draw all 3 primitives (9 vertices): prim 0 valid, prim 1 empty (0,0,0), prim 2 >= pcount!
+            list.list.DrawInstanced(layout.max_primitives * 3, 1, 0, 0);
+            list.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        }
+        list.note_gpu_work();
+        list.keep(&up); list.keep(&gpu_buf); list.keep(&rt); list.keep(&rb);
+        list.close();
+        host.execute(&[&list]);
+        let px = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb: {e}"))?;
+            let v = std::slice::from_raw_parts(p as *const f32, 4);
+            let out = [v[0], v[1], v[2], v[3]];
+            rb.Unmap(0, None);
+            out
+        };
+        if (px[0] - 0.25).abs() > 1e-4 || (px[1] - 0.50).abs() > 1e-4 || (px[2] - 0.75).abs() > 1e-4 || (px[3] - 1.00).abs() > 1e-4 {
+            return Err(format!("MISMATCH got={px:?} expect=[0.25,0.5,0.75,1.0] packed={saw_packed}"));
+        }
+        Ok(format!("ok (px={px:?} packed={saw_packed} max_prims={})", layout.max_primitives))
+    })();
+
+    // Probe 20: GPU timestamp query heap (`ID3D12QueryHeap(TIMESTAMP)` + `ResolveQueryData`)
+    // to verify whether `LARP_CARD_TIMES=1` per-pass GPU profiling works on Apple M6 / D3DMetal.
+    let gpu_timestamps_probe = (|| -> Result<String, String> {
+        let freq = host.graphics_timestamp_frequency().ok_or("no timestamp freq")?;
+        let mut qh: Option<ID3D12QueryHeap> = None;
+        unsafe {
+            host.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                },
+                &mut qh,
+            )
+        }.map_err(|e| format!("qh: {e}"))?;
+        let qh = qh.ok_or("no qh")?;
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let scratch_a = make_buf(D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE)?;
+        let scratch_b = make_buf(D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let list = host.new_list().map_err(|e| format!("list: {e}"))?;
+        unsafe {
+            list.list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..8 {
+                list.list.CopyBufferRegion(&scratch_b, 0, &scratch_a, 0, 65536);
+            }
+            list.list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb, 0);
+        }
+        list.note_gpu_work();
+        list.keep(&rb); list.keep(&scratch_a); list.keep(&scratch_b);
+        list.close();
+        host.execute(&[&list]);
+        let (t0, t1) = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(|e| format!("rb: {e}"))?;
+            let v = std::slice::from_raw_parts(p as *const u64, 2);
+            let out = (v[0], v[1]);
+            rb.Unmap(0, None);
+            out
+        };
+        let dt_us = t1.saturating_sub(t0) as f64 * 1e6 / freq.max(1) as f64;
+        Ok(format!("ok (freq={freq} Hz t0={t0} t1={t1} dt={dt_us:.1}us)"))
+    })();
+
+    format!("RayQuery={ray_query:?} | R32->R9_alias={alias_r9:?} | mesh_ring_uav={mesh_ring_uav:?} | sparse_buf={sparse_buf:#x?} | mesh_ring_reuse={mesh_ring_reuse:?} | rcas_r9_3440={rcas_r9_3440:?} | async_compute={async_compute_probe:?} | mesh_ring_multilist={mesh_ring_multilist:?} | indirect_mesh_3phase={indirect_mesh_3phase:?} | r9_rtv={r9_rtv_probe:?} | f86_f115={f86_f115_probe:?} | detile_gpu={detile_gpu_probe:?} | bary_reconstruct={bary_probe:?} | sparse_uav_root={sparse_uav_probe:?} | bindless_bc7_2M={bindless_bc7_probe:?} | uav64_r32g32={uav64_probe:?} | rt_blas_update={rt_blas_update_probe:?} | bary_sliver={bary_sliver_probe:?} | mesh_packed_col={mesh_packed_col_probe:?} | gpu_timestamps={gpu_timestamps_probe:?}")
 }
