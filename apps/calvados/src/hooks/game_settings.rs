@@ -18,9 +18,16 @@ const OFF_DIR_SHADOW: usize = 0x4A0; // i32 0..=3 (Reset)
 const OFF_GI: usize = 0x4A8; // i32 0..=3 (Reset)
 const OFF_LIGHTING: usize = 0x4B4; // i32 0..=3 (Now)
 const OFF_LOCAL_SHADOW: usize = 0x4B8; // i32 0..=3 (Reset)
+const OFF_MIRROR: usize = 0x4BC; // i32 0..=3 (Reset)
+const OFF_PARTICLES: usize = 0x4C0; // i32 0..=3 (Now)
 const OFF_REFLECTION: usize = 0x4C4; // i32 0..=3 (Reset)
+const OFF_SUBSURFACE: usize = 0x4C8; // i32 0..=3 (Reset)
+const OFF_TAA: usize = 0x4CC; // i32 0..=2 (Reset)
+const OFF_TESSELLATION: usize = 0x4D0; // i32 0..=3 (Now)
 const OFF_VOLUMETRICS: usize = 0x4D8; // i32 0..=3 (Now)
+const OFF_WATER: usize = 0x4DC; // i32 0..=3 (Now)
 const OFF_BVH: usize = 0x4F8; // i32 0..=3 (Now)
+const OFF_DECALS: usize = 0x500; // i32 0..=3 (Now)
 const OFF_GRASS_LOD: usize = 0x518; // f32 (Now)
 const OFF_HAIR_SIM: usize = 0x520; // i32 0..=3 (Now)
 const OFF_LOD_SCALE: usize = 0x524; // f32 (Now)
@@ -33,25 +40,43 @@ const OFF_RT_LOCAL_SHADOW: usize = 0x58C; // i32 0..=3 (Now)
 const OFF_RT_LOD_SHADOW: usize = 0x590; // bool (Now)
 const OFF_RT_DYN_SHADOW: usize = 0x591; // bool (Now)
 const OFF_SCALING_MODE: usize = 0x594; // i32 0..=10 (Reset; 0=1/1, 1=1/2, 2=2/3, 3=3/4)
+const OFF_GRASS_SHADOWS: usize = 0x5A4; // i32 0..=3 (Now)
 const OFF_SOFT_SHADOW: usize = 0x5AC; // i32 0..=3 (Reset)
+const OFF_SSRO_SAMPLES: usize = 0x5B8; // i32 1/2/4/8 (Now)
+const OFF_TREES: usize = 0x5C8; // i32 0..=3 (Now)
+const OFF_TREE_TESS: usize = 0x5CC; // bool (Now)
 const OFF_VOL_LIGHTING: usize = 0x5E0; // i32 0..=3 (Reset)
+const OFF_WATER_SSR: usize = 0x5F8; // bool (Now)
+const OFF_MIP_BIAS: usize = 0x620; // f32 -2.0..=1.0 (Now)
 const OFF_FRAME_RATE: usize = 0x660; // u32 (Now)
 
 /// Native GTA VI graphics overrides controlled by Calvados (`-1` = keep title default).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeGraphics {
     pub motion_blur: bool,
-    pub gi_quality: i32,          // -1=default, 0=low, 1=med, 2=high, 3=ultra
-    pub reflection_quality: i32,  // -1..=3
-    pub shadow_quality: i32,      // -1..=3 (sun + local + soft shadows)
-    pub rt_shadows: i32,          // -1..=3 (rt sun + rt local + dynamic/lod flags)
-    pub volumetrics_quality: i32, // -1..=3 (volumetrics + volumetric lighting)
-    pub lighting_quality: i32,    // -1..=3
-    pub bvh_quality: i32,         // -1..=3
-    pub hair_quality: i32,        // -1..=3
-    pub draw_scale: f32,          // 0.20..=1.50 (1.0 = title default)
-    pub title_scaling_mode: i32,  // -1=default, 0=1/1, 1=1/2, 2=2/3, 3=3/4
-    pub frame_rate_cap: u32,      // 0=default, else 20/30/40/60
+    pub gi_quality: i32,           // -1=default, 0=low, 1=med, 2=high, 3=ultra
+    pub reflection_quality: i32,   // -1..=3
+    pub shadow_quality: i32,       // -1..=3 (sun + local + soft shadows)
+    pub rt_shadows: i32,           // -1..=3 (rt sun + rt local + dynamic/lod flags)
+    pub volumetrics_quality: i32,  // -1..=3 (volumetrics + volumetric lighting)
+    pub lighting_quality: i32,     // -1..=3
+    pub bvh_quality: i32,          // -1..=3
+    pub hair_quality: i32,         // -1..=3
+    pub particles_quality: i32,    // -1..=3
+    pub decals_quality: i32,       // -1..=3
+    pub trees_quality: i32,        // -1..=3
+    pub tree_tessellation: i32,    // -1=default, 0=off, 1=on
+    pub tessellation_quality: i32, // -1..=3
+    pub water_quality: i32,        // -1..=3
+    pub subsurface_quality: i32,   // -1..=3
+    pub mirror_quality: i32,       // -1..=3
+    pub grass_shadows: i32,        // -1..=3
+    pub ssro_samples: i32,         // 0=default, else 1/2/4/8
+    pub taa_mode: i32,             // -1=default, 0=off, 1=TAA1, 2=TAA2
+    pub mip_bias: f32,             // -2.0..=1.0 (0.0 = default)
+    pub draw_scale: f32,           // 0.20..=1.50 (1.0 = title default)
+    pub title_scaling_mode: i32,   // -1=default, 0=1/1, 1=1/2, 2=2/3, 3=3/4
+    pub frame_rate_cap: u32,       // 0=default, else 20..=120
 }
 
 impl Default for NativeGraphics {
@@ -66,6 +91,18 @@ impl Default for NativeGraphics {
             lighting_quality: -1,
             bvh_quality: -1,
             hair_quality: -1,
+            particles_quality: -1,
+            decals_quality: -1,
+            trees_quality: -1,
+            tree_tessellation: -1,
+            tessellation_quality: -1,
+            water_quality: -1,
+            subsurface_quality: -1,
+            mirror_quality: -1,
+            grass_shadows: -1,
+            ssro_samples: 0,
+            taa_mode: -1,
+            mip_bias: 0.0,
             draw_scale: 1.0,
             title_scaling_mode: -1,
             frame_rate_cap: 0,
@@ -89,6 +126,19 @@ struct TitleDefaults {
     vol_lighting: i32,
     bvh: i32,
     hair_sim: i32,
+    particles: i32,
+    decals: i32,
+    trees: i32,
+    tree_tess: bool,
+    tessellation: i32,
+    water: i32,
+    water_ssr: bool,
+    subsurface: i32,
+    mirror: i32,
+    grass_shadows: i32,
+    ssro_samples: i32,
+    taa: i32,
+    mip_bias: f32,
     lod_scale: f32,
     grass_lod: f32,
     small_cull: f32,
@@ -196,6 +246,19 @@ unsafe fn capture_defaults(block: *const u8, d: &mut TitleDefaults) {
         d.vol_lighting = read_i32(block, OFF_VOL_LIGHTING);
         d.bvh = read_i32(block, OFF_BVH);
         d.hair_sim = read_i32(block, OFF_HAIR_SIM);
+        d.particles = read_i32(block, OFF_PARTICLES);
+        d.decals = read_i32(block, OFF_DECALS);
+        d.trees = read_i32(block, OFF_TREES);
+        d.tree_tess = read_bool(block, OFF_TREE_TESS);
+        d.tessellation = read_i32(block, OFF_TESSELLATION);
+        d.water = read_i32(block, OFF_WATER);
+        d.water_ssr = read_bool(block, OFF_WATER_SSR);
+        d.subsurface = read_i32(block, OFF_SUBSURFACE);
+        d.mirror = read_i32(block, OFF_MIRROR);
+        d.grass_shadows = read_i32(block, OFF_GRASS_SHADOWS);
+        d.ssro_samples = read_i32(block, OFF_SSRO_SAMPLES);
+        d.taa = read_i32(block, OFF_TAA);
+        d.mip_bias = read_f32(block, OFF_MIP_BIAS);
         d.lod_scale = read_f32(block, OFF_LOD_SCALE);
         d.grass_lod = read_f32(block, OFF_GRASS_LOD);
         d.small_cull = read_f32(block, OFF_SMALL_CULL);
@@ -239,6 +302,60 @@ unsafe fn write_overrides(block: *mut u8, cfg: &NativeGraphics, d: &TitleDefault
         put_q(OFF_LIGHTING, cfg.lighting_quality, d.lighting, "lighting", &mut notes);
         put_q(OFF_BVH, cfg.bvh_quality, d.bvh, "bvh", &mut notes);
         put_q(OFF_HAIR_SIM, cfg.hair_quality, d.hair_sim, "hair", &mut notes);
+        put_q(OFF_PARTICLES, cfg.particles_quality, d.particles, "particles", &mut notes);
+        put_q(OFF_DECALS, cfg.decals_quality, d.decals, "decals", &mut notes);
+        put_q(OFF_TREES, cfg.trees_quality, d.trees, "trees", &mut notes);
+        put_q(OFF_TESSELLATION, cfg.tessellation_quality, d.tessellation, "tess", &mut notes);
+        put_q(OFF_SUBSURFACE, cfg.subsurface_quality, d.subsurface, "sss", &mut notes);
+        put_q(OFF_MIRROR, cfg.mirror_quality, d.mirror, "mirror", &mut notes);
+        put_q(OFF_GRASS_SHADOWS, cfg.grass_shadows, d.grass_shadows, "grass_sh", &mut notes);
+
+        if cfg.tree_tessellation >= 0 {
+            let on = cfg.tree_tessellation != 0;
+            write_bool(block, OFF_TREE_TESS, on);
+            notes.push(format!("tree_tess={}", if on { "on" } else { "off" }));
+        } else if d.captured {
+            write_bool(block, OFF_TREE_TESS, d.tree_tess);
+        }
+
+        if cfg.water_quality >= 0 {
+            let q = cfg.water_quality.clamp(0, 3);
+            write_i32(block, OFF_WATER, q);
+            write_bool(block, OFF_WATER_SSR, q >= 1);
+            notes.push(format!("water={q}"));
+        } else if d.captured {
+            write_i32(block, OFF_WATER, d.water);
+            write_bool(block, OFF_WATER_SSR, d.water_ssr);
+        }
+
+        if cfg.ssro_samples > 0 {
+            let s = match cfg.ssro_samples {
+                1 => 1,
+                2 => 2,
+                3..=4 => 4,
+                _ => 8,
+            };
+            write_i32(block, OFF_SSRO_SAMPLES, s);
+            notes.push(format!("ssro={s}"));
+        } else if d.captured {
+            write_i32(block, OFF_SSRO_SAMPLES, d.ssro_samples);
+        }
+
+        if cfg.taa_mode >= 0 {
+            let m = cfg.taa_mode.clamp(0, 2);
+            write_i32(block, OFF_TAA, m);
+            notes.push(format!("taa={m}"));
+        } else if d.captured {
+            write_i32(block, OFF_TAA, d.taa);
+        }
+
+        if cfg.mip_bias.abs() > 1e-3 {
+            let b = cfg.mip_bias.clamp(-2.0, 1.0);
+            write_f32(block, OFF_MIP_BIAS, b);
+            notes.push(format!("mip_bias={b:+.2}"));
+        } else if d.captured {
+            write_f32(block, OFF_MIP_BIAS, d.mip_bias);
+        }
 
         if cfg.shadow_quality >= 0 {
             let q = cfg.shadow_quality.clamp(0, 3);
@@ -495,6 +612,18 @@ mod tests {
             lighting_quality: 0,
             bvh_quality: 0,
             hair_quality: 0,
+            particles_quality: 0,
+            decals_quality: 0,
+            trees_quality: 0,
+            tree_tessellation: 0,
+            tessellation_quality: 0,
+            water_quality: 0,
+            subsurface_quality: 0,
+            mirror_quality: 0,
+            grass_shadows: 0,
+            ssro_samples: 1,
+            taa_mode: 1,
+            mip_bias: -0.5,
             draw_scale: 0.50,
             title_scaling_mode: 1,
             frame_rate_cap: 60,

@@ -20,6 +20,7 @@ mod mips;
 pub mod mouselook;
 mod pager;
 mod pieces;
+pub mod population;
 pub mod prompts;
 mod rest;
 mod streamed;
@@ -70,6 +71,11 @@ pub fn install(path: &std::path::Path, exe: &'static crate::modules::Module) {
         Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
         Ok(None) => {}
         Err(e) => eprintln!("calvados: hooks: native game settings not applied ({e})"),
+    }
+    match population::install(&hash, base) {
+        Ok(Some(what)) => applied.push(Box::leak(what.into_boxed_str()) as &str),
+        Ok(None) => {}
+        Err(e) => eprintln!("calvados: hooks: population density not applied ({e})"),
     }
     match memory::range_allocator(&hash, base) {
         Ok(()) => applied.push("range allocator locked"),

@@ -1,17 +1,43 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (07:55), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-15 (13:55), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
-| Antigravity (Gemini 4 Neon) | Add Xbox Series S/X console model selector, live Crowd/Traffic density & deep native GTA VI graphics settings; optimize CPU/GPU hot paths for open-world performance; isolate & fix remaining cloth blotches; ensure windowed-by-default startup | `apps/calvados/src/{host/xsystem.rs,hooks/{game_settings,population,memory,mod}.rs,settings.rs,gpu/settings_ui.{rs,m}}, crates/larp-gpu/src/, crates/larp-shader/src/emit/` | 2026-12-15 |
+| *(none)* | | | |
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 07:55 — 13-min zero-crash lit world verified, 0 shader compile errors, MetalFX barriers + native GTA VI graphics engine controls + multi-monitor any-aspect support built and verified):**
+**Now (2026-12-15 13:55 — Rosetta sync thundering-herd eliminated, stencil/blend mesh-batch deferral, Xbox Series S/X model selector, live Crowd/Traffic density, 12 new native GTA VI engine controls, windowed-by-default startup guard, and live M6 probes for RT BLAS refit & sliver barycentrics):**
+- **Root-cause fix for 13:31 launch forcing fullscreen & feeling stuck**:
+  - `~/Games/calvados/settings.ini` had retained `fullscreen = 1` (plus `vsync = 1`, `hdr = 1`, `upscaler = 0`, `render_scale = 1.00`) from an earlier session, so `settings.rs` pushed `CALVADOS_FULLSCREEN=1` at startup while 88,518 cached pipelines loaded.
+  - Fixed `apps/calvados/src/settings.rs` so startup is **always windowed by default** unless `CALVADOS_FULLSCREEN=1` is explicitly passed in the environment (live Fullscreen toggle in Control Center Tab 1 still switches windowed/fullscreen on the fly without trapping the next launch), respected `upscaler = 0` (`CALVADOS_RENDER_SCALE=off`) on startup, and cleared the stale `settings.ini`.
+- **Major Rosetta 2 CPU & Apple Silicon GPU bottlenecks eliminated for open-world performance**:
+  1. **Eliminated global `TABLE` lock + process-wide `CHANGED.notify_all()` thundering herd in `apps/calvados/src/host/sync.rs`**:
+     - Previously, EVERY `SetEvent`, `ResetEvent`, `ReleaseSemaphore`, `ReleaseMutex`, `GetExitCodeThread`, `WaitForSingleObject`, and `WaitForMultipleObjects` across all 30+ GTA VI RAGE threads contended on ONE global `TABLE` mutex, woke ALL sleeping threads in the process via `CHANGED.notify_all()`, and heap-allocated two `Vec`s per wait iteration!
+     - Rebuilt waitable objects with an O(1) `RwLock<HandleTable>` (`slots: Vec<Option<Arc<SyncObj>>>`) and per-object `SyncObj { Mutex<Obj>, Condvar, waiters: AtomicU32 }` (`notify_one` for auto-reset events/single semaphore releases, zero wake syscalls when `waiters == 0`, zero notify on `ResetEvent`, deadlock-free pointer-ordered locking + epoch channel only when `MULTI_WAITERS > 0`).
+     - Added a 32-iteration `hint::spin_loop()` fast path to `lock_word` (`EnterCriticalSection` / `AcquireSRWLockExclusive`) before dropping into `os_sync_wait_on_address`.
+     - Wired `SetThreadPriority(handle, prio)` (not just `CURRENT_THREAD`) so RAGE's `CreateThread(SUSPENDED) -> SetThreadPriority -> ResumeThread` worker threads inherit Apple M6 P-core (`QOS_CLASS_USER_INTERACTIVE`) vs E-core (`QOS_CLASS_UTILITY`/`BACKGROUND`) QoS automatically.
+  2. **Deferred `set_stencil_ref` & `set_blend_factor` inside `State::flush_mesh_batch` (`crates/larp-gpu/src/draw.rs`)**:
+     - Previously, changing stencil reference or blend factor flushed the active mesh batch (breaking Metal render passes every ~10 G-buffer object draws). Both are now snapshotted in `PendingMeshDraw` and applied inline inside Phase 3 of the same Metal render pass.
+- **Xbox Console Model Selector (`Series X` / `Series S`) + Live Crowd/Traffic Density + 12 New Native GTA VI Engine Controls**:
+  1. **Xbox Series X / Xbox Series S selector (`settings.rs`, `host/xbox.rs`, `hooks/memory.rs`, `gpu/settings_ui.{rs,m}`)**:
+     - Calls `larp_gpu::console::set(SeriesX | SeriesS)` at the start of `init_early()` (`CALVADOS_CONSOLE=series-x|series-s` or Control Center Tabs 0 & 7, persisted in `settings.ini`).
+     - Fixed `apps/calvados/src/host/xbox.rs` (`XMemGetWorkingSetStatistics` & `XMemTransferMemory`) to query `larp_gpu::console::current().title_memory()` instead of hardcoded Series X constants, and ensured `hooks/memory.rs` patches `backbuffer_budget` whenever `SeriesS` is active. Verified `CALVADOS_LOAD_ONLY=1` in both Series X and Series S modes.
+  2. **Live Crowd Density & Traffic Density (`apps/calvados/src/hooks/population.rs`, `hooks/mod.rs`)**:
+     - Ported all 5 population density getters (`ped_desired_scale`, `ped_density`, `ped_scenario_density`, `vehicle_density`, `vehicle_parked_density`) with live `0%..150%` sliders in Control Center Tab 3 (`LARP_CROWD_DENSITY`, `LARP_TRAFFIC_DENSITY`), verified **5/5 hooks** on GTA VI in `CALVADOS_LOAD_ONLY=1`.
+  3. **12 additional hands-on native GTA VI engine controls (`apps/calvados/src/hooks/game_settings.rs`, `settings.rs`, `gpu/settings_ui.{rs,m}`)**:
+     - Added **Particles**, **Decals**, **Trees**, **Tree Tessellation**, **Tessellation**, **Water + Water SSR**, **Subsurface Scattering**, **Mirror Reflections**, **Grass Shadows**, **Screen-Space Samples (SSRO 1/2/4/8)**, **In-Game TAA Mode**, and **Manual Texture Mip Bias (-2.0..+1.0)** to Control Center Tab 3, and updated the **Mac Open-World FPS** / **Balanced Ultrawide** / **High Quality (Stock)** 1-click profiles in Tab 0.
+- **Cloth blotch live Apple M6 hardware probes (`crates/larp-gpu/src/lib.rs`, Probes 17–18)**:
+  - Verified bit-exact on Apple M6 silicon: **Probe 17 (`rt_blas_update`)** (`ALLOW_UPDATE` + `PERFORM_UPDATE` refits moving triangles cleanly: `before=[1.0, 1.0, 0.0, 10.0]` → `after_update=[0.0, 10.0, 1.0, 2.0]`) and **Probe 18 (`bary_sliver`)** (`SV_Barycentrics` + `ddx_fine`/`ddy_fine` + `1e-10` `safe_det` on small 3D perspective partial-quad triangles: `covered=6 bad=0 max_err=0.0000`).
+  - Note: both prior blotch screenshots (`media_1797290235756_7f167fc6.jpg` and `media_1797292187324_d5f5f5f8.jpg`) were captured on `e042424` *before* `3529aa2`'s `vertex_basis` `1e-10` NaN guard, and the user did not reach in-world on `3529aa2` due to the forced-fullscreen startup bug. We intentionally left `larp-shader` untouched in this pass so the next launch boots fast using the existing `3529aa2` shader cache and verifies `3529aa2`'s cloth fix live first.
+- **Still open (honest status):**
+  - User's next live run will verify: (1) windowed startup + fast boot with `3529aa2`'s shader cache, (2) whether `3529aa2`'s `vertex_basis` `1e-10` guard already cleared the cloth blotches on both Lucia and the guard, (3) real-world CPU% & FPS gains from the `sync.rs` thundering-herd fix + stencil/blend mesh-batch deferral + **Xbox Series S** + **Mac Open-World FPS** preset (Draw Scale 55%, Crowd/Traffic 50%).
+
+**Previous (2026-12-15 07:55 — 13-min zero-crash lit world verified, 0 shader compile errors, MetalFX barriers + native GTA VI graphics engine controls + multi-monitor any-aspect support built and verified):**
 - **Live 779.13 s (13-minute) GTA VI run (2026-12-15 02:36–02:49 AM)** on our new macOS 64-bit atomic lowering + `vertex_basis` NaN guard + AppKit layer-hosting fix confirmed:
   - **Zero crashes**, **zero D3DMetal shader compile errors** (`PSO(124791)` / `9f5ccaa9ab281221` hair V-buffer `dx.op.atomicBinOp.i64` dropped from **13 failed variants → 0**!), **zero refused UAV views**, **zero steady-state dropped draws**, and **exact native 21:9 camera projection** (`calvados: camera: live projection aspect=2.3889 fov=50.8 deg (output 3440x1440 = 2.3889)`).
   - Full RTGI, sunbeams, shadows, reflections, and dynamic BVH updates ran live (`alive=1488..1823 tops=5 bvh_mb=256..417 builds=12006 updates=246761 rehydrates=8999 top_builds=18735 bound_host=139336 refused=0`).

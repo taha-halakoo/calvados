@@ -389,6 +389,8 @@ struct PendingMeshDraw {
     tables: Vec<(u64, Described)>,
     quad_mask: Option<u64>,
     mesh_out: u64,
+    stencil: Option<u32>,
+    blend: Option<[f32; 4]>,
     kind: PendingMeshKind,
 }
 
@@ -3499,9 +3501,8 @@ impl State {
         if !self.pending_replay && self.blend.is_some_and(|cur| f32_array_eq(&cur, &next)) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.blend = Some(next);
-        if !self.pending_replay {
+        if !self.pending_replay && self.mesh_batch.is_empty() {
             crate::draw::blend_factor(list, Some(&next));
         }
     }
@@ -3510,9 +3511,8 @@ impl State {
         if !self.pending_replay && self.stencil == Some(reference) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.stencil = Some(reference);
-        if !self.pending_replay {
+        if !self.pending_replay && self.mesh_batch.is_empty() {
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -5957,6 +5957,8 @@ impl State {
             tables,
             quad_mask: self.quad_mask,
             mesh_out,
+            stencil: self.stencil,
+            blend: self.blend,
             kind,
         }
     }
@@ -5984,6 +5986,8 @@ impl State {
             .collect();
         let saved_quad = self.quad_mask;
         let saved_mesh_out = self.mesh_out;
+        let saved_stencil = self.stencil;
+        let saved_blend = self.blend;
         let was_topology = self.host_topology;
 
         // Phase 1: Batch all indirect argument clamps with 1 PSO bind + 1 clamp_after barrier.
@@ -6072,6 +6076,8 @@ impl State {
                 self.host_roots[1] = 0;
                 self.mesh_roots_stale = false;
             }
+            let mut cur_stencil: Option<u32> = None;
+            let mut cur_blend: Option<[f32; 4]> = None;
             for (item, ok) in batch.into_iter().zip(dispatched) {
                 if !ok {
                     continue;
@@ -6082,6 +6088,8 @@ impl State {
                 self.quad_mask = item.quad_mask;
                 self.quad_classed = None;
                 self.mesh_out = Some(item.mesh_out);
+                self.stencil = item.stencil;
+                self.blend = item.blend;
                 if self.table_slots[0].len() < item.tables.len() {
                     self.table_slots[0].resize_with(item.tables.len(), SlotTable::default);
                 }
@@ -6108,6 +6116,16 @@ impl State {
                     #[cfg(target_os = "macos")]
                     said_once("mesh fallback: batched draw half did not prepare".into());
                     continue;
+                }
+                if let Some(st) = item.stencil && cur_stencil != Some(st) {
+                    crate::draw::stencil_ref(list, st);
+                    cur_stencil = Some(st);
+                }
+                if let Some(bl) = item.blend
+                    && !cur_blend.is_some_and(|c| f32_array_eq(&c, &bl))
+                {
+                    crate::draw::blend_factor(list, Some(&bl));
+                    cur_blend = Some(bl);
                 }
                 if self.host_topology != Some(4) {
                     // SAFETY: an open list.
@@ -6141,6 +6159,16 @@ impl State {
         self.quad_mask = saved_quad;
         self.quad_classed = None;
         self.mesh_out = saved_mesh_out;
+        self.stencil = saved_stencil;
+        self.blend = saved_blend;
+        if !self.pending_replay {
+            if let Some(st) = saved_stencil {
+                crate::draw::stencil_ref(list, st);
+            }
+            if let Some(bl) = saved_blend {
+                crate::draw::blend_factor(list, Some(&bl));
+            }
+        }
         for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(saved_tables.iter().copied()) {
             s.table = tbl;
             s.described = desc;

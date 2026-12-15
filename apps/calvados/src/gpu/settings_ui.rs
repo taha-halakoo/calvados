@@ -40,7 +40,21 @@ pub struct CSettings {
     pub game_lighting_quality: i32,
     pub game_bvh_quality: i32,
     pub game_hair_quality: i32,
+    pub game_particles_quality: i32,
+    pub game_decals_quality: i32,
+    pub game_trees_quality: i32,
+    pub game_tree_tessellation: i32,
+    pub game_tessellation_quality: i32,
+    pub game_water_quality: i32,
+    pub game_subsurface_quality: i32,
+    pub game_mirror_quality: i32,
+    pub game_grass_shadows: i32,
+    pub game_ssro_samples: i32,
+    pub game_taa_mode: i32,
+    pub game_mip_bias: f32,
     pub game_draw_scale: f32,
+    pub game_crowd_density: f32,
+    pub game_traffic_density: f32,
     pub game_title_scaling_mode: i32,
     pub game_frame_rate_cap: u32,
 
@@ -70,6 +84,7 @@ pub struct CSettings {
     pub vibration_enabled: i32,
     pub vibration_intensity: f32,
 
+    pub console_model: u32,
     pub watchdog_fed: i32,
     pub convert_check: i32,
     pub guard_mode: [c_char; 16],
@@ -94,6 +109,7 @@ pub struct CLiveStats {
     pub monitor_hz: u32,
     pub cam_aspect: f32,
     pub cam_fov: f32,
+    pub active_console: u32, // 0=Xbox Series X, 1=Xbox Series S
 }
 
 #[repr(C)]
@@ -152,7 +168,21 @@ fn to_c(s: &Settings) -> CSettings {
         game_lighting_quality: s.game_lighting_quality,
         game_bvh_quality: s.game_bvh_quality,
         game_hair_quality: s.game_hair_quality,
+        game_particles_quality: s.game_particles_quality,
+        game_decals_quality: s.game_decals_quality,
+        game_trees_quality: s.game_trees_quality,
+        game_tree_tessellation: s.game_tree_tessellation,
+        game_tessellation_quality: s.game_tessellation_quality,
+        game_water_quality: s.game_water_quality,
+        game_subsurface_quality: s.game_subsurface_quality,
+        game_mirror_quality: s.game_mirror_quality,
+        game_grass_shadows: s.game_grass_shadows,
+        game_ssro_samples: s.game_ssro_samples,
+        game_taa_mode: s.game_taa_mode,
+        game_mip_bias: s.game_mip_bias,
         game_draw_scale: s.game_draw_scale,
+        game_crowd_density: s.game_crowd_density,
+        game_traffic_density: s.game_traffic_density,
         game_title_scaling_mode: s.game_title_scaling_mode,
         game_frame_rate_cap: s.game_frame_rate_cap,
 
@@ -182,6 +212,7 @@ fn to_c(s: &Settings) -> CSettings {
         vibration_enabled: i32::from(s.vibration_enabled),
         vibration_intensity: s.vibration_intensity,
 
+        console_model: s.console_model,
         watchdog_fed: i32::from(s.watchdog_fed),
         convert_check: i32::from(s.convert_check),
         guard_mode: [0; 16],
@@ -253,7 +284,21 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.game_lighting_quality = c.game_lighting_quality.clamp(-1, 3);
         s.game_bvh_quality = c.game_bvh_quality.clamp(-1, 3);
         s.game_hair_quality = c.game_hair_quality.clamp(-1, 3);
+        s.game_particles_quality = c.game_particles_quality.clamp(-1, 3);
+        s.game_decals_quality = c.game_decals_quality.clamp(-1, 3);
+        s.game_trees_quality = c.game_trees_quality.clamp(-1, 3);
+        s.game_tree_tessellation = c.game_tree_tessellation.clamp(-1, 1);
+        s.game_tessellation_quality = c.game_tessellation_quality.clamp(-1, 3);
+        s.game_water_quality = c.game_water_quality.clamp(-1, 3);
+        s.game_subsurface_quality = c.game_subsurface_quality.clamp(-1, 3);
+        s.game_mirror_quality = c.game_mirror_quality.clamp(-1, 3);
+        s.game_grass_shadows = c.game_grass_shadows.clamp(-1, 3);
+        s.game_ssro_samples = c.game_ssro_samples.clamp(0, 8);
+        s.game_taa_mode = c.game_taa_mode.clamp(-1, 2);
+        s.game_mip_bias = c.game_mip_bias.clamp(-2.0, 1.0);
         s.game_draw_scale = c.game_draw_scale.clamp(0.20, 1.50);
+        s.game_crowd_density = c.game_crowd_density.clamp(0.0, 1.50);
+        s.game_traffic_density = c.game_traffic_density.clamp(0.0, 1.50);
         s.game_title_scaling_mode = c.game_title_scaling_mode.clamp(-1, 10);
         s.game_frame_rate_cap = c.game_frame_rate_cap.min(120);
 
@@ -283,6 +328,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.vibration_enabled = c.vibration_enabled != 0;
         s.vibration_intensity = c.vibration_intensity.clamp(0.0, 1.0);
 
+        s.console_model = c.console_model.min(1);
         s.watchdog_fed = c.watchdog_fed != 0;
         s.convert_check = c.convert_check != 0;
         if matches!(guard.as_str(), "arena" | "off" | "all") {
@@ -325,7 +371,21 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.game_lighting_quality = 0;
             s.game_bvh_quality = 0;
             s.game_hair_quality = 0;
-            s.game_draw_scale = 0.60;
+            s.game_particles_quality = 0;
+            s.game_decals_quality = 0;
+            s.game_trees_quality = 0;
+            s.game_tree_tessellation = 0;
+            s.game_tessellation_quality = 0;
+            s.game_water_quality = 0;
+            s.game_subsurface_quality = 0;
+            s.game_mirror_quality = 0;
+            s.game_grass_shadows = 0;
+            s.game_ssro_samples = 1;
+            s.game_taa_mode = -1;
+            s.game_mip_bias = 0.0;
+            s.game_draw_scale = 0.55;
+            s.game_crowd_density = 0.50;
+            s.game_traffic_density = 0.50;
             s.game_title_scaling_mode = 1; // 1/2 if user switches to Game TAA2
             s.game_frame_rate_cap = 60;
         }
@@ -351,7 +411,21 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.game_lighting_quality = 1;
             s.game_bvh_quality = 1;
             s.game_hair_quality = 1;
+            s.game_particles_quality = 1;
+            s.game_decals_quality = 1;
+            s.game_trees_quality = 1;
+            s.game_tree_tessellation = 0;
+            s.game_tessellation_quality = 1;
+            s.game_water_quality = 1;
+            s.game_subsurface_quality = 1;
+            s.game_mirror_quality = 0;
+            s.game_grass_shadows = 0;
+            s.game_ssro_samples = 2;
+            s.game_taa_mode = -1;
+            s.game_mip_bias = 0.0;
             s.game_draw_scale = 0.80;
+            s.game_crowd_density = 0.80;
+            s.game_traffic_density = 0.80;
             s.game_title_scaling_mode = 2; // 2/3
             s.game_frame_rate_cap = 60;
         }
@@ -376,7 +450,21 @@ pub extern "C" fn calvados_settings_apply_preset(preset: i32) {
             s.game_lighting_quality = -1;
             s.game_bvh_quality = -1;
             s.game_hair_quality = -1;
+            s.game_particles_quality = -1;
+            s.game_decals_quality = -1;
+            s.game_trees_quality = -1;
+            s.game_tree_tessellation = -1;
+            s.game_tessellation_quality = -1;
+            s.game_water_quality = -1;
+            s.game_subsurface_quality = -1;
+            s.game_mirror_quality = -1;
+            s.game_grass_shadows = -1;
+            s.game_ssro_samples = 0;
+            s.game_taa_mode = -1;
+            s.game_mip_bias = 0.0;
             s.game_draw_scale = 1.0;
+            s.game_crowd_density = 1.0;
+            s.game_traffic_density = 1.0;
             s.game_title_scaling_mode = -1;
             s.game_frame_rate_cap = 0;
         }
@@ -413,6 +501,7 @@ pub extern "C" fn calvados_settings_live_stats(out: *mut CLiveStats) {
             monitor_hz,
             cam_aspect,
             cam_fov,
+            active_console: u32::from(larp_gpu::console::current() == larp_gpu::console::Console::SeriesS),
         });
     }
 }

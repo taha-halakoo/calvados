@@ -3,9 +3,8 @@
 //! mutexes and threads as waitable handles; thread creation with a TEB.
 #![allow(non_snake_case)]
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use super::{Bool, FALSE, Handle, TRUE};
@@ -74,9 +73,19 @@ fn wake32(a: &AtomicU32, all: bool) {
 }
 
 /// A futex mutex in a 32-bit word: 0 free, 1 locked, 2 locked with waiters.
+/// Spins briefly in user space before dropping into `os_sync_wait_on_address` so
+/// short RAGE critical sections avoid Rosetta-to-kernel transitions.
 fn lock_word(w: &AtomicU32) {
     if w.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
         return;
+    }
+    for _ in 0..32 {
+        std::hint::spin_loop();
+        if w.load(Ordering::Relaxed) == 0
+            && w.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        {
+            return;
+        }
     }
     while w.swap(2, Ordering::Acquire) != 0 {
         wait32(w, 2, None);
@@ -256,48 +265,110 @@ struct ThreadState {
     done: bool,
     code: u32,
     suspended: bool,
+    priority: AtomicI32,
 }
 
-struct Table {
-    next: Handle,
-    handles: HashMap<Handle, usize>,
-    objs: HashMap<usize, (Obj, usize)>, // object, reference count
-    next_obj: usize,
+/// Each waitable handle owns its own mutex and condvar so `WaitForSingleObject` /
+/// `SetEvent` / `ReleaseSemaphore` never contend on a global lock or cause a
+/// process-wide `notify_all()` thundering herd across GTA VI's 30+ threads.
+struct SyncObj {
+    state: Mutex<Obj>,
+    cv: Condvar,
+    waiters: AtomicU32,
 }
 
-static TABLE: std::sync::LazyLock<Mutex<Table>> = std::sync::LazyLock::new(|| {
-    Mutex::new(Table { next: 0x1000, handles: HashMap::new(), objs: HashMap::new(), next_obj: 1 })
+impl SyncObj {
+    fn new(obj: Obj) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(obj),
+            cv: Condvar::new(),
+            waiters: AtomicU32::new(0),
+        })
+    }
+
+    #[inline]
+    fn notify(&self, all: bool) {
+        // SeqCst fence pairs with `waiters.fetch_add(1, SeqCst)` / `MULTI_WAITERS.fetch_add(1, SeqCst)`.
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            if all {
+                self.cv.notify_all();
+            } else {
+                self.cv.notify_one();
+            }
+        }
+        notify_multi();
+    }
+}
+
+/// Side channel woken only while at least one `WaitForMultipleObjects` call is active.
+static MULTI_WAITERS: AtomicU32 = AtomicU32::new(0);
+static MULTI_EPOCH: Mutex<u64> = Mutex::new(0);
+static MULTI_CV: Condvar = Condvar::new();
+
+#[inline]
+fn notify_multi() {
+    if MULTI_WAITERS.load(Ordering::SeqCst) > 0 {
+        let mut epoch = MULTI_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        MULTI_CV.notify_all();
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicU32);
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+const HANDLE_BASE: Handle = 0x1000;
+
+struct HandleTable {
+    slots: Vec<Option<Arc<SyncObj>>>,
+    free: Vec<usize>,
+}
+
+static HANDLES: std::sync::LazyLock<RwLock<HandleTable>> = std::sync::LazyLock::new(|| {
+    RwLock::new(HandleTable { slots: Vec::with_capacity(1024), free: Vec::new() })
 });
-static CHANGED: Condvar = Condvar::new();
 
-fn table() -> MutexGuard<'static, Table> {
-    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+#[inline]
+fn handle_slot(h: Handle) -> Option<usize> {
+    let off = h.checked_sub(HANDLE_BASE)?;
+    if off & 3 != 0 {
+        return None;
+    }
+    Some(off >> 2)
+}
+
+#[inline]
+fn lookup(h: Handle) -> Option<Arc<SyncObj>> {
+    let slot = handle_slot(h)?;
+    let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
+    table.slots.get(slot).and_then(|o| o.as_ref().cloned())
+}
+
+fn insert_obj(obj: Arc<SyncObj>) -> Handle {
+    let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
+    let slot = if let Some(idx) = table.free.pop() {
+        table.slots[idx] = Some(obj);
+        idx
+    } else {
+        let idx = table.slots.len();
+        table.slots.push(Some(obj));
+        idx
+    };
+    HANDLE_BASE + (slot << 2)
 }
 
 /// A new handle for a new object.
 fn create(o: Obj) -> Handle {
-    let mut t = table();
-    let id = t.next_obj;
-    t.next_obj += 1;
-    t.objs.insert(id, (o, 1));
-    let h = t.next;
-    t.next += 4;
-    t.handles.insert(h, id);
-    h
+    insert_obj(SyncObj::new(o))
 }
 
 /// A handle space other host modules (files) share, so `CloseHandle` covers them.
 pub fn new_other_handle() -> Handle {
     create(Obj::Other)
-}
-
-fn with<R>(h: Handle, f: impl FnOnce(&mut Obj) -> R) -> Option<R> {
-    let mut t = table();
-    let id = *t.handles.get(&h)?;
-    let r = t.objs.get_mut(&id).map(|(o, _)| f(o));
-    drop(t);
-    CHANGED.notify_all();
-    r
 }
 
 extern "win64" fn CreateEventA(_sa: usize, manual: Bool, initial: Bool, _name: usize) -> Handle {
@@ -309,21 +380,29 @@ pub(crate) extern "win64" fn CreateEventW(sa: usize, manual: Bool, initial: Bool
 }
 
 pub(crate) extern "win64" fn SetEvent(h: Handle) -> Bool {
-    with(h, |o| {
-        if let Obj::Event { signaled, .. } = o {
+    let Some(obj) = lookup(h) else { return FALSE };
+    let wake_all = {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Obj::Event { manual, signaled } = &mut *g {
             *signaled = true;
+            Some(*manual)
+        } else {
+            None
         }
-    })
-    .map_or(FALSE, |_| TRUE)
+    };
+    if let Some(manual) = wake_all {
+        obj.notify(manual);
+    }
+    TRUE
 }
 
 extern "win64" fn ResetEvent(h: Handle) -> Bool {
-    with(h, |o| {
-        if let Obj::Event { signaled, .. } = o {
-            *signaled = false;
-        }
-    })
-    .map_or(FALSE, |_| TRUE)
+    let Some(obj) = lookup(h) else { return FALSE };
+    let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Obj::Event { signaled, .. } = &mut *g {
+        *signaled = false;
+    }
+    TRUE
 }
 
 extern "win64" fn CreateMutexA(_sa: usize, owned: Bool, _name: usize) -> Handle {
@@ -335,18 +414,26 @@ extern "win64" fn CreateMutexA(_sa: usize, owned: Bool, _name: usize) -> Handle 
 }
 
 extern "win64" fn ReleaseMutex(h: Handle) -> Bool {
+    let Some(obj) = lookup(h) else { return FALSE };
     let me = thread::current_thread_id();
-    with(h, |o| match o {
-        Obj::Mutex { owner, depth } if *owner == me && *depth > 0 => {
-            *depth -= 1;
-            if *depth == 0 {
-                *owner = 0;
+    let (ok, freed) = {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *g {
+            Obj::Mutex { owner, depth } if *owner == me && *depth > 0 => {
+                *depth -= 1;
+                let freed = *depth == 0;
+                if freed {
+                    *owner = 0;
+                }
+                (true, freed)
             }
-            TRUE
+            _ => (false, false),
         }
-        _ => FALSE,
-    })
-    .unwrap_or(FALSE)
+    };
+    if freed {
+        obj.notify(false);
+    }
+    if ok { TRUE } else { FALSE }
 }
 
 extern "win64" fn CreateSemaphoreW(_sa: usize, initial: i32, max: i32, _name: usize) -> Handle {
@@ -358,24 +445,32 @@ extern "win64" fn CreateSemaphoreExW(sa: usize, initial: i32, max: i32, name: us
 }
 
 extern "win64" fn ReleaseSemaphore(h: Handle, n: i32, prev: *mut i32) -> Bool {
-    with(h, |o| match o {
-        Obj::Semaphore { count, max } if *count + n <= *max => {
-            if !prev.is_null() {
-                // SAFETY: the caller's optional out pointer.
-                unsafe { prev.write_unaligned(*count) };
+    let Some(obj) = lookup(h) else { return FALSE };
+    let ok = {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *g {
+            Obj::Semaphore { count, max } if n >= 0 && count.checked_add(n).is_some_and(|v| v <= *max) => {
+                if !prev.is_null() {
+                    // SAFETY: the caller's optional out pointer.
+                    unsafe { prev.write_unaligned(*count) };
+                }
+                *count += n;
+                true
             }
-            *count += n;
-            TRUE
+            _ => false,
         }
-        _ => FALSE,
-    })
-    .unwrap_or(FALSE)
+    };
+    if ok && n > 0 {
+        obj.notify(n > 1);
+    }
+    if ok { TRUE } else { FALSE }
 }
 
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x102;
 const WAIT_FAILED: u32 = u32::MAX;
 
+#[inline]
 fn signaled(o: &Obj, me: u32) -> bool {
     match o {
         Obj::Event { signaled, .. } => *signaled,
@@ -386,6 +481,7 @@ fn signaled(o: &Obj, me: u32) -> bool {
     }
 }
 
+#[inline]
 fn satisfy(o: &mut Obj, me: u32) {
     match o {
         Obj::Event { manual: false, signaled } => *signaled = false,
@@ -398,50 +494,151 @@ fn satisfy(o: &mut Obj, me: u32) {
     }
 }
 
-fn wait_many(hs: &[Handle], all: bool, ms: u32) -> u32 {
+fn wait_one(h: Handle, ms: u32) -> u32 {
+    let Some(obj) = lookup(h) else {
+        thread::set_last_error(6); // ERROR_INVALID_HANDLE
+        return WAIT_FAILED;
+    };
     let me = thread::current_thread_id();
+    let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    if signaled(&g, me) {
+        satisfy(&mut g, me);
+        return WAIT_OBJECT_0;
+    }
+    if ms == 0 {
+        return WAIT_TIMEOUT;
+    }
     let deadline = ms_timeout(ms).map(|d| Instant::now() + d);
-    let mut t = table();
+    obj.waiters.fetch_add(1, Ordering::SeqCst);
+    let _guard = WaiterGuard(&obj.waiters);
     loop {
-        let ids: Option<Vec<usize>> = hs.iter().map(|h| t.handles.get(h).copied()).collect();
-        let Some(ids) = ids else {
-            thread::set_last_error(6); // ERROR_INVALID_HANDLE
-            return WAIT_FAILED;
-        };
-        let ready: Vec<bool> = ids.iter().map(|id| t.objs.get(id).is_some_and(|(o, _)| signaled(o, me))).collect();
-        if all && ready.iter().all(|&r| r) {
-            for id in &ids {
-                if let Some((o, _)) = t.objs.get_mut(id) {
-                    satisfy(o, me);
-                }
-            }
+        if signaled(&g, me) {
+            satisfy(&mut g, me);
             return WAIT_OBJECT_0;
         }
-        if !all && let Some(i) = ready.iter().position(|&r| r) {
-            if let Some((o, _)) = t.objs.get_mut(&ids[i]) {
-                satisfy(o, me);
-            }
-            return WAIT_OBJECT_0 + i as u32;
-        }
         match deadline {
-            None => t = CHANGED.wait(t).unwrap_or_else(|e| e.into_inner()),
+            None => g = obj.cv.wait(g).unwrap_or_else(|e| e.into_inner()),
             Some(d) => {
                 let now = Instant::now();
                 if now >= d {
                     return WAIT_TIMEOUT;
                 }
-                t = CHANGED.wait_timeout(t, d - now).unwrap_or_else(|e| e.into_inner()).0;
+                g = obj.cv.wait_timeout(g, d - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+}
+
+fn wait_many(hs: &[Handle], all: bool, ms: u32) -> u32 {
+    if hs.is_empty() {
+        thread::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return WAIT_FAILED;
+    }
+    if hs.len() == 1 {
+        return wait_one(hs[0], ms);
+    }
+    // Resolve every handle once under a single shared read lock.
+    let objs: Vec<Arc<SyncObj>> = {
+        let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
+        let mut v = Vec::with_capacity(hs.len());
+        for &h in hs {
+            let Some(slot) = handle_slot(h) else {
+                thread::set_last_error(6);
+                return WAIT_FAILED;
+            };
+            let Some(obj) = table.slots.get(slot).and_then(|o| o.as_ref().cloned()) else {
+                thread::set_last_error(6);
+                return WAIT_FAILED;
+            };
+            v.push(obj);
+        }
+        v
+    };
+    let me = thread::current_thread_id();
+    let deadline = ms_timeout(ms).map(|d| Instant::now() + d);
+
+    // Deterministic address order for locking all objects together without deadlock.
+    let order: Vec<usize> = if all {
+        let mut idx: Vec<usize> = (0..objs.len()).collect();
+        idx.sort_by_key(|&i| Arc::as_ptr(&objs[i]) as usize);
+        idx
+    } else {
+        Vec::new()
+    };
+
+    let try_acquire = || -> Option<u32> {
+        if !all {
+            for (i, obj) in objs.iter().enumerate() {
+                let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+                if signaled(&g, me) {
+                    satisfy(&mut g, me);
+                    return Some(WAIT_OBJECT_0 + i as u32);
+                }
+            }
+            None
+        } else {
+            // Lock unique objects in ascending pointer order.
+            let mut unique: Vec<&SyncObj> = Vec::with_capacity(order.len());
+            for &i in &order {
+                let ptr = Arc::as_ptr(&objs[i]);
+                if unique.last().is_none_or(|last| (*last as *const SyncObj) != ptr) {
+                    unique.push(&objs[i]);
+                }
+            }
+            let mut guards: Vec<std::sync::MutexGuard<'_, Obj>> = Vec::with_capacity(unique.len());
+            for obj in &unique {
+                guards.push(obj.state.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            if guards.iter().all(|g| signaled(g, me)) {
+                for g in &mut guards {
+                    satisfy(g, me);
+                }
+                Some(WAIT_OBJECT_0)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(res) = try_acquire() {
+        return res;
+    }
+    if ms == 0 {
+        return WAIT_TIMEOUT;
+    }
+
+    MULTI_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _guard = WaiterGuard(&MULTI_WAITERS);
+    loop {
+        let epoch = *MULTI_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(res) = try_acquire() {
+            return res;
+        }
+        let g = MULTI_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != epoch {
+            continue;
+        }
+        match deadline {
+            None => {
+                drop(MULTI_CV.wait(g).unwrap_or_else(|e| e.into_inner()));
+            }
+            Some(d) => {
+                let now = Instant::now();
+                if now >= d {
+                    return WAIT_TIMEOUT;
+                }
+                drop(MULTI_CV.wait_timeout(g, d - now).unwrap_or_else(|e| e.into_inner()));
             }
         }
     }
 }
 
 extern "win64" fn WaitForSingleObject(h: Handle, ms: u32) -> u32 {
-    wait_many(&[h], false, ms)
+    wait_one(h, ms)
 }
 
 extern "win64" fn WaitForSingleObjectEx(h: Handle, ms: u32, _alertable: Bool) -> u32 {
-    wait_many(&[h], false, ms)
+    wait_one(h, ms)
 }
 
 extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const Handle, all: Bool, ms: u32) -> u32 {
@@ -454,18 +651,21 @@ pub(crate) extern "win64" fn CloseHandle(h: Handle) -> Bool {
     if super::kernel_pseudo(h) {
         return TRUE;
     }
-    let mut t = table();
-    let Some(id) = t.handles.remove(&h) else {
-        drop(t);
-        return if super::files::close(h) { TRUE } else { FALSE };
-    };
-    if let Some((_, refs)) = t.objs.get_mut(&id) {
-        *refs -= 1;
-        if *refs == 0 {
-            t.objs.remove(&id);
+    let removed = if let Some(slot) = handle_slot(h) {
+        let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
+        if slot < table.slots.len() && table.slots[slot].is_some() {
+            table.slots[slot] = None;
+            table.free.push(slot);
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if !removed {
+        return if super::files::close(h) { TRUE } else { FALSE };
     }
-    drop(t);
     super::files::close(h);
     TRUE
 }
@@ -504,20 +704,13 @@ pub fn release_semaphore(h: Handle, n: i32) -> bool {
 
 /// Waits for one object, as `WaitForSingleObject`.
 pub fn wait(h: Handle, ms: u32) -> u32 {
-    wait_many(&[h], false, ms)
+    wait_one(h, ms)
 }
 
 /// A second handle to the object behind `h`, as `DuplicateHandle` (0 if `h` is not one).
 pub fn duplicate(h: Handle) -> Handle {
-    let mut t = table();
-    let Some(&id) = t.handles.get(&h) else { return 0 };
-    if let Some((_, refs)) = t.objs.get_mut(&id) {
-        *refs += 1;
-    }
-    let d = t.next;
-    t.next += 4;
-    t.handles.insert(d, id);
-    d
+    let Some(obj) = lookup(h) else { return 0 };
+    insert_obj(obj)
 }
 
 // ---- time slices ----
@@ -538,60 +731,68 @@ extern "win64" fn SwitchToThread() -> Bool {
 // ---- threads ----
 
 struct Start {
-    handle: Handle,
+    obj: Arc<SyncObj>,
     start: usize,
     param: usize,
 }
 
 thread_local! {
-    static CURRENT: std::cell::Cell<Handle> = const { std::cell::Cell::new(0) };
+    static CURRENT_OBJ: std::cell::RefCell<Option<Arc<SyncObj>>> = const { std::cell::RefCell::new(None) };
 }
 
 extern "C" fn thread_main(arg: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: the Box made by `spawn`.
     let s = unsafe { Box::from_raw(arg.cast::<Start>()) };
     thread::enter();
-    CURRENT.with(|c| c.set(s.handle));
+    CURRENT_OBJ.with(|c| *c.borrow_mut() = Some(s.obj.clone()));
     // Held here until ResumeThread when created suspended.
-    let mut t = table();
-    loop {
-        let id = t.handles.get(&s.handle).copied();
-        let suspended = id.and_then(|id| t.objs.get(&id)).is_some_and(|(o, _)| matches!(o, Obj::Thread(ts) if ts.suspended));
-        if !suspended {
-            break;
+    let initial_prio = {
+        let mut g = s.obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.obj.waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&s.obj.waiters);
+        loop {
+            match &*g {
+                Obj::Thread(ts) if ts.suspended => {
+                    g = s.obj.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                Obj::Thread(ts) => break ts.priority.load(Ordering::Relaxed),
+                _ => break 0,
+            }
         }
-        t = CHANGED.wait(t).unwrap_or_else(|e| e.into_inner());
+    };
+    if initial_prio != 0 {
+        apply_self_priority(initial_prio);
     }
-    drop(t);
     // SAFETY: the title's LPTHREAD_START_ROUTINE.
     let f: extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(s.start) };
     let code = f(s.param);
-    finish(s.handle, code);
+    finish_obj(&s.obj, code);
+    CURRENT_OBJ.with(|c| *c.borrow_mut() = None);
     std::ptr::null_mut()
 }
 
-fn finish(h: Handle, code: u32) {
-    with(h, |o| {
-        if let Obj::Thread(t) = o {
+fn finish_obj(obj: &SyncObj, code: u32) {
+    {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Obj::Thread(t) = &mut *g {
             t.done = true;
             t.code = code;
         }
-    });
+    }
+    obj.notify(true);
 }
 
 /// Starts a title thread at `start(param)` (win64), with its own TEB. Returns its handle and id.
 pub fn spawn(start: usize, param: usize, stack: usize, suspended: bool) -> (Handle, u32) {
-    let h = create(Obj::Thread(ThreadState { tid: 0, done: false, code: 259, suspended }));
-    // A second reference, held by the running thread.
-    {
-        let mut t = table();
-        if let Some(id) = t.handles.get(&h).copied()
-            && let Some((_, refs)) = t.objs.get_mut(&id)
-        {
-            *refs += 1;
-        }
-    }
-    let arg = Box::into_raw(Box::new(Start { handle: h, start, param }));
+    let obj = SyncObj::new(Obj::Thread(ThreadState {
+        tid: 0,
+        done: false,
+        code: 259,
+        suspended,
+        priority: AtomicI32::new(0),
+    }));
+    let h = insert_obj(obj.clone());
+    let arg = Box::into_raw(Box::new(Start { obj: obj.clone(), start, param }));
     let mut pt: libc::pthread_t = 0 as libc::pthread_t;
     // SAFETY: plain pthread creation with a stack size.
     unsafe {
@@ -604,17 +805,21 @@ pub fn spawn(start: usize, param: usize, stack: usize, suspended: bool) -> (Hand
     let mut tid = 0u64;
     // SAFETY: the new thread's id.
     unsafe { libc::pthread_threadid_np(pt, &mut tid) };
-    with(h, |o| {
-        if let Obj::Thread(t) = o {
+    {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Obj::Thread(t) = &mut *g {
             t.tid = tid as u32;
         }
-    });
+    }
     (h, tid as u32)
 }
 
 /// Ends the calling title thread (`_endthreadex`).
 pub fn exit_current(code: u32) -> ! {
-    finish(CURRENT.with(std::cell::Cell::get), code);
+    let obj = CURRENT_OBJ.with(|c| c.borrow_mut().take());
+    if let Some(obj) = obj {
+        finish_obj(&obj, code);
+    }
     // SAFETY: the thread was made by pthread_create in `spawn`; only title frames lie above.
     unsafe { libc::pthread_exit(std::ptr::null_mut()) }
 }
@@ -630,14 +835,23 @@ extern "win64" fn CreateThread(_sa: usize, stack: usize, start: usize, param: us
 }
 
 extern "win64" fn ResumeThread(h: Handle) -> u32 {
-    with(h, |o| match o {
-        Obj::Thread(t) if t.suspended => {
-            t.suspended = false;
-            1
+    let Some(obj) = lookup(h) else { return u32::MAX };
+    let resumed = {
+        let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *g {
+            Obj::Thread(t) if t.suspended => {
+                t.suspended = false;
+                true
+            }
+            _ => false,
         }
-        _ => 0,
-    })
-    .unwrap_or(u32::MAX)
+    };
+    if resumed {
+        obj.notify(true);
+        1
+    } else {
+        0
+    }
 }
 
 extern "win64" fn SuspendThread(_h: Handle) -> u32 {
@@ -645,28 +859,28 @@ extern "win64" fn SuspendThread(_h: Handle) -> u32 {
 }
 
 extern "win64" fn OpenThread(_access: u32, _inherit: Bool, tid: u32) -> Handle {
-    let mut t = table();
-    let found = t.objs.iter().find_map(|(id, (o, _))| matches!(o, Obj::Thread(ts) if ts.tid == tid).then_some(*id));
-    let Some(id) = found else { return 0 };
-    if let Some((_, refs)) = t.objs.get_mut(&id) {
-        *refs += 1;
-    }
-    let h = t.next;
-    t.next += 4;
-    t.handles.insert(h, id);
-    h
+    let found = {
+        let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
+        table.slots.iter().flatten().find_map(|obj| {
+            let g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(&*g, Obj::Thread(ts) if ts.tid == tid).then(|| obj.clone())
+        })
+    };
+    let Some(obj) = found else { return 0 };
+    insert_obj(obj)
 }
 
 extern "win64" fn GetExitCodeThread(h: Handle, code: *mut u32) -> Bool {
-    with(h, |o| match o {
+    let Some(obj) = lookup(h) else { return FALSE };
+    let g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*g {
         Obj::Thread(t) => {
             // SAFETY: the caller's out pointer.
             unsafe { code.write_unaligned(t.code) };
             TRUE
         }
         _ => FALSE,
-    })
-    .unwrap_or(FALSE)
+    }
 }
 
 thread_local! {
@@ -688,21 +902,40 @@ fn win32_priority_to_qos(p: i32) -> libc::qos_class_t {
     }
 }
 
+fn apply_self_priority(p: i32) {
+    let qos = win32_priority_to_qos(p);
+    // SAFETY: sets QoS class on the calling pthread; 0 relative priority is always valid.
+    let r = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
+    if r == 0 {
+        THREAD_PRIORITY.with(|c| c.set(p));
+    }
+}
+
 extern "win64" fn GetThreadPriority(h: Handle) -> i32 {
     if h == super::kernel::CURRENT_THREAD {
-        THREAD_PRIORITY.with(|c| c.get())
-    } else {
-        0
+        return THREAD_PRIORITY.with(|c| c.get());
     }
+    if let Some(obj) = lookup(h) {
+        let g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Obj::Thread(ts) = &*g {
+            return ts.priority.load(Ordering::Relaxed);
+        }
+    }
+    0
 }
 
 extern "win64" fn SetThreadPriority(h: Handle, p: i32) -> Bool {
     if h == super::kernel::CURRENT_THREAD {
-        let qos = win32_priority_to_qos(p);
-        // SAFETY: sets QoS class on the calling pthread; 0 relative priority is always valid.
-        let r = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
-        if r == 0 {
-            THREAD_PRIORITY.with(|c| c.set(p));
+        apply_self_priority(p);
+        return TRUE;
+    }
+    // Store priority on target thread so threads created suspended (CreateThread ->
+    // SetThreadPriority -> ResumeThread, RAGE's standard worker launch pattern) immediately
+    // apply their intended Apple Silicon P-core / E-core QoS class on start.
+    if let Some(obj) = lookup(h) {
+        let g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Obj::Thread(ts) = &*g {
+            ts.priority.store(p, Ordering::Relaxed);
         }
     }
     TRUE
@@ -780,5 +1013,63 @@ mod tests {
         // Restore normal QoS for the test runner thread.
         assert_eq!(SetThreadPriority(cur, 0), TRUE);
         assert_eq!(GetThreadPriority(cur), 0);
+    }
+
+    #[test]
+    fn per_object_events_semaphores_and_wait_multiple_work_under_concurrency() {
+        // Auto-reset event + duplicate handle.
+        let ev = create_event(false, false);
+        let ev_dup = duplicate(ev);
+        assert_ne!(ev_dup, 0);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+        assert_eq!(SetEvent(ev_dup), TRUE);
+        assert_eq!(WaitForSingleObject(ev, 50), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT); // auto-reset consumed
+
+        // Multi-threaded semaphore stress (8 consumers, 64 releases).
+        let sem = create_semaphore(0, 64);
+        let done = std::sync::Arc::new(AtomicU32::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let done_c = done.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..8 {
+                    assert_eq!(WaitForSingleObject(sem, 2000), WAIT_OBJECT_0);
+                    done_c.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for _ in 0..64 {
+            assert!(release_semaphore(sem, 1));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        assert_eq!(done.load(Ordering::Relaxed), 64);
+
+        // WaitForMultipleObjects (wait_any and wait_all).
+        let e1 = create_event(true, false);
+        let e2 = create_event(true, false);
+        let hs = [e1, e2];
+        assert_eq!(wait_many(&hs, false, 0), WAIT_TIMEOUT);
+        let t1 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            SetEvent(e2);
+        });
+        assert_eq!(wait_many(&hs, false, 1000), WAIT_OBJECT_0 + 1);
+        t1.join().unwrap();
+
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            SetEvent(e1);
+        });
+        assert_eq!(wait_many(&hs, true, 1000), WAIT_OBJECT_0);
+        t2.join().unwrap();
+
+        CloseHandle(ev);
+        CloseHandle(ev_dup);
+        CloseHandle(sem);
+        CloseHandle(e1);
+        CloseHandle(e2);
     }
 }

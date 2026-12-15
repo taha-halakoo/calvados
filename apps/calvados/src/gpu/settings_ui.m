@@ -37,7 +37,21 @@ typedef struct {
     int32_t game_lighting_quality;
     int32_t game_bvh_quality;
     int32_t game_hair_quality;
+    int32_t game_particles_quality;
+    int32_t game_decals_quality;
+    int32_t game_trees_quality;
+    int32_t game_tree_tessellation;
+    int32_t game_tessellation_quality;
+    int32_t game_water_quality;
+    int32_t game_subsurface_quality;
+    int32_t game_mirror_quality;
+    int32_t game_grass_shadows;
+    int32_t game_ssro_samples;
+    int32_t game_taa_mode;
+    float game_mip_bias;
     float game_draw_scale;
+    float game_crowd_density;
+    float game_traffic_density;
     int32_t game_title_scaling_mode;
     uint32_t game_frame_rate_cap;
 
@@ -67,6 +81,7 @@ typedef struct {
     int32_t vibration_enabled;
     float vibration_intensity;
 
+    uint32_t console_model;
     int32_t watchdog_fed;
     int32_t convert_check;
     char guard_mode[16];
@@ -89,6 +104,7 @@ typedef struct {
     uint32_t monitor_hz;
     float cam_aspect;
     float cam_fov;
+    uint32_t active_console;
 } CalvadosLiveStats;
 
 typedef struct {
@@ -351,6 +367,20 @@ enum {
     TAG_GAME_BVH,
     TAG_GAME_HAIR,
     TAG_GAME_DRAW_SCALE,
+    TAG_GAME_CROWD_DENSITY,
+    TAG_GAME_TRAFFIC_DENSITY,
+    TAG_GAME_PARTICLES,
+    TAG_GAME_DECALS,
+    TAG_GAME_TREES,
+    TAG_GAME_TREE_TESS,
+    TAG_GAME_TESSELLATION,
+    TAG_GAME_WATER,
+    TAG_GAME_SUBSURFACE,
+    TAG_GAME_MIRROR,
+    TAG_GAME_GRASS_SHADOWS,
+    TAG_GAME_SSRO,
+    TAG_GAME_TAA_MODE,
+    TAG_GAME_MIP_BIAS,
 
     TAG_AUDIO_VOL = 400,
     TAG_AUDIO_MUTE,
@@ -368,6 +398,7 @@ enum {
     TAG_OV_VISIBLE = 600,
     TAG_OV_MODE,
     TAG_OV_CORNER,
+    TAG_CONSOLE_MODEL,
     TAG_WATCHDOG,
     TAG_CONVERT_CHECK,
     TAG_GUARD_MODE,
@@ -586,7 +617,8 @@ static CalvadosControlCenter *g_cc = nil;
     CalvadosLiveStats st;
     memset(&st, 0, sizeof st);
     calvados_settings_live_stats(&st);
-    _liveSummaryLabel.stringValue = [NSString stringWithFormat:@"%.1f FPS (1%% %.1f)  •  %ux%u  •  Mods %u/%u",
+    _liveSummaryLabel.stringValue = [NSString stringWithFormat:@"%s  •  %.1f FPS (1%% %.1f)  •  %ux%u  •  Mods %u/%u",
+        st.active_console ? "Series S" : "Series X",
         fr.fps, fr.low1_fps, fr.width, fr.height, st.mods_enabled, st.mods_total];
     // Refresh dynamic live labels inside Overview / RT / Audio tabs if present
     NSTextField *ovStats = _valLabels[@9001];
@@ -594,9 +626,10 @@ static CalvadosControlCenter *g_cc = nil;
         char padName[96] = {0};
         calvados_input_pad_name(padName, sizeof padName);
         ovStats.stringValue = [NSString stringWithFormat:
-            @"FPS: %.1f (1%% low: %.1f)   |   Frame: %.1f ms (worst %.1f ms)   |   Output: %ux%u\n"
+            @"Console: %s   |   FPS: %.1f (1%% low: %.1f)   |   Frame: %.1f ms (worst %.1f ms)   |   Output: %ux%u\n"
             @"Mesh Batch: %s (%llu dispatches / %llu batches)   |   BVH RT: %s   |   Mods: %u active / %u total\n"
             @"Audio: %u Hz (%llu callbacks, %llu underruns)   |   Controller: %s",
+            st.active_console ? "Xbox Series S (High FPS)" : "Xbox Series X",
             fr.fps, fr.low1_fps, fr.frame_ms, fr.worst_ms, fr.width, fr.height,
             _cfg.mesh_batch ? "ON" : "OFF",
             (unsigned long long)st.mesh_dispatches, (unsigned long long)st.mesh_batches,
@@ -726,6 +759,30 @@ static CalvadosControlCenter *g_cc = nil;
     case TAG_GAME_LIGHTING:    _cfg.game_lighting_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Lighting quality updated (live)"]; break;
     case TAG_GAME_BVH:         _cfg.game_bvh_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI RT BVH quality updated (live)"]; break;
     case TAG_GAME_HAIR:        _cfg.game_hair_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Hair Simulation quality updated (live)"]; break;
+    case TAG_GAME_PARTICLES:   _cfg.game_particles_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Particles quality updated (live)"]; break;
+    case TAG_GAME_DECALS:      _cfg.game_decals_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Decals quality updated (live)"]; break;
+    case TAG_GAME_TREES:       _cfg.game_trees_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Trees quality updated (live)"]; break;
+    case TAG_GAME_TREE_TESS:   _cfg.game_tree_tessellation = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Tree Tessellation updated (live)"]; break;
+    case TAG_GAME_TESSELLATION:_cfg.game_tessellation_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Tessellation quality updated (live)"]; break;
+    case TAG_GAME_WATER:       _cfg.game_water_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Water & Water SSR quality updated (live)"]; break;
+    case TAG_GAME_SUBSURFACE:  _cfg.game_subsurface_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Subsurface Scattering updated (live/reset)"]; break;
+    case TAG_GAME_MIRROR:      _cfg.game_mirror_quality = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Mirror Reflections updated (live/reset)"]; break;
+    case TAG_GAME_GRASS_SHADOWS:_cfg.game_grass_shadows = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI Grass Shadows updated (live)"]; break;
+    case TAG_GAME_SSRO: {
+        const int32_t vals[] = { 0, 1, 2, 4, 8 };
+        if (idx >= 0 && idx < 5) {
+            _cfg.game_ssro_samples = vals[idx];
+            [self commitConfigWithNote:vals[idx] == 0 ? @"GTA VI SSRO Samples: Title Default (live)" : [NSString stringWithFormat:@"GTA VI SSRO Samples = %d (live)", vals[idx]]];
+        }
+        break;
+    }
+    case TAG_GAME_TAA_MODE:    _cfg.game_taa_mode = (int32_t)idx - 1; [self commitConfigWithNote:@"GTA VI In-Game TAA mode updated (live/reset)"]; break;
+    case TAG_CONSOLE_MODEL:
+        _cfg.console_model = (idx == 1) ? 1 : 0;
+        [self commitConfigWithNote:_cfg.console_model == 1
+            ? @"Xbox Console Model = Xbox Series S (High FPS lightweight profile — applies on next launch)"
+            : @"Xbox Console Model = Xbox Series X (Stock 13.5 GB profile — applies on next launch)"];
+        break;
     case TAG_MIP_DROP:
         _cfg.texture_mip_drop = (uint32_t)idx;
         [self commitConfigWithNote:[NSString stringWithFormat:@"Texture Mip Drop = %ld (live)", (long)idx]];
@@ -789,6 +846,21 @@ static CalvadosControlCenter *g_cc = nil;
         _cfg.game_draw_scale = (float)v;
         if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
         [self commitConfigWithNote:[NSString stringWithFormat:@"GTA VI Draw Distance / LOD Scale = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_GAME_CROWD_DENSITY:
+        _cfg.game_crowd_density = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"GTA VI Pedestrian Crowd Density = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_GAME_TRAFFIC_DENSITY:
+        _cfg.game_traffic_density = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%.0f%%", v * 100.0];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"GTA VI Vehicle Traffic Density = %.0f%% (live)", v * 100.0]];
+        break;
+    case TAG_GAME_MIP_BIAS:
+        _cfg.game_mip_bias = (float)v;
+        if (lbl) lbl.stringValue = [NSString stringWithFormat:@"%+.2f", v];
+        [self commitConfigWithNote:[NSString stringWithFormat:@"GTA VI Manual Texture Mip Bias = %+.2f (live)", v]];
         break;
     case TAG_SHARPEN_STRENGTH:
         _cfg.sharpen_strength = v;
@@ -1026,15 +1098,16 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c1];
         y += 100;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 124));
-        [c2 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"One-Click Real-Time Profiles", 12.5, NSFontWeightSemibold, col_text())];
-        [c2 addSubview:make_label(NSMakeRect(14, 30, 610, 16), @"Instantly adjusts Render Scale, Sharpening, Frame Gen, RT Ray Queries, Mip Drop & Low-Latency Swapchain.", 11.0, NSFontWeightRegular, col_dim())];
-        [c2 addSubview:make_btn(NSMakeRect(14, 58, 195, 30), @"Mac Performance (Max FPS)", self, @selector(presetProfileAction:), 0)];
-        [c2 addSubview:make_btn(NSMakeRect(220, 58, 195, 30), @"Balanced Ultrawide", self, @selector(presetProfileAction:), 1)];
-        [c2 addSubview:make_btn(NSMakeRect(426, 58, 195, 30), @"High Quality (Stock)", self, @selector(presetProfileAction:), 2)];
-        [c2 addSubview:make_label(NSMakeRect(14, 94, 610, 16), @"Max FPS: 50% MetalFX + Low GI/Shadows/Vol + 60% Draw + Blur Off  |  Balanced: 58% + Med  |  Quality: 67% + Stock", 10.2, NSFontWeightRegular, col_dim())];
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 170));
+        [c2 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"One-Click Real-Time Profiles & Console Tier", 12.5, NSFontWeightSemibold, col_text())];
+        [c2 addSubview:make_label(NSMakeRect(14, 30, 610, 16), @"Instantly tunes Render Scale, GI, Shadows, Volumetrics, BVH, Draw Distance, Crowd/Traffic & Motion Blur.", 11.0, NSFontWeightRegular, col_dim())];
+        [c2 addSubview:make_btn(NSMakeRect(14, 56, 195, 30), @"Mac Open-World FPS", self, @selector(presetProfileAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(220, 56, 195, 30), @"Balanced Ultrawide", self, @selector(presetProfileAction:), 1)];
+        [c2 addSubview:make_btn(NSMakeRect(426, 56, 195, 30), @"High Quality (Stock)", self, @selector(presetProfileAction:), 2)];
+        [c2 addSubview:make_label(NSMakeRect(14, 92, 610, 16), @"Open-World FPS: 50% MetalFX + Low Engine + 55% Draw + 50% Crowd/Traffic  |  Balanced: 58% + Med  |  Quality: 67% + Stock", 10.0, NSFontWeightRegular, col_dim())];
+        [self addPopupRow:c2 y:122 title:@"Xbox Console Model" items:@[@"Xbox Series X (Stock 13.5 GB — Default)", @"Xbox Series S (High FPS Lightweight Open-World Profile)"] sel:(_cfg.console_model == 1 ? 1 : 0) tag:TAG_CONSOLE_MODEL live:NO];
         [doc addSubview:c2];
-        y += 138;
+        y += 184;
 
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 134));
         [c3 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"Hotkeys Reference", 12.5, NSFontWeightSemibold, col_text())];
@@ -1157,9 +1230,9 @@ static CalvadosControlCenter *g_cc = nil;
         // ---- TAB 3: RAY TRACING & SHADERS ----
         y = [self addSectionHeader:doc y:y title:@"Ray Tracing, Shaders & GPU Memory" sub:@"Hardware DXR ray-query bypass, mesh-fallback batching, mip drop, VRAM cap, and shader strips."];
 
-        NSView *c0 = make_card(NSMakeRect(20, y, docW - 40, 366));
+        NSView *c0 = make_card(NSMakeRect(20, y, docW - 40, 434));
         CGFloat cy0 = 10;
-        [c0 addSubview:make_label(NSMakeRect(14, cy0, 560, 18), @"GTA VI Native Engine Quality (frame_settings_mgr_apply — Live)", 12.5, NSFontWeightSemibold, col_text())];
+        [c0 addSubview:make_label(NSMakeRect(14, cy0, 560, 18), @"GTA VI Core Engine & Open-World Population (Live)", 12.5, NSFontWeightSemibold, col_text())];
         cy0 += 24;
         NSArray<NSString *> *qItems = @[@"Title Default", @"Low (Fastest)", @"Medium", @"High", @"Ultra"];
         cy0 = [self addToggleRow:c0 y:cy0 title:@"Motion Blur (Off removes low-FPS character smearing)" on:_cfg.game_motion_blur tag:TAG_GAME_MOTION_BLUR live:YES];
@@ -1171,9 +1244,35 @@ static CalvadosControlCenter *g_cc = nil;
         cy0 = [self addPopupRow:c0 y:cy0 title:@"Lighting Quality" items:qItems sel:(_cfg.game_lighting_quality + 1) tag:TAG_GAME_LIGHTING live:YES];
         cy0 = [self addPopupRow:c0 y:cy0 title:@"RT BVH Structure Quality" items:qItems sel:(_cfg.game_bvh_quality + 1) tag:TAG_GAME_BVH live:YES];
         cy0 = [self addPopupRow:c0 y:cy0 title:@"Hair Simulation Quality" items:qItems sel:(_cfg.game_hair_quality + 1) tag:TAG_GAME_HAIR live:YES];
-        [self addSliderRow:c0 y:cy0 title:@"Draw Distance / LOD Scale" min:0.20 max:1.50 val:_cfg.game_draw_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.game_draw_scale * 100.0] tag:TAG_GAME_DRAW_SCALE live:YES];
+        cy0 = [self addSliderRow:c0 y:cy0 title:@"Draw Distance / LOD Scale" min:0.20 max:1.50 val:_cfg.game_draw_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.game_draw_scale * 100.0] tag:TAG_GAME_DRAW_SCALE live:YES];
+        cy0 = [self addSliderRow:c0 y:cy0 title:@"Crowd Density (Ambient Peds)" min:0.00 max:1.50 val:_cfg.game_crowd_density fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.game_crowd_density * 100.0] tag:TAG_GAME_CROWD_DENSITY live:YES];
+        [self addSliderRow:c0 y:cy0 title:@"Traffic Density (Road & Parked Cars)" min:0.00 max:1.50 val:_cfg.game_traffic_density fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.game_traffic_density * 100.0] tag:TAG_GAME_TRAFFIC_DENSITY live:YES];
         [doc addSubview:c0];
-        y += 380;
+        y += 448;
+
+        NSView *c0b = make_card(NSMakeRect(20, y, docW - 40, 446));
+        CGFloat cy0b = 10;
+        [c0b addSubview:make_label(NSMakeRect(14, cy0b, 560, 18), @"GTA VI Advanced World & Detail Quality (Hands-On Engine Knobs)", 12.5, NSFontWeightSemibold, col_text())];
+        cy0b += 24;
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Particles Quality" items:qItems sel:(_cfg.game_particles_quality + 1) tag:TAG_GAME_PARTICLES live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Decals Quality" items:qItems sel:(_cfg.game_decals_quality + 1) tag:TAG_GAME_DECALS live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Trees & Foliage Quality" items:qItems sel:(_cfg.game_trees_quality + 1) tag:TAG_GAME_TREES live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Tree Tessellation" items:@[@"Title Default", @"Off (Faster Open-World)", @"On"] sel:(_cfg.game_tree_tessellation + 1) tag:TAG_GAME_TREE_TESS live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Terrain & Surface Tessellation" items:qItems sel:(_cfg.game_tessellation_quality + 1) tag:TAG_GAME_TESSELLATION live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Water & Water SSR Quality" items:qItems sel:(_cfg.game_water_quality + 1) tag:TAG_GAME_WATER live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Subsurface Scattering (Skin)" items:qItems sel:(_cfg.game_subsurface_quality + 1) tag:TAG_GAME_SUBSURFACE live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Mirror Reflections Quality" items:qItems sel:(_cfg.game_mirror_quality + 1) tag:TAG_GAME_MIRROR live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Grass Shadows Quality" items:qItems sel:(_cfg.game_grass_shadows + 1) tag:TAG_GAME_GRASS_SHADOWS live:YES];
+        NSInteger ssroSel = 0;
+        if (_cfg.game_ssro_samples == 1) ssroSel = 1;
+        else if (_cfg.game_ssro_samples == 2) ssroSel = 2;
+        else if (_cfg.game_ssro_samples == 4) ssroSel = 3;
+        else if (_cfg.game_ssro_samples >= 8) ssroSel = 4;
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"Screen-Space Samples (SSRO)" items:@[@"Title Default", @"1 Sample (Fastest)", @"2 Samples", @"4 Samples", @"8 Samples"] sel:ssroSel tag:TAG_GAME_SSRO live:YES];
+        cy0b = [self addPopupRow:c0b y:cy0b title:@"In-Game TAA Mode" items:@[@"Title Default", @"Off", @"TAA 1", @"TAA 2"] sel:(_cfg.game_taa_mode + 1) tag:TAG_GAME_TAA_MODE live:YES];
+        [self addSliderRow:c0b y:cy0b title:@"Manual Texture Mip Bias" min:-2.0 max:1.0 val:_cfg.game_mip_bias fmt:[NSString stringWithFormat:@"%+.2f", _cfg.game_mip_bias] tag:TAG_GAME_MIP_BIAS live:YES];
+        [doc addSubview:c0b];
+        y += 460;
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 240));
         CGFloat cy = 12;
@@ -1328,8 +1427,9 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c1];
         y += 132;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 150));
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 186));
         cy = 12;
+        cy = [self addPopupRow:c2 y:cy title:@"Xbox Console Model (CALVADOS_CONSOLE)" items:@[@"Xbox Series X (Stock 13.5 GB — Default)", @"Xbox Series S (High FPS Lightweight Open-World Profile)"] sel:(_cfg.console_model == 1 ? 1 : 0) tag:TAG_CONSOLE_MODEL live:NO];
         cy = [self addToggleRow:c2 y:cy title:@"Feed Game Watchdog (CALVADOS_WATCHDOG=fed — prevents compile timeouts)" on:_cfg.watchdog_fed tag:TAG_WATCHDOG live:NO];
         cy = [self addToggleRow:c2 y:cy title:@"D3DMetal Pipeline Convert Check (CALVADOS_CONVERT_CHECK)" on:_cfg.convert_check tag:TAG_CONVERT_CHECK live:NO];
         NSInteger gIdx = 0;
@@ -1342,7 +1442,7 @@ static CalvadosControlCenter *g_cc = nil;
         }
         [self addPopupRow:c2 y:cy title:@"Hitch Warning Log Threshold" items:@[@"Off (No Hitch Log Spam)", @"65 ms (Strict 60 FPS)", @"100 ms", @"150 ms (Recommended)", @"250 ms (Major Stutters)", @"500 ms (Freezes Only)"] sel:hIdx tag:TAG_HITCH_THRESHOLD live:YES];
         [doc addSubview:c2];
-        y += 164;
+        y += 200;
 
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
         [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open settings.ini", self, @selector(openPathAction:), 5)];

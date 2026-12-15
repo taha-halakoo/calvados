@@ -188,7 +188,10 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_SHARPEN=<0.0..1.0>` | AMD RCAS sharpening strength after MetalFX upscaling (default `0.35`) |
 | `CALVADOS_FRAME_GEN=0\|1\|off` | 2x frame generation via D3DMetal MetalFX Frame Interpolator or GPU Motion-Vector Frame Gen (default `0` for minimum input latency; set `1` to enable 2x FG) |
 | `CALVADOS_MOTION_BLUR=0\|1` | Override GTA VI's native per-object Motion Blur via `frame_settings_mgr_apply` (default `0` off to avoid low-FPS character smearing; live-togglable in Control Center) |
+| `CALVADOS_CONSOLE=series-x\|series-s` | Emulated Xbox console tier (`series-x` default 13.5 GB; `series-s` switches GTA VI to Rockstar's official lightweight Xbox Series S open-world profile; also selectable in Control Center Tabs 0 & 7) |
 | `LARP_DRAW_SCALE=<0.20..1.50>` | Live GTA VI draw distance / LOD scale (`lod_scale`, `grass_lod`, `small_cull_threshold`) via `frame_settings_mgr_apply` (also live in Control Center) |
+| `LARP_CROWD_DENSITY=<0.0..1.50>` | Live GTA VI ambient & scenario pedestrian crowd density multiplier (`hooks/population.rs`; also live in Control Center) |
+| `LARP_TRAFFIC_DENSITY=<0.0..1.50>` | Live GTA VI road & parked vehicle traffic density multiplier (`hooks/population.rs`; also live in Control Center) |
 | `LARP_FRAME_RATE=<20..120>` | GTA VI native frame-rate cap (`0` = title default; also live in Control Center) |
 | `LARP_HITCH_MS=<ms>` | Frame-interval hitch `WARN` threshold in ms (`0` disables; macOS default `150`; also live in Control Center) |
 | `CALVADOS_MNK=0` | Disable Mouse & Keyboard emulation and 1:1 mouse aiming |

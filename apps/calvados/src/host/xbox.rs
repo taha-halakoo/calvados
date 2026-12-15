@@ -409,22 +409,20 @@ extern "win64" fn XMemMapPhysicalPagesScatter(address: usize, n: usize, pages: *
 // ---- budgets ----
 
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
-/// Series X title memory: 10 GiB GPU-optimal + 3.5 GiB standard.
-const GPU_OPTIMAL: usize = 10 << 30;
-const STANDARD: usize = 7 << 29;
 
 extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut usize) -> Bool {
     if out.is_null() {
         return FALSE;
     }
+    let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
     // WorkingSet: title limit, used, tools limit, used, stack u32 + pages u32, gpu-optimal limit, used,
     // tools gpu limit, used, kernel pool used u32 + limit u32 (11 slots of 8 bytes).
     // SAFETY: the caller's structure.
     unsafe {
         std::ptr::write_bytes(out as *mut u8, 0, 11 * 8);
-        out.write_unaligned(GPU_OPTIMAL + STANDARD - TRANSFERRED.load(Ordering::Relaxed));
+        out.write_unaligned(gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed));
         out.add(1).write_unaligned(super::memory::committed_bytes());
-        out.add(5).write_unaligned(GPU_OPTIMAL);
+        out.add(5).write_unaligned(gpu_optimal);
     }
     TRUE
 }
@@ -434,8 +432,9 @@ extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> Bool {
         return TRUE;
     }
     let Some(size) = size.checked_next_multiple_of(2 * MIB) else { return FALSE };
+    let standard = larp_gpu::console::current().title_memory().1;
     let moved = kind == 0
-        && TRANSFERRED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| t.checked_add(size).filter(|&t| t <= STANDARD)).is_ok();
+        && TRANSFERRED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| t.checked_add(size).filter(|&t| t <= standard)).is_ok();
     if moved { TRUE } else { FALSE }
 }
 

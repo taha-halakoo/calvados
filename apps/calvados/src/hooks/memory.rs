@@ -88,20 +88,26 @@ pub fn capacities(hash: &str, base: usize) -> Result<String, String> {
     }
     let mut bb_note = String::new();
     let (out_w, out_h) = crate::gpu::output_size();
-    if crate::gpu::needs_ultrawide_patches() {
+    let is_series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
+    if crate::gpu::needs_ultrawide_patches() || is_series_s {
         let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
         let (ui_w, ui_h) = larp_ultrawide::ui_size((out_w, out_h));
-        let ui_plane = if (out_w, out_h) == (3840, 2160) { 0 } else { 2 * surface(ui_w, ui_h) };
+        let ui_plane = if (out_w, out_h) == (3840, 2160) && !is_series_s { 0 } else { 2 * surface(ui_w, ui_h) };
         if let Ok(budget) = u32::try_from((ui_plane + 2 * surface(out_w, out_h)).next_multiple_of(0x20_0000)) {
             let mut bb = 0;
             for &(rva, opcode, stock) in &c.backbuffer_budget {
+                let target_budget = budget.max(stock);
+                if target_budget == stock {
+                    bb += 1;
+                    continue;
+                }
                 let code = |n: u32| {
                     let mut code = [opcode; 5];
                     code[1..].copy_from_slice(&n.to_le_bytes());
                     code
                 };
                 // SAFETY: as above; `larp-ultrawide` also patches the leftover check at +0x247AF2B.
-                match unsafe { crate::patch::patch(base + rva, &code(stock), &code(budget)) } {
+                match unsafe { crate::patch::patch(base + rva, &code(stock), &code(target_budget)) } {
                     Ok(()) => bb += 1,
                     Err(e) => eprintln!("calvados: hooks: back-buffer budget at title+{rva:#x} not patched: {e}"),
                 }

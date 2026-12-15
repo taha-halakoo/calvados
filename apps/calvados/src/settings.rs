@@ -37,19 +37,33 @@ pub struct Settings {
     pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
     pub frame_gen: u32,           // 0=Off, 1=2x MVFI/MetalFX (live)
 
-    // ---- GTA VI Native Engine Graphics (`frame_settings_mgr_apply`, boot + live) ----
-    pub game_motion_blur: bool,        // false=Off (kills low-FPS character smear)
-    pub game_gi_quality: i32,          // -1=Default, 0=Low, 1=Med, 2=High, 3=Ultra
-    pub game_reflection_quality: i32,  // -1..=3
-    pub game_shadow_quality: i32,      // -1..=3 (sun + local + soft shadows)
-    pub game_rt_shadows: i32,          // -1..=3 (RT sun + local + dynamic shadows)
-    pub game_volumetrics_quality: i32, // -1..=3
-    pub game_lighting_quality: i32,    // -1..=3
-    pub game_bvh_quality: i32,         // -1..=3
-    pub game_hair_quality: i32,        // -1..=3
-    pub game_draw_scale: f32,          // 0.20..=1.50 (1.0 = default)
-    pub game_title_scaling_mode: i32,  // -1=Default, 0=1/1, 1=1/2, 2=2/3, 3=3/4
-    pub game_frame_rate_cap: u32,      // 0=Default, else 30/40/60
+    // ---- GTA VI Native Engine Graphics (`frame_settings_mgr_apply` + `population`, boot + live) ----
+    pub game_motion_blur: bool,          // false=Off (kills low-FPS character smear)
+    pub game_gi_quality: i32,            // -1=Default, 0=Low, 1=Med, 2=High, 3=Ultra
+    pub game_reflection_quality: i32,    // -1..=3
+    pub game_shadow_quality: i32,        // -1..=3 (sun + local + soft shadows)
+    pub game_rt_shadows: i32,            // -1..=3 (RT sun + local + dynamic shadows)
+    pub game_volumetrics_quality: i32,   // -1..=3
+    pub game_lighting_quality: i32,      // -1..=3
+    pub game_bvh_quality: i32,           // -1..=3
+    pub game_hair_quality: i32,          // -1..=3
+    pub game_particles_quality: i32,     // -1..=3
+    pub game_decals_quality: i32,        // -1..=3
+    pub game_trees_quality: i32,         // -1..=3
+    pub game_tree_tessellation: i32,     // -1=Default, 0=Off, 1=On
+    pub game_tessellation_quality: i32,  // -1..=3
+    pub game_water_quality: i32,         // -1..=3
+    pub game_subsurface_quality: i32,    // -1..=3
+    pub game_mirror_quality: i32,        // -1..=3
+    pub game_grass_shadows: i32,         // -1..=3
+    pub game_ssro_samples: i32,          // 0=Default, else 1/2/4/8
+    pub game_taa_mode: i32,              // -1=Default, 0=Off, 1=TAA1, 2=TAA2
+    pub game_mip_bias: f32,              // -2.0..=1.0 (0.0 = default)
+    pub game_draw_scale: f32,            // 0.20..=1.50 (1.0 = default)
+    pub game_crowd_density: f32,         // 0.0..=1.50 (1.0 = default, live)
+    pub game_traffic_density: f32,       // 0.0..=1.50 (1.0 = default, live)
+    pub game_title_scaling_mode: i32,    // -1=Default, 0=1/1, 1=1/2, 2=2/3, 3=3/4
+    pub game_frame_rate_cap: u32,        // 0=Default, else 30/40/60
 
     // ---- Ray Tracing, Shaders & Post-Processing ----
     pub rt_live_trace: bool,      // live ray-query toggle (empty TLAS when off) (live)
@@ -82,6 +96,7 @@ pub struct Settings {
     pub vibration_intensity: f32, // 0.0..=1.0 (live)
 
     // ---- System / Advanced ----
+    pub console_model: u32,       // 0=Xbox Series X, 1=Xbox Series S (High FPS profile) (restart)
     pub watchdog_fed: bool,       // CALVADOS_WATCHDOG=fed (restart)
     pub convert_check: bool,      // CALVADOS_CONVERT_CHECK (restart)
     pub guard_mode: String,       // "arena" | "off" | "all" (restart)
@@ -119,7 +134,21 @@ impl Default for Settings {
             game_lighting_quality: -1,
             game_bvh_quality: -1,
             game_hair_quality: -1,
+            game_particles_quality: -1,
+            game_decals_quality: -1,
+            game_trees_quality: -1,
+            game_tree_tessellation: -1,
+            game_tessellation_quality: -1,
+            game_water_quality: -1,
+            game_subsurface_quality: -1,
+            game_mirror_quality: -1,
+            game_grass_shadows: -1,
+            game_ssro_samples: 0,
+            game_taa_mode: -1,
+            game_mip_bias: 0.0,
             game_draw_scale: 1.0,
+            game_crowd_density: 1.0,
+            game_traffic_density: 1.0,
             game_title_scaling_mode: -1,
             game_frame_rate_cap: 0,
 
@@ -149,6 +178,7 @@ impl Default for Settings {
             vibration_enabled: true,
             vibration_intensity: 1.0,
 
+            console_model: 0,
             watchdog_fed: true,
             convert_check: true,
             guard_mode: "arena".to_owned(),
@@ -177,6 +207,14 @@ fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
         "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_console_model(v: &str) -> Option<u32> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "x" | "series-x" | "series_x" | "seriesx" | "xbox-series-x" => Some(0),
+        "1" | "s" | "series-s" | "series_s" | "seriess" | "xbox-series-s" => Some(1),
         _ => None,
     }
 }
@@ -221,7 +259,21 @@ impl Settings {
                 "game_lighting_quality" => if let Ok(n) = val.parse::<i32>() { s.game_lighting_quality = n.clamp(-1, 3); },
                 "game_bvh_quality" => if let Ok(n) = val.parse::<i32>() { s.game_bvh_quality = n.clamp(-1, 3); },
                 "game_hair_quality" => if let Ok(n) = val.parse::<i32>() { s.game_hair_quality = n.clamp(-1, 3); },
+                "game_particles_quality" => if let Ok(n) = val.parse::<i32>() { s.game_particles_quality = n.clamp(-1, 3); },
+                "game_decals_quality" => if let Ok(n) = val.parse::<i32>() { s.game_decals_quality = n.clamp(-1, 3); },
+                "game_trees_quality" => if let Ok(n) = val.parse::<i32>() { s.game_trees_quality = n.clamp(-1, 3); },
+                "game_tree_tessellation" => if let Ok(n) = val.parse::<i32>() { s.game_tree_tessellation = n.clamp(-1, 1); },
+                "game_tessellation_quality" => if let Ok(n) = val.parse::<i32>() { s.game_tessellation_quality = n.clamp(-1, 3); },
+                "game_water_quality" => if let Ok(n) = val.parse::<i32>() { s.game_water_quality = n.clamp(-1, 3); },
+                "game_subsurface_quality" => if let Ok(n) = val.parse::<i32>() { s.game_subsurface_quality = n.clamp(-1, 3); },
+                "game_mirror_quality" => if let Ok(n) = val.parse::<i32>() { s.game_mirror_quality = n.clamp(-1, 3); },
+                "game_grass_shadows" => if let Ok(n) = val.parse::<i32>() { s.game_grass_shadows = n.clamp(-1, 3); },
+                "game_ssro_samples" => if let Ok(n) = val.parse::<i32>() { s.game_ssro_samples = n.clamp(0, 8); },
+                "game_taa_mode" => if let Ok(n) = val.parse::<i32>() { s.game_taa_mode = n.clamp(-1, 2); },
+                "game_mip_bias" => if let Ok(f) = val.parse::<f32>() { s.game_mip_bias = f.clamp(-2.0, 1.0); },
                 "game_draw_scale" => if let Ok(f) = val.parse::<f32>() { s.game_draw_scale = f.clamp(0.20, 1.50); },
+                "game_crowd_density" => if let Ok(f) = val.parse::<f32>() { s.game_crowd_density = f.clamp(0.0, 1.50); },
+                "game_traffic_density" => if let Ok(f) = val.parse::<f32>() { s.game_traffic_density = f.clamp(0.0, 1.50); },
                 "game_title_scaling_mode" => if let Ok(n) = val.parse::<i32>() { s.game_title_scaling_mode = n.clamp(-1, 10); },
                 "game_frame_rate_cap" => if let Ok(n) = val.parse::<u32>() { s.game_frame_rate_cap = n.min(120); },
 
@@ -251,6 +303,11 @@ impl Settings {
                 "vibration_enabled" => if let Some(b) = parse_bool(val) { s.vibration_enabled = b; },
                 "vibration_intensity" => if let Ok(f) = val.parse::<f32>() { s.vibration_intensity = f.clamp(0.0, 1.0); },
 
+                "console_model" => {
+                    if let Some(m) = parse_console_model(val) {
+                        s.console_model = m;
+                    }
+                }
                 "watchdog_fed" => if let Some(b) = parse_bool(val) { s.watchdog_fed = b; },
                 "convert_check" => if let Some(b) = parse_bool(val) { s.convert_check = b; },
                 "guard_mode" => {
@@ -304,7 +361,21 @@ game_volumetrics_quality = {}
 game_lighting_quality = {}
 game_bvh_quality = {}
 game_hair_quality = {}
+game_particles_quality = {}
+game_decals_quality = {}
+game_trees_quality = {}
+game_tree_tessellation = {}
+game_tessellation_quality = {}
+game_water_quality = {}
+game_subsurface_quality = {}
+game_mirror_quality = {}
+game_grass_shadows = {}
+game_ssro_samples = {}
+game_taa_mode = {}
+game_mip_bias = {:.2}
 game_draw_scale = {:.2}
+game_crowd_density = {:.2}
+game_traffic_density = {:.2}
 game_title_scaling_mode = {}
 game_frame_rate_cap = {}
 rt_live_trace = {}
@@ -337,6 +408,7 @@ vibration_enabled = {}
 vibration_intensity = {:.2}
 
 [System]
+console_model = {}
 watchdog_fed = {}
 convert_check = {}
 guard_mode = {}
@@ -368,7 +440,21 @@ hitch_threshold_ms = {}
             self.game_lighting_quality,
             self.game_bvh_quality,
             self.game_hair_quality,
+            self.game_particles_quality,
+            self.game_decals_quality,
+            self.game_trees_quality,
+            self.game_tree_tessellation,
+            self.game_tessellation_quality,
+            self.game_water_quality,
+            self.game_subsurface_quality,
+            self.game_mirror_quality,
+            self.game_grass_shadows,
+            self.game_ssro_samples,
+            self.game_taa_mode,
+            self.game_mip_bias,
             self.game_draw_scale,
+            self.game_crowd_density,
+            self.game_traffic_density,
             self.game_title_scaling_mode,
             self.game_frame_rate_cap,
             b(self.rt_live_trace),
@@ -393,6 +479,7 @@ hitch_threshold_ms = {}
             self.prompt_mode,
             b(self.vibration_enabled),
             self.vibration_intensity,
+            if self.console_model == 1 { "series-s" } else { "series-x" },
             b(self.watchdog_fed),
             b(self.convert_check),
             self.guard_mode,
@@ -425,18 +512,43 @@ pub fn init_early() {
     };
 
     // Respect explicit command-line env vars by mirroring them into the active snapshot.
+    if let Ok(v) = std::env::var("CALVADOS_CONSOLE").or_else(|_| std::env::var("LARP_CONSOLE"))
+        && let Some(m) = parse_console_model(&v)
+    {
+        s.console_model = m;
+    }
+    let active_console = if s.console_model == 1 {
+        larp_gpu::console::Console::SeriesS
+    } else {
+        larp_gpu::console::Console::SeriesX
+    };
+    larp_gpu::console::set(active_console);
+
     if let Ok(v) = std::env::var("CALVADOS_RESOLUTION") { s.resolution = v; }
     if let Ok(v) = std::env::var("CALVADOS_DISPLAY") && let Ok(n) = v.trim().parse::<u32>() { s.display_index = n.min(16); }
     if let Ok(v) = std::env::var("CALVADOS_ULTRAWIDE") && let Some(b) = parse_bool(&v) { s.ultrawide = b; }
     if let Ok(v) = std::env::var("CALVADOS_LOADING_ART") { s.loading_art_fill = v.trim().eq_ignore_ascii_case("fill"); }
     if let Ok(v) = std::env::var("LARP_HITCH_MS") && let Ok(n) = v.trim().parse::<u32>() { s.hitch_threshold_ms = n.min(5000); }
-    if std::env::var_os("CALVADOS_FULLSCREEN").is_some() { s.fullscreen = true; }
+    // Windowed by default (`AGENTS.md`): never auto-trap the desktop in fullscreen on launch
+    // from a prior session's live toggle unless `CALVADOS_FULLSCREEN=1` is explicitly passed.
+    s.fullscreen = std::env::var("CALVADOS_FULLSCREEN")
+        .ok()
+        .and_then(|v| parse_bool(&v))
+        .unwrap_or(false);
     if let Ok(v) = std::env::var("LARP_VSYNC") && let Some(b) = parse_bool(&v) { s.vsync = b; }
     if let Ok(v) = std::env::var("CALVADOS_FOV") && let Ok(f) = v.trim().parse::<f64>() { s.fov_scale = f.clamp(0.5, 2.0); }
     if let Ok(v) = std::env::var("CALVADOS_HUD_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.hud_scale = f.clamp(0.8, 2.0); }
-    if let Ok(v) = std::env::var("CALVADOS_RENDER_SCALE") && let Ok(f) = v.trim().parse::<f64>() { s.render_scale = f.clamp(0.34, 1.0); }
+    if let Ok(v) = std::env::var("CALVADOS_RENDER_SCALE") {
+        if v.trim().eq_ignore_ascii_case("off") {
+            s.upscaler = 0;
+        } else if let Ok(f) = v.trim().parse::<f64>() {
+            s.render_scale = f.clamp(0.34, 1.0);
+        }
+    }
     if let Ok(v) = std::env::var("CALVADOS_MOTION_BLUR") && let Some(b) = parse_bool(&v) { s.game_motion_blur = b; }
     if let Ok(v) = std::env::var("LARP_DRAW_SCALE") && let Ok(f) = v.trim().parse::<f32>() { s.game_draw_scale = f.clamp(0.20, 1.50); }
+    if let Ok(v) = std::env::var("LARP_CROWD_DENSITY") && let Ok(f) = v.trim().parse::<f32>() { s.game_crowd_density = f.clamp(0.0, 1.50); }
+    if let Ok(v) = std::env::var("LARP_TRAFFIC_DENSITY") && let Ok(f) = v.trim().parse::<f32>() { s.game_traffic_density = f.clamp(0.0, 1.50); }
     if let Ok(v) = std::env::var("LARP_FRAME_RATE") && let Ok(n) = v.trim().parse::<u32>() { s.game_frame_rate_cap = n.min(120); }
     if let Ok(v) = std::env::var("CALVADOS_SHARPEN") && let Ok(f) = v.trim().parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); }
     if let Ok(v) = std::env::var("CALVADOS_FRAME_GEN") && let Some(b) = parse_bool(&v) { s.frame_gen = u32::from(b); }
@@ -479,7 +591,11 @@ pub fn init_early() {
     if (s.hud_scale - 1.0).abs() > 1e-3 {
         set_env_if_unset("CALVADOS_HUD_SCALE", &format!("{:.2}", s.hud_scale));
     }
-    set_env_if_unset("CALVADOS_RENDER_SCALE", &format!("{:.2}", s.render_scale));
+    if s.upscaler == 0 {
+        set_env_if_unset("CALVADOS_RENDER_SCALE", "off");
+    } else {
+        set_env_if_unset("CALVADOS_RENDER_SCALE", &format!("{:.2}", s.render_scale));
+    }
     set_env_if_unset("CALVADOS_SHARPEN", &format!("{:.2}", s.sharpen_strength));
     set_env_if_unset("CALVADOS_FRAME_GEN", &s.frame_gen.to_string());
     if !s.rt_bvh_startup {
@@ -506,6 +622,11 @@ pub fn init_early() {
 
     // Apply pre-entry larp-gpu & host settings immediately.
     push_game_settings(&s);
+    larp_gpu::dlss::ask_upscaler(Some(if s.upscaler == 0 {
+        larp_gpu::dlss::OWN
+    } else {
+        larp_gpu::dlss::DLSS
+    }));
     larp_gpu::shader_cache::ask_depth_of_field(s.postfx_dof);
     larp_gpu::shader_cache::ask_vignette(s.postfx_vignette);
     larp_gpu::shader_cache::ask_dark_edges(s.postfx_dark_edges);
@@ -526,7 +647,11 @@ pub fn init_early() {
     crate::host::gameinput::set_vibration_intensity(s.vibration_intensity);
 
     *store().lock().unwrap_or_else(|e| e.into_inner()) = s;
-    eprintln!("calvados: settings loaded ({}; press F10 in-game for Control Center)", path.display());
+    eprintln!(
+        "calvados: settings loaded ({}; console={}; press Home / Ins / Cmd+, / F10 for Control Center)",
+        path.display(),
+        active_console.name()
+    );
 }
 
 pub fn prompt_to_u32(m: PromptMode) -> u32 {
@@ -637,6 +762,8 @@ pub fn apply_live(s: &Settings) {
 }
 
 fn push_game_settings(s: &Settings) {
+    crate::hooks::population::set_crowd_density(s.game_crowd_density);
+    crate::hooks::population::set_traffic_density(s.game_traffic_density);
     crate::hooks::game_settings::set_config(crate::hooks::game_settings::NativeGraphics {
         motion_blur: s.game_motion_blur,
         gi_quality: s.game_gi_quality,
@@ -647,6 +774,18 @@ fn push_game_settings(s: &Settings) {
         lighting_quality: s.game_lighting_quality,
         bvh_quality: s.game_bvh_quality,
         hair_quality: s.game_hair_quality,
+        particles_quality: s.game_particles_quality,
+        decals_quality: s.game_decals_quality,
+        trees_quality: s.game_trees_quality,
+        tree_tessellation: s.game_tree_tessellation,
+        tessellation_quality: s.game_tessellation_quality,
+        water_quality: s.game_water_quality,
+        subsurface_quality: s.game_subsurface_quality,
+        mirror_quality: s.game_mirror_quality,
+        grass_shadows: s.game_grass_shadows,
+        ssro_samples: s.game_ssro_samples,
+        taa_mode: s.game_taa_mode,
+        mip_bias: s.game_mip_bias,
         draw_scale: s.game_draw_scale,
         title_scaling_mode: s.game_title_scaling_mode,
         frame_rate_cap: s.game_frame_rate_cap,
@@ -686,7 +825,21 @@ mod tests {
             game_lighting_quality: 0,
             game_bvh_quality: 1,
             game_hair_quality: 0,
+            game_particles_quality: 1,
+            game_decals_quality: 0,
+            game_trees_quality: 1,
+            game_tree_tessellation: 0,
+            game_tessellation_quality: 0,
+            game_water_quality: 1,
+            game_subsurface_quality: 0,
+            game_mirror_quality: 0,
+            game_grass_shadows: 0,
+            game_ssro_samples: 2,
+            game_taa_mode: 1,
+            game_mip_bias: -0.5,
             game_draw_scale: 0.65,
+            game_crowd_density: 0.50,
+            game_traffic_density: 0.45,
             game_title_scaling_mode: 1,
             game_frame_rate_cap: 60,
             rt_live_trace: false,
@@ -711,6 +864,7 @@ mod tests {
             prompt_mode: 2,
             vibration_enabled: false,
             vibration_intensity: 0.40,
+            console_model: 1,
             watchdog_fed: false,
             convert_check: false,
             guard_mode: "off".to_owned(),
@@ -744,7 +898,21 @@ mod tests {
         assert_eq!(parsed.game_lighting_quality, orig.game_lighting_quality);
         assert_eq!(parsed.game_bvh_quality, orig.game_bvh_quality);
         assert_eq!(parsed.game_hair_quality, orig.game_hair_quality);
+        assert_eq!(parsed.game_particles_quality, orig.game_particles_quality);
+        assert_eq!(parsed.game_decals_quality, orig.game_decals_quality);
+        assert_eq!(parsed.game_trees_quality, orig.game_trees_quality);
+        assert_eq!(parsed.game_tree_tessellation, orig.game_tree_tessellation);
+        assert_eq!(parsed.game_tessellation_quality, orig.game_tessellation_quality);
+        assert_eq!(parsed.game_water_quality, orig.game_water_quality);
+        assert_eq!(parsed.game_subsurface_quality, orig.game_subsurface_quality);
+        assert_eq!(parsed.game_mirror_quality, orig.game_mirror_quality);
+        assert_eq!(parsed.game_grass_shadows, orig.game_grass_shadows);
+        assert_eq!(parsed.game_ssro_samples, orig.game_ssro_samples);
+        assert_eq!(parsed.game_taa_mode, orig.game_taa_mode);
+        assert!((parsed.game_mip_bias - orig.game_mip_bias).abs() < 1e-3);
         assert!((parsed.game_draw_scale - orig.game_draw_scale).abs() < 1e-3);
+        assert!((parsed.game_crowd_density - orig.game_crowd_density).abs() < 1e-3);
+        assert!((parsed.game_traffic_density - orig.game_traffic_density).abs() < 1e-3);
         assert_eq!(parsed.game_title_scaling_mode, orig.game_title_scaling_mode);
         assert_eq!(parsed.game_frame_rate_cap, orig.game_frame_rate_cap);
         assert_eq!(parsed.rt_live_trace, orig.rt_live_trace);
@@ -769,6 +937,7 @@ mod tests {
         assert_eq!(parsed.prompt_mode, orig.prompt_mode);
         assert_eq!(parsed.vibration_enabled, orig.vibration_enabled);
         assert!((parsed.vibration_intensity - orig.vibration_intensity).abs() < 1e-3);
+        assert_eq!(parsed.console_model, orig.console_model);
         assert_eq!(parsed.watchdog_fed, orig.watchdog_fed);
         assert_eq!(parsed.convert_check, orig.convert_check);
         assert_eq!(parsed.guard_mode, orig.guard_mode);
