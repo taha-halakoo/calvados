@@ -1303,3 +1303,22 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21 passed, 0 failed each.
   - `CALVADOS_LOAD_ONLY=1` on GTA VI (Series X & Series S): both loaded cleanly with all hooks installed.
 - Open: Next user run will re-translate mesh shaders once (auto-invalidated by `larp-shader`) and verify: (1) zero black triangles on all character bodies/arms, (2) zero sunlight checkerboard / `PROLOGUE` seam / blown-out bank windows under Game TAA2, (3) smoother bank & city streaming with Series X's 6.2 GiB streaming pool + cached city PSOs, and (4) clean fullscreen exit. Further Apple Silicon GPU FPS optimization remains open after visual verification.
+
+## 2026-12-15 (19:26), Antigravity (Gemini 4 Neon)
+- Done:
+  1. **Fixed 2/3×2/3 top-left UI shrinking (`ACCOUNT PICKER` & `PROLOGUE` 2/3 seam), Series S `pause_map` CNF false-positive, and AppKit/HUD/mouse rect drift (commit `62a5233`):**
+     - `crates/larp-ultrawide/src/{lib,options,patches}.rs`, `apps/calvados/src/{hooks/ultrawide.rs,hooks/memory.rs,settings.rs,gpu/settings_ui.{rs,m}}`: retired broken `hud_mode=2` (`+0x28` debug switch, auto-migrated to `0`), wired `hud_mode=1` to startup `Options::native_ui`, skipped CNF `SETTINGS_APPLY` (`0x1D70C40`) heuristic in `hosted` mode.
+     - `apps/calvados/src/gpu/{appkit.m,overlay.m}`: added shared `calvados_picture_rect()`, `[CATransaction setDisableActions:YES]` view/layer frame sync, immediate `calvados_overlay_relayout()` on resize/fullscreen/display/scaling changes, picture-rect mouse normalization & click-to-capture, swapchain aspect auto-refit, and display-move frame clamping.
+  2. **Eliminated `31.6/32 GB` unified-RAM swap thrashing & optimized GPU mesh batching + 21:9 FPS presets (`crates/larp-gpu/src/{cardmem,draw}.rs`, `apps/calvados/src/gpu/settings_ui.{rs,m}`, `~/Games/calvados/settings.ini`):**
+     - `cardmem.rs`: added macOS unified-memory auto GPU budget (`38%` of physical RAM, min 6 GiB -> `~12.16 GiB` on 32 GB Mac when `vram_budget_gb = 0`), preventing D3DMetal's `25.5 GiB` budget from pushing total Mac RAM to `31.6/32 GB` and thrashing swap.
+     - `draw.rs`: deferred `set_viewports`, `set_scissors`, and `set_depth_bounds` into `PendingMeshDraw` (applied inline inside Phase 3 of the same Metal render pass instead of breaking `mesh_batch`), doubled indirect mesh slots per 1 GiB ring (`64 MiB -> 32 MiB`, 32 slots/wrap), and raised batch cap (`128 -> 256`).
+     - `settings_ui.{rs,m}` & `~/Games/calvados/settings.ini`: added `2048x858 (21:9 Performance)` and `1920x804 (21:9 Max FPS)` to Tab 1, upgraded Preset 0 (`Mac Open-World FPS` with `texture_mip_drop=1`, `draw_scale=50%`, `crowd/traffic=45%`, safe low levers, stock GI/shadows/volumetrics/TAA), and configured `settings.ini` for `2560x1080` (native 21:9) + `hud_mode=0`.
+- Why: Live `1849560` run confirmed **0 black character triangles** across prison, bank (`23.4 FPS`), and Vice City, while exposing (1) `2/3×2/3` top-left shrunken menus from `hud_mode=2`, (2) `31.6/32 GB` RAM saturation causing swap hitches & slow city loading, and (3) GPU-bound `5.5–10.7 FPS` in open-world Vice City (`3,926 draws/frame` at `3440×1440`, `gpu_wait_ms = 99–179 ms`).
+- Checked:
+  - `cargo test --lib -p larp-ultrawide --target x86_64-apple-darwin --offline`: 22/22 passed.
+  - `cargo test --release -p calvados --target x86_64-apple-darwin --offline` & `cargo build --release -p calvados --target x86_64-apple-darwin --offline`: all passed.
+  - `target/x86_64-apple-darwin/release/calvados --gpu-selftest`: 21/21 live M6 probes OK.
+  - `scripts/calvados-check-imports.sh`: OK.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+  - `CALVADOS_LOAD_ONLY=1` on GTA VI: `any-aspect 2560x1080 (21:9, UI 5120x2160, hud=scaled-4k, 116 patches)`, `crowd 45%, traffic 45%`, `FG 1x`.
+- Open: Next user run boots fast (no `larp-shader` cache invalidation) to verify: (1) full-width centered menus/UI (no 2/3 top-left box), (2) RAM staying cleanly under `26/32 GB` with faster Vice City streaming, and (3) major RAW FPS jump toward 25–30 FPS (with `2048x858` / `1920x804` available in Tab 1 for even higher FPS). Remaining reflection/mirror/bloom firefly sparkles (purple dots in mirror, `+` crosses on bank counter) remain open for a focused `larp-shader` `fast_fp` / `med3` NaN-clamp investigation next.

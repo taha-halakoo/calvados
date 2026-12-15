@@ -391,6 +391,9 @@ struct PendingMeshDraw {
     mesh_out: u64,
     stencil: Option<u32>,
     blend: Option<[f32; 4]>,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    depth_bounds: Option<[f32; 2]>,
     kind: PendingMeshKind,
 }
 
@@ -3476,10 +3479,9 @@ impl State {
         if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        if !self.pending_replay {
+        if !self.pending_replay && self.mesh_batch.is_empty() {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3488,10 +3490,9 @@ impl State {
         if !self.pending_replay && rects_eq(&self.scissors, rects) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        if !self.pending_replay {
+        if !self.pending_replay && self.mesh_batch.is_empty() {
             crate::draw::scissors(list, rects);
         }
     }
@@ -3522,9 +3523,8 @@ impl State {
         if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
             return;
         }
-        self.flush_mesh_batch(list);
         self.depth_bounds = Some(next);
-        if !self.pending_replay {
+        if !self.pending_replay && self.mesh_batch.is_empty() {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -5926,7 +5926,7 @@ impl State {
     /// before their first write, making parallel out-of-order `larp-list-*` translation
     /// 100% race-free).
     fn alloc_mesh_slice(&mut self, list: &HostList, bytes: u64) -> Option<(u64, ID3D12Resource)> {
-        if self.mesh_batch.len() >= 128 {
+        if self.mesh_batch.len() >= 256 {
             self.flush_mesh_batch(list);
         }
         let aligned = bytes.max(256).next_multiple_of(256);
@@ -5959,6 +5959,9 @@ impl State {
             mesh_out,
             stencil: self.stencil,
             blend: self.blend,
+            viewports: self.viewports.clone(),
+            scissors: self.scissors.clone(),
+            depth_bounds: self.depth_bounds,
             kind,
         }
     }
@@ -5988,6 +5991,9 @@ impl State {
         let saved_mesh_out = self.mesh_out;
         let saved_stencil = self.stencil;
         let saved_blend = self.blend;
+        let saved_viewports = self.viewports.clone();
+        let saved_scissors = self.scissors.clone();
+        let saved_depth_bounds = self.depth_bounds;
         let was_topology = self.host_topology;
 
         // Phase 1: Batch all indirect argument clamps with 1 PSO bind + 1 clamp_after barrier.
@@ -6078,6 +6084,9 @@ impl State {
             }
             let mut cur_stencil: Option<u32> = None;
             let mut cur_blend: Option<[f32; 4]> = None;
+            let mut cur_viewports: Option<Vec<D3D12_VIEWPORT>> = None;
+            let mut cur_scissors: Option<Vec<RECT>> = None;
+            let mut cur_depth_bounds: Option<[f32; 2]> = None;
             for (item, ok) in batch.into_iter().zip(dispatched) {
                 if !ok {
                     continue;
@@ -6090,6 +6099,9 @@ impl State {
                 self.mesh_out = Some(item.mesh_out);
                 self.stencil = item.stencil;
                 self.blend = item.blend;
+                self.viewports = item.viewports.clone();
+                self.scissors = item.scissors.clone();
+                self.depth_bounds = item.depth_bounds;
                 if self.table_slots[0].len() < item.tables.len() {
                     self.table_slots[0].resize_with(item.tables.len(), SlotTable::default);
                 }
@@ -6127,6 +6139,24 @@ impl State {
                     crate::draw::blend_factor(list, Some(&bl));
                     cur_blend = Some(bl);
                 }
+                if !item.viewports.is_empty()
+                    && !cur_viewports.as_deref().is_some_and(|c| viewports_eq(c, &item.viewports))
+                {
+                    crate::draw::viewports(list, &item.viewports);
+                    cur_viewports = Some(item.viewports);
+                }
+                if !item.scissors.is_empty()
+                    && !cur_scissors.as_deref().is_some_and(|c| rects_eq(c, &item.scissors))
+                {
+                    crate::draw::scissors(list, &item.scissors);
+                    cur_scissors = Some(item.scissors);
+                }
+                if let Some(db) = item.depth_bounds
+                    && !cur_depth_bounds.is_some_and(|c| f32_array_eq(&c, &db))
+                {
+                    crate::draw::depth_bounds(list, db[0], db[1]);
+                    cur_depth_bounds = Some(db);
+                }
                 if self.host_topology != Some(4) {
                     // SAFETY: an open list.
                     unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
@@ -6161,12 +6191,24 @@ impl State {
         self.mesh_out = saved_mesh_out;
         self.stencil = saved_stencil;
         self.blend = saved_blend;
+        self.viewports = saved_viewports;
+        self.scissors = saved_scissors;
+        self.depth_bounds = saved_depth_bounds;
         if !self.pending_replay {
             if let Some(st) = saved_stencil {
                 crate::draw::stencil_ref(list, st);
             }
             if let Some(bl) = saved_blend {
                 crate::draw::blend_factor(list, Some(&bl));
+            }
+            if !self.viewports.is_empty() {
+                crate::draw::viewports(list, &self.viewports);
+            }
+            if !self.scissors.is_empty() {
+                crate::draw::scissors(list, &self.scissors);
+            }
+            if let Some(db) = saved_depth_bounds {
+                crate::draw::depth_bounds(list, db[0], db[1]);
             }
         }
         for (s, (tbl, desc)) in self.table_slots[0].iter_mut().zip(saved_tables.iter().copied()) {
@@ -6302,10 +6344,10 @@ impl State {
             return false;
         };
         let group_bytes = u64::from(fb.layout.group_dwords()) * 4;
-        // Reserve 64 MiB per batched indirect draw (16 disjoint slots per 1 GiB ring,
-        // exceeding GTA VI's ~13-draw natural batch size and avoiding meshlet truncation);
+        // Reserve 32 MiB per batched indirect draw (32 disjoint slots per 1 GiB ring,
+        // halving ring-wrap render-pass breaks while still holding ~4,000+ meshlets per draw);
         // 512 MiB when unbatched.
-        let slice_cap = if batchable { 64u64 << 20 } else { 512u64 << 20 };
+        let slice_cap = if batchable { 32u64 << 20 } else { 512u64 << 20 };
         let most = (slice_cap / group_bytes).clamp(1, 65_535) as u32;
         let Some((gpu, buf)) = self.alloc_mesh_slice(list, u64::from(most) * group_bytes) else {
             said_once("mesh fallback: indirect dropped: no output buffer".into());

@@ -409,10 +409,10 @@ static const char *kResPresets[] = {
     "auto", "native",
     "3840x2160", "2560x1440", "1920x1080", "1280x720",
     "3456x2234", "3024x1964", "2560x1600", "1920x1200",
-    "5120x2160", "3440x1440", "2560x1080",
+    "5120x2160", "3440x1440", "2560x1080", "2048x858", "1920x804",
     "5120x1440", "3840x1080"
 };
-static const int kResCount = 15;
+static const int kResCount = 17;
 
 static const uint32_t kHitchValues[] = { 0, 65, 100, 150, 250, 500 };
 static const int kHitchCount = 6;
@@ -1177,7 +1177,9 @@ static CalvadosControlCenter *g_cc = nil;
             @"1920x1200 (16:10 WUXGA)",
             @"5120x2160 (21:9 5K2K Ultrawide)",
             @"3440x1440 (21:9 UWQHD)",
-            @"2560x1080 (21:9 UWFHD)",
+            @"2560x1080 (21:9 UWFHD — Recommended)",
+            @"2048x858 (21:9 Performance)",
+            @"1920x804 (21:9 Max FPS)",
             @"5120x1440 (32:9 Super-Ultrawide)",
             @"3840x1080 (32:9 DFHD)"
         ];

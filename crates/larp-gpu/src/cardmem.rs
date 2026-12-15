@@ -169,16 +169,59 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+/// On Apple Silicon unified memory, D3DMetal reports ~80% of total RAM as the GPU budget
+/// (e.g. 25.5 GiB on a 32 GiB Mac), ignoring that GTA VI's CPU working set (~13.5 GiB),
+/// Rosetta 2, and macOS share the exact same physical RAM. When the user leaves VRAM Budget
+/// on Auto (`ASKED == 0`), cap the automatic GPU budget to 38% of total physical RAM
+/// (minimum 6 GiB, e.g. ~12.16 GiB on a 32 GiB Mac) so total system RAM stays comfortably
+/// below 26/32 GiB instead of hitting 31.6/32 GiB and thrashing macOS swap.
+#[cfg(target_os = "macos")]
+fn unified_auto_budget(total_ram: u64) -> u64 {
+    ((total_ram.saturating_mul(38)) / 100).max(6u64 << 30)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_auto_budget() -> Option<u64> {
+    static AUTO: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zero-initialized POD struct with `dwLength` set.
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys >= (8u64 << 30) {
+            let cap = unified_auto_budget(mem.ullTotalPhys);
+            tracing::info!(
+                total_ram_mb = mem.ullTotalPhys >> 20,
+                auto_gpu_budget_mb = cap >> 20,
+                "card memory: Apple Silicon unified-memory auto budget active (prevents swap thrashing)"
+            );
+            Some(cap)
+        } else {
+            None
+        }
+    })
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let budget = if asked != 0 {
+            system.min(asked)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                macos_auto_budget().map_or(system, |cap| system.min(cap))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                system
+            }
+        };
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -802,5 +845,16 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unified_memory_auto_budget_leaves_headroom_for_title_ram() {
+        // 32 GiB Mac -> ~12.16 GiB GPU budget (keeps total RAM well under 32 GiB, no swap thrash)
+        let cap32 = unified_auto_budget(32u64 << 30);
+        assert!(cap32 >= (12u64 << 30) && cap32 <= (13u64 << 30), "32G cap={}", cap32 >> 20);
+        // 16 GiB Mac -> >= 6 GiB floor
+        let cap16 = unified_auto_budget(16u64 << 30);
+        assert!(cap16 >= (6u64 << 30) && cap16 <= (7u64 << 30), "16G cap={}", cap16 >> 20);
     }
 }
