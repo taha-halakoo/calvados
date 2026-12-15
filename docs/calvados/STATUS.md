@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (07:55), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Add Xbox Series S/X console model selector, live Crowd/Traffic density & deep native GTA VI graphics settings; optimize CPU/GPU hot paths for open-world performance; isolate & fix remaining cloth blotches; ensure windowed-by-default startup | `apps/calvados/src/{host/xsystem.rs,hooks/{game_settings,population,memory,mod}.rs,settings.rs,gpu/settings_ui.{rs,m}}, crates/larp-gpu/src/, crates/larp-shader/src/emit/` | 2026-12-15 |
 
 ## Where GTA VI stands
 
