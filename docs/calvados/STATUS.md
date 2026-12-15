@@ -7,6 +7,7 @@ Last updated: 2026-12-15 (20:30), by Antigravity (Gemini 4 Neon).
 
 | Agent | Task | Files / area | Since |
 |---|---|---|---|
+| Antigravity (Gemini 4 Neon) | Fix 33 ms/frame CPU-GPU serialization via `LARP_SUBMIT_AHEAD=1` (with P-core QoS + Control Center Tab 3 toggle + triple-buffered `max_drawables=3`), and fix `83aa571` visual regressions (`rt_update_rate=1` for face dots, crisp `2560x1080` + `texture_mip_drop=0` + stock reflection/mirror/scaling) | `crates/larp-gpu/src/submitahead.rs`, `apps/calvados/src/{settings.rs,gpu/settings_ui.{rs,m}}`, `AGENTS.md` | 2026-12-15 |
 
 ## Where GTA VI stands
 
