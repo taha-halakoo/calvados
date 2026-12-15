@@ -4231,13 +4231,9 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-/// On macOS, GTA VI submits ~210–232 host lists per frame in Vice City / ocean, so 256
-/// stalled `larp-submit-ahead` inside `relay_wait(WHY_MOST)` after ~1.1 frames and blocked
-/// `PresentX`. With Apple Silicon D3DMetal's Tier-3 2,097,152-slot descriptor heap (2x
-/// NVIDIA's 1M heap), 768 safely keeps 3+ full frames in flight without slot exhaustion.
-#[cfg(target_os = "macos")]
-const LATE_MOST: usize = 768;
-#[cfg(not(target_os = "macos"))]
+/// Keep 256 on macOS too: raising `LATE_MOST` to 768 let ~68 submissions (~730 lists, 3.6
+/// frames) pile into D3DMetal's `MTL4CommandQueue` simultaneously and triggered Apple IOGPU
+/// `kIOGPUCommandBufferCallbackErrorHang` within 10s of entering the world.
 const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared

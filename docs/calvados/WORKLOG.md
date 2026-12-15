@@ -1376,3 +1376,13 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `CALVADOS_LOAD_ONLY=1` on GTA VI: verified `copies back (water & GPU readback)` installed byte-exact on `b99f876b74d4a77f…`.
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
 - Open: Live user run to confirm (1) boat floats normally on the ocean surface with non-zero `copying back` MB/frame and zero rectangular water trench / `Engine destroyed`, (2) `card memory summary` stays at `level=0` with `kept_mb > 0` in Vice City, and (3) accurate per-frame `submit ahead` wait times with `LATE_MOST=768`. Further raw-FPS GPU wins beyond `~18–28 RAW FPS` at `2560×1080 1/1` require reducing `mesh_fallback` over-shaded vertices or internal render resolution.
+
+## 2026-12-16 (00:15), Antigravity (Gemini 4 Neon)
+- Done:
+  - Reverted `LATE_MOST` on macOS from `768` back to `256` in `crates/larp-gpu/src/host.rs` (keeping the `52%` VRAM budget, `copyback.rs` water readback hooks, and the 5-second `submitahead::line` divisor fix).
+- Why: In the `55b695d` live run (`last-run.log` lines 501–711), `LATE_MOST = 768` allowed `68` submissions (`~730` host lists, ~3.6 frames) to pile up simultaneously in D3DMetal's `MTL4CommandQueue`, triggering `kIOGPUCommandBufferCallbackErrorHang` 10 seconds after entering the world and causing Metal 4 to ignore all subsequent submissions for 30s (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`) until the stall watchdog exited. Meanwhile `52%` VRAM budget confirmed `card_mb = 10,046 / budget_mb = 17,039`, `kept_mb = 511`, `level = 0`.
+- Checked:
+  - `cargo build --release --offline -p calvados --target x86_64-apple-darwin`: OK.
+  - `scripts/calvados-check-imports.sh`: OK.
+  - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
+- Open: Live user run to confirm zero Metal 4 GPU hangs, clean boat buoyancy (no water trench / `Engine destroyed`), and clean `level=0` Vice City world loading.

@@ -1,7 +1,7 @@
 # Calvados: status
 
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
-Last updated: 2026-12-15 (23:46), by Antigravity (Gemini 4 Neon).
+Last updated: 2026-12-16 (00:15), by Antigravity (Gemini 4 Neon).
 
 ## In progress (claim before you start; remove when done)
 
@@ -10,7 +10,14 @@ Last updated: 2026-12-15 (23:46), by Antigravity (Gemini 4 Neon).
 
 ## Where GTA VI stands
 
-**Now (2026-12-15 23:46 — Fixed boat water trench & `Engine destroyed` by porting `copyback.rs` water/GPU readback hooks, fixed Vice City `streaming pressure: level=2` world-loading thrash by raising macOS auto VRAM budget `38% -> 52%`, and eliminated `LATE_MOST=256` `larp-submit-ahead` stall + 5× telemetry bug):**
+**Now (2026-12-16 00:15 — Fixed Metal 4 GPU hang `kIOGPUCommandBufferCallbackErrorHang` by reverting `LATE_MOST` `768 -> 256`, while keeping `copyback.rs` water readback hooks, `52%` VRAM budget `level=0`, and fixed 5s `submitahead` telemetry):**
+- **Live run on `55b695d` (`last-run.log`) confirmed:**
+  - `52%` unified VRAM budget worked (`budget_mb = 17,039`, `card_mb = 10,046`, `kept_mb = 511`, `level = 0`, zero streaming pressure warnings).
+  - `LATE_MOST = 768` allowed `68` submissions (`~730` host command lists, ~3.6 frames) to pile up simultaneously in D3DMetal's `MTL4CommandQueue`, triggering Apple IOGPU's command-buffer hang timeout (`kIOGPUCommandBufferCallbackErrorHang`) 10 seconds after entering the world, after which Metal 4 ignored every subsequent submission for 30s (`kIOGPUCommandBufferCallbackErrorSubmissionsIgnored`) until the stall watchdog exited.
+- **Fix (`crates/larp-gpu/src/host.rs`):** Reverted `LATE_MOST` back to `256` while keeping `copyback.rs`, `52%` VRAM budget, and the 5-second `submitahead::line` divisor fix.
+- **Open:** Live user run to confirm zero Metal 4 GPU hangs, clean boat floating (no rectangular water trench / `Engine destroyed`), and clean `level=0` Vice City world loading.
+
+**Previous (2026-12-15 23:46 — Fixed boat water trench & `Engine destroyed` by porting `copyback.rs` water/GPU readback hooks, fixed Vice City `streaming pressure: level=2` world-loading thrash by raising macOS auto VRAM budget `38% -> 52%`, and eliminated `LATE_MOST=256` `larp-submit-ahead` stall + 5× telemetry bug):**
 - **Live GTA VI run on `5fbeec4` (`last-run.log` + 4 screenshots) exposed three concrete root causes:**
   1. **Boat water trench & `Engine destroyed` (`media_1797359132769_83d85b1d.png`, `media_1797359132772_b9d673de.png`):**
      - `apps/larp/src/copyback.rs` had **never been ported to Calvados**, and `apps/calvados/src/hooks/pager.rs` (`readback_dest`) explicitly skipped card-written textures. Consequently, `0.0 MB` was copied back per frame: GTA VI's CPU water heightfield / shallow-water composite / ocean region map / water query readers read zeros/stale XMem instead of the GPU's water heightfield, sinking the boat below the ocean surface so its rectangular hull exclusion mask carved a vertical-walled trench and flooded the engine.
