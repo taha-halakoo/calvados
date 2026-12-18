@@ -4,6 +4,7 @@
 pub mod convert_check;
 pub mod d3dmetal;
 pub mod overlay;
+pub mod autotune;
 pub mod platform;
 pub mod settings_ui;
 

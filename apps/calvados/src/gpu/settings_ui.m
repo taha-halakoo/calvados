@@ -89,6 +89,7 @@ typedef struct {
     char guard_mode[16];
     uint32_t hitch_threshold_ms;
     uint32_t list_translation;
+    uint32_t auto_tune_fps;
 } CalvadosCSettings;
 
 typedef struct {
@@ -409,6 +410,7 @@ enum {
     TAG_GUARD_MODE,
     TAG_HITCH_THRESHOLD,
     TAG_LIST_TRANSLATION,
+    TAG_AUTO_TUNE,
 };
 
 static const char *kResPresets[] = {
@@ -821,6 +823,14 @@ static CalvadosControlCenter *g_cc = nil;
         if (idx >= 0 && idx < 3) {
             strncpy(_cfg.guard_mode, modes[idx], sizeof(_cfg.guard_mode) - 1);
             [self commitConfigWithNote:[NSString stringWithFormat:@"XMem Guard = %s (applies on next launch)", modes[idx]]];
+        }
+        break;
+    }
+    case TAG_AUTO_TUNE: {
+        const uint32_t vals[] = { 0, 30, 40, 60 };
+        if (idx >= 0 && idx < 4) {
+            _cfg.auto_tune_fps = vals[idx];
+            [self commitConfigWithNote:vals[idx] ? [NSString stringWithFormat:@"Auto-tune: aims for %u raw fps once in the world (stand or drive steadily for ~2 minutes)", vals[idx]] : @"Auto-tune off"];
         }
         break;
     }
@@ -1450,7 +1460,7 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c1];
         y += 132;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 222));
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 258));
         cy = 12;
         cy = [self addPopupRow:c2 y:cy title:@"Xbox Console Model (CALVADOS_CONSOLE)" items:@[@"Xbox Series X (Stock 13.5 GB — Default)", @"Xbox Series S (High FPS Lightweight Open-World Profile)"] sel:(_cfg.console_model == 1 ? 1 : 0) tag:TAG_CONSOLE_MODEL live:NO];
         cy = [self addToggleRow:c2 y:cy title:@"Feed Game Watchdog (CALVADOS_WATCHDOG=fed — prevents compile timeouts)" on:_cfg.watchdog_fed tag:TAG_WATCHDOG live:NO];
@@ -1459,6 +1469,8 @@ static CalvadosControlCenter *g_cc = nil;
         if (strcasecmp(_cfg.guard_mode, "off") == 0) gIdx = 1;
         else if (strcasecmp(_cfg.guard_mode, "all") == 0) gIdx = 2;
         cy = [self addPopupRow:c2 y:cy title:@"XMem Memory Guard Mode" items:@[@"arena (Recommended on Rosetta)", @"off (Copy Whole)", @"all (Debug Only)"] sel:gIdx tag:TAG_GUARD_MODE live:NO];
+        NSInteger tIdx = _cfg.auto_tune_fps >= 60 ? 3 : _cfg.auto_tune_fps >= 40 ? 2 : _cfg.auto_tune_fps >= 30 ? 1 : 0;
+        cy = [self addPopupRow:c2 y:cy title:@"Auto-Tune Graphics for Raw FPS (in the world)" items:@[@"Off", @"30 fps (lowers settings step by step, keeps only what helps)", @"40 fps", @"60 fps"] sel:tIdx tag:TAG_AUTO_TUNE live:YES];
         cy = [self addPopupRow:c2 y:cy title:@"Draw-Call Translation (CPU)" items:@[@"Auto: measured while playing (Recommended)", @"larp-gpu's threads (one per fast core)", @"The game's own threads"] sel:_cfg.list_translation tag:TAG_LIST_TRANSLATION live:NO];
         NSInteger hIdx = 3; // 150 ms default
         for (int i = 0; i < kHitchCount; i++) {
@@ -1466,7 +1478,7 @@ static CalvadosControlCenter *g_cc = nil;
         }
         [self addPopupRow:c2 y:cy title:@"Hitch Warning Log Threshold" items:@[@"Off (No Hitch Log Spam)", @"65 ms (Strict 60 FPS)", @"100 ms", @"150 ms (Recommended)", @"250 ms (Major Stutters)", @"500 ms (Freezes Only)"] sel:hIdx tag:TAG_HITCH_THRESHOLD live:YES];
         [doc addSubview:c2];
-        y += 236;
+        y += 272;
 
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
         [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open settings.ini", self, @selector(openPathAction:), 5)];

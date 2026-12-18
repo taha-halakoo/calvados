@@ -180,6 +180,8 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_LATE_MOST=<n>` | Host lists in the air before the submitting thread waits (macOS default 384, 64-1024; GTA VI sends ~208 a frame) |
 | `LARP_DEFER_LISTS=auto\|1\|0` | Who translates the title's list calls: measured live (macOS default `auto`), larp-gpu's threads (one per fast core), or the title's own threads; Control Center "Draw-Call Translation" |
 | `CALVADOS_AUTO_PROFILE=0` | Turns off the automatic CPU profile (10 s of `/usr/bin/sample` when in-world fps stays under 28; `~/Games/calvados/profiles/`) |
+| `auto_tune_fps` (settings.ini) | In-world graphics auto-tuner's raw-fps target (default 30, 0 off; it sets itself to 0 when done); Control Center, System |
+| `calvados --gpu-bench timestamps` | Whether D3DMetal's timestamp queries work (they return 0 on D3DMetal as of 2026-12) |
 | `LARP_PRELOAD_NO_DEPTH=all\|auto\|drawn\|off` | Which pipelines stay loaded after startup (macOS default `all`: no in-world reloads, ~1.5 GB more RAM, stops under 4 GiB free) |
 | `LARP_DSTORAGE_WORKERS=<n>` | DirectStorage decoding threads (macOS default: one per efficiency core, utility QoS) |
 | `calvados --gpu-bench [wait <s>]` | D3DMetal CPU cost of a GTA VI-shaped frame (record/close/submit/GPU); `wait` tests whether a long GPU fence wait hangs |

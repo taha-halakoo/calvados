@@ -72,6 +72,7 @@ fn main() -> Result<()> {
         Some("--gpu-bench") => {
             // Where a frame's command lists spend CPU time on D3DMetal, with no title.
             match args.get(2).map(String::as_str) {
+                Some("timestamps") => larp_gpu::bench::timestamp_test(),
                 Some("wait") => larp_gpu::bench::wait_test(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(15)),
                 _ => larp_gpu::bench::run(),
             }

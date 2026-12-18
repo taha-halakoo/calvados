@@ -1557,3 +1557,42 @@ pipelines?
   "Balanced Ultrawide", "High Quality (Stock)").
 
 Tests 21/21, settings round trip ok, load-only ok. Not run in the game yet.
+
+## 2026-12-19 (01:50), Claude Code (Opus): the run of 01:03 (native 3440x1440, MetalFX 67%, console quality)
+
+- **GPU-bound now**: `machine load: GPU 99-100% busy, CPU 30-60%`, ~9.5-11.5 fps in the city
+  (1,000-2,000 draws). Gemini's runs measured 35-55 ms of GPU at 2560x1080 with RT on and
+  the low preset; this one ~100 ms: the console-quality settings (draw distance 1.0, BVH,
+  tree tessellation, grass shadows, hair, particles at the title's values) and the 3440x1440
+  output roughly doubled the GPU's work. The M6's GPU has about a third of a Series X's
+  compute; 30 raw fps needs some settings under the console's whatever the translation does.
+- **"Translate once" answered**: only 1.5-5% of each frame's stream words repeat from the
+  frame before (`recording:` line). A replay cache would save almost nothing. Not built.
+- **List translation A/B (auto)**: the title's own threads won (larp's threads scored
+  1.03-1.05x worse), every 60 s.
+- **Automatic profile** (10 s, 01:07, ~10 fps, `~/Games/calvados/profiles/profile-1797631621-1.txt`):
+  of the busy CPU, **16.6% is under larp-gpu frames** (hand_over/run_guarded containers;
+  inside: `State::bind` → `table_lists` (draw.rs:4119) 4.3%, dispatch 2.9%, `stage_lists`
+  2.8%, execute_indirect 3.4%, descriptor copies ~2%); ~80% is the title's own code,
+  translated by Rosetta's JIT (our PE loader maps it, so Rosetta cannot translate it ahead).
+  Rosetta's "exception server" thread looked busy but is parked in its syscall gate
+  (`0x7ff7ffd33ed0`, the gate translated threads wait in). So making larp-gpu's translation
+  twice as fast frees at most ~8% of the CPU, and the GPU was already full.
+- **The release build** already has fat LTO; nothing big left there.
+
+Changed:
+- **In-world graphics auto-tuner** (`apps/calvados/src/gpu/autotune.rs`; `auto_tune_fps` in
+  `settings.ini`, default 30; Control Center, System, "Auto-Tune Graphics for Raw FPS"):
+  in the world and under the target for 20 s, it measures 10 s, then lowers one setting at a
+  time (tree tessellation, grass shadows, volumetrics, BVH, render scale 58%, draw distance
+  85%, mirrors, shadows, particles, hair, GI, render scale 50%, draw distance 70%, crowds and
+  traffic 80%), 5 s to settle and 10 s to measure each; a step stays only for a 4% gain or
+  more, else it is put back; it stops at the target, saves, and sets `auto_tune_fps = 0`.
+  The automatic CPU profile waits while it measures. Every step is in the log
+  (`auto-tune:`) and on the terminal.
+- **No GPU timer on this Mac**: D3DMetal's timestamp queries return 0 with a frequency of 60
+  (`calvados --gpu-bench timestamps`), so larp-gpu's per-pass card times
+  (`LARP_CARD_TIMES`) cannot work; Xcode (Metal System Trace, `xctrace`) is not installed.
+  Larp's own GPU overheads (mesh fallback's compute-then-draw, post-processing at the
+  3440x1440 output after MetalFX) are not cut blind; the auto-tuner measures what the
+  game's settings buy instead.

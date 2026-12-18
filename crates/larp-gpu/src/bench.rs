@@ -296,3 +296,83 @@ pub fn wait_test(seconds: u64) {
         );
     }
 }
+
+/// `calvados --gpu-bench timestamps`: whether D3DMetal's timestamp queries measure GPU work
+/// (larp-gpu's per-pass card times, `LARP_CARD_TIMES`, rest on them): two timestamps around
+/// 2,000 draws, resolved and read back, against the queue's frequency.
+pub fn timestamp_test() {
+    let k = match kit() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("gpu bench: {e}");
+            return;
+        }
+    };
+    let l = make_lists(&k, 1).expect("lists");
+    // SAFETY: plain creation and calls on our own objects; the read-back after the fence.
+    unsafe {
+        let q: ID3D12CommandQueue =
+            k.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("queue");
+        let f: ID3D12Fence = k.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        if let Err(e) = k.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap) {
+            eprintln!("gpu bench: timestamps: no query heap ({e})");
+            return;
+        }
+        let Some(heap) = heap else {
+            eprintln!("gpu bench: timestamps: no query heap");
+            return;
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        k.device
+            .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb)
+            .expect("readback");
+        let rb = rb.expect("readback");
+        let freq = q.GetTimestampFrequency().unwrap_or(0);
+        for draws in [100usize, 2000, 20000] {
+            let (a, list) = (&l.allocs[0], &l.lists[0]);
+            let _ = a.Reset();
+            let _ = list.Reset(a, None);
+            list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.SetGraphicsRootSignature(&k.root);
+            list.SetPipelineState(&k.pso);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 }]);
+            list.OMSetRenderTargets(1, Some(&k.rtv), false, None);
+            for d in 0..draws {
+                let c = [(d as f32 / draws as f32).to_bits(), 0.5f32.to_bits(), 0.25f32.to_bits(), 0.5f32.to_bits()];
+                list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb, 0);
+            let _ = list.Close();
+            q.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+            let v = f.GetCompletedValue() + 1;
+            let _ = q.Signal(&f, v);
+            let t = Instant::now();
+            while f.GetCompletedValue() < v {
+                std::thread::yield_now();
+            }
+            let wall = t.elapsed().as_secs_f64() * 1e3;
+            let mut p = std::ptr::null_mut();
+            let _ = rb.Map(0, None, Some(&mut p));
+            let ts = std::slice::from_raw_parts(p as *const u64, 2);
+            let (t0, t1) = (ts[0], ts[1]);
+            rb.Unmap(0, None);
+            let gpu_ms = if freq > 0 { t1.wrapping_sub(t0) as f64 * 1e3 / freq as f64 } else { -1.0 };
+            eprintln!("gpu bench: timestamps: {draws:>5} draws: GPU {gpu_ms:.3} ms by timestamps (t0 {t0}, t1 {t1}, frequency {freq}), {wall:.3} ms wall");
+        }
+    }
+}

@@ -29,6 +29,7 @@ fn load_reports() {
     let mut slow_for = 0u32; // 5 s periods in a row under the profiling threshold
     let mut taken = 0u32;
     let mut last_taken: Option<Instant> = None;
+    let mut tuner = super::autotune::Tuner::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
         // SAFETY: as above.
@@ -39,8 +40,10 @@ fn load_reports() {
         // The automatic CPU profile: in the world (a minute after the first present, the
         // loading screen's steady 60 behind), under 28 fps for 20 s in a row: 10 s of
         // `/usr/bin/sample` on this process, at most twice a run, 4 minutes apart.
+        tuner.tick(fps, started.elapsed().as_secs() >= 60);
         slow_for = if fps > 1.0 && fps < 28.0 { slow_for + 1 } else { 0 };
         let due = taken < 2
+            && !tuner.busy()
             && slow_for >= 4
             && started.elapsed().as_secs() >= 60
             && last_taken.is_none_or(|t| t.elapsed().as_secs() >= 240)

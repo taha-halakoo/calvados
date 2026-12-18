@@ -104,6 +104,7 @@ pub struct Settings {
     pub guard_mode: String,       // "arena" | "off" | "all" (restart)
     pub hitch_threshold_ms: u32,  // 0=Off, else ms threshold for hitch WARN logs (live)
     pub list_translation: u32,    // 0=Auto (measured), 1=layer threads, 2=title threads (restart)
+    pub auto_tune_fps: u32,       // 0=Off, else the raw fps the in-world auto-tuner aims for (it turns itself off when done)
 }
 
 impl Default for Settings {
@@ -189,6 +190,7 @@ impl Default for Settings {
             guard_mode: "arena".to_owned(),
             hitch_threshold_ms: 150,
             list_translation: 0,
+            auto_tune_fps: 30,
         }
     }
 }
@@ -327,6 +329,7 @@ impl Settings {
                     }
                 }
                 "hitch_threshold_ms" => if let Ok(n) = val.parse::<u32>() { s.hitch_threshold_ms = n.min(5000); },
+                "auto_tune_fps" => if let Ok(n) = val.parse::<u32>() { s.auto_tune_fps = n.min(120); },
                 "list_translation" => {
                     s.list_translation = match val.to_ascii_lowercase().as_str() {
                         "layer" | "ours" | "1" => 1,
@@ -433,6 +436,7 @@ convert_check = {}
 guard_mode = {}
 hitch_threshold_ms = {}
 list_translation = {}
+auto_tune_fps = {}
 ",
             self.resolution,
             self.display_index,
@@ -507,6 +511,7 @@ list_translation = {}
             self.guard_mode,
             self.hitch_threshold_ms,
             ["auto", "layer", "title"][self.list_translation.min(2) as usize],
+            self.auto_tune_fps,
         )
     }
 }
@@ -905,6 +910,7 @@ mod tests {
             guard_mode: "off".to_owned(),
             hitch_threshold_ms: 250,
             list_translation: 2,
+            auto_tune_fps: 40,
         };
         let ini = orig.to_ini();
         let parsed = Settings::parse_ini(&ini);

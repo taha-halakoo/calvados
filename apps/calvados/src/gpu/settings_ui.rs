@@ -92,6 +92,7 @@ pub struct CSettings {
     pub guard_mode: [c_char; 16],
     pub hitch_threshold_ms: u32,
     pub list_translation: u32,
+    pub auto_tune_fps: u32,
 }
 
 /// Live runtime telemetry displayed in the Control Center.
@@ -223,6 +224,7 @@ fn to_c(s: &Settings) -> CSettings {
         guard_mode: [0; 16],
         hitch_threshold_ms: s.hitch_threshold_ms,
         list_translation: s.list_translation,
+        auto_tune_fps: s.auto_tune_fps,
     };
     write_cstr(&mut out.resolution, &s.resolution);
     write_cstr(&mut out.guard_mode, &s.guard_mode);
@@ -344,6 +346,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         }
         s.hitch_threshold_ms = c.hitch_threshold_ms.min(5000);
         s.list_translation = c.list_translation.min(2);
+        s.auto_tune_fps = c.auto_tune_fps.min(120);
     });
 }
 
