@@ -88,6 +88,7 @@ typedef struct {
     int32_t convert_check;
     char guard_mode[16];
     uint32_t hitch_threshold_ms;
+    uint32_t list_translation;
 } CalvadosCSettings;
 
 typedef struct {
@@ -407,6 +408,7 @@ enum {
     TAG_CONVERT_CHECK,
     TAG_GUARD_MODE,
     TAG_HITCH_THRESHOLD,
+    TAG_LIST_TRANSLATION,
 };
 
 static const char *kResPresets[] = {
@@ -822,6 +824,13 @@ static CalvadosControlCenter *g_cc = nil;
         }
         break;
     }
+    case TAG_LIST_TRANSLATION:
+        if (idx >= 0 && idx < 3) {
+            _cfg.list_translation = (uint32_t)idx;
+            const char *names[] = { "Auto (measured while playing)", "larp-gpu threads", "the game's own threads" };
+            [self commitConfigWithNote:[NSString stringWithFormat:@"List translation: %s (applies on next launch)", names[idx]]];
+        }
+        break;
     case TAG_HITCH_THRESHOLD:
         if (idx >= 0 && idx < kHitchCount) {
             _cfg.hitch_threshold_ms = kHitchValues[idx];
@@ -896,7 +905,7 @@ static CalvadosControlCenter *g_cc = nil;
 }
 
 - (void)scalePresetAction:(NSButton *)sender {
-    const double presets[] = { 0.34, 0.50, 0.58, 0.67, 0.77, 1.00 };
+    const double presets[] = { 0.50, 0.58, 0.67, 0.77, 0.87, 1.00 };
     NSInteger i = sender.tag - TAG_SCALE_PRESET_BASE;
     if (i >= 0 && i < 6) {
         _cfg.render_scale = presets[i];
@@ -908,7 +917,7 @@ static CalvadosControlCenter *g_cc = nil;
 - (void)presetProfileAction:(NSButton *)sender {
     calvados_settings_apply_preset((int32_t)sender.tag);
     calvados_settings_get(&_cfg);
-    const char *names[] = { "Mac Performance (Max FPS)", "Balanced Ultrawide", "High Quality (Stock)" };
+    const char *names[] = { "Performance (Low Detail)", "Balanced", "Quality (Console)" };
     NSInteger idx = sender.tag;
     [self setStatus:[NSString stringWithFormat:@"Applied preset: %s (live + saved)", (idx >= 0 && idx < 3) ? names[idx] : "Preset"] isError:NO];
     [self scheduleRebuild];
@@ -1110,9 +1119,9 @@ static CalvadosControlCenter *g_cc = nil;
         NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 170));
         [c2 addSubview:make_label(NSMakeRect(14, 10, 400, 18), @"One-Click Real-Time Profiles & Console Tier", 12.5, NSFontWeightSemibold, col_text())];
         [c2 addSubview:make_label(NSMakeRect(14, 30, 610, 16), @"Instantly tunes Render Scale, GI, Shadows, Volumetrics, BVH, Draw Distance, Crowd/Traffic & Motion Blur.", 11.0, NSFontWeightRegular, col_dim())];
-        [c2 addSubview:make_btn(NSMakeRect(14, 56, 195, 30), @"Mac Open-World FPS", self, @selector(presetProfileAction:), 0)];
-        [c2 addSubview:make_btn(NSMakeRect(220, 56, 195, 30), @"Balanced Ultrawide", self, @selector(presetProfileAction:), 1)];
-        [c2 addSubview:make_btn(NSMakeRect(426, 56, 195, 30), @"High Quality (Stock)", self, @selector(presetProfileAction:), 2)];
+        [c2 addSubview:make_btn(NSMakeRect(14, 56, 195, 30), @"Performance (Low Detail)", self, @selector(presetProfileAction:), 0)];
+        [c2 addSubview:make_btn(NSMakeRect(220, 56, 195, 30), @"Balanced", self, @selector(presetProfileAction:), 1)];
+        [c2 addSubview:make_btn(NSMakeRect(426, 56, 195, 30), @"Quality (Console)", self, @selector(presetProfileAction:), 2)];
         [c2 addSubview:make_label(NSMakeRect(14, 92, 610, 16), @"Open-World FPS: Game TAA2 + Low BVH/RT Shadows + 65% Draw + 60% Crowd/Traffic  |  Balanced: 85%  |  Quality: Stock", 10.0, NSFontWeightRegular, col_dim())];
         [self addPopupRow:c2 y:122 title:@"Xbox Console Model" items:@[@"Xbox Series X (Stock 13.5 GB — Default)", @"Xbox Series S (High FPS Lightweight Open-World Profile)"] sel:(_cfg.console_model == 1 ? 1 : 0) tag:TAG_CONSOLE_MODEL live:NO];
         [doc addSubview:c2];
@@ -1202,14 +1211,14 @@ static CalvadosControlCenter *g_cc = nil;
 
     } else if (_activeTab == 2) {
         // ---- TAB 2: UPSCALER & FRAME GENERATION ----
-        y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"Apple MetalFX Temporal Scaler, AMD RCAS/CAS sharpening, and 2x MVFI Frame Generation — all live."];
+        y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"MetalFX upscales to the display. Frame Generation doubles shown frames but holds one back: it only feels better above ~40 real fps."];
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 230));
         CGFloat cy = 12;
         cy = [self addPopupRow:c1 y:cy title:@"Upscaler Backend" items:@[@"Apple MetalFX Temporal Scaler", @"Game Built-in TAA2"] sel:(_cfg.upscaler == 0 ? 1 : 0) tag:TAG_UPSCALER live:YES];
-        cy = [self addSliderRow:c1 y:cy title:@"MetalFX Render Scale (<=3x)" min:0.34 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
+        cy = [self addSliderRow:c1 y:cy title:@"MetalFX Render Scale (<=2x)" min:0.50 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
         [c1 addSubview:make_label(NSMakeRect(14, cy + 4, 120, 18), @"Quick Presets:", 11.5, NSFontWeightRegular, col_dim())];
-        NSArray<NSString *> *pLabels = @[@"34% Ultra", @"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"100% Native"];
+        NSArray<NSString *> *pLabels = @[@"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"87% High", @"100% Native"];
         for (NSInteger i = 0; i < 6; i++) {
             [c1 addSubview:make_btn(NSMakeRect(130 + i * 84, cy, 80, 24), pLabels[i], self, @selector(scalePresetAction:), TAG_SCALE_PRESET_BASE + i)];
         }
@@ -1233,7 +1242,7 @@ static CalvadosControlCenter *g_cc = nil;
         cy = 12;
         cy = [self addPopupRow:c2 y:cy title:@"Sharpening Filter" items:@[@"AMD FidelityFX RCAS (Anti-Ringing)", @"AMD FidelityFX CAS (Contrast Adaptive)"] sel:_cfg.sharpen_mode tag:TAG_SHARPEN_MODE live:YES];
         cy = [self addSliderRow:c2 y:cy title:@"Sharpening Strength" min:0.0 max:1.0 val:_cfg.sharpen_strength fmt:[NSString stringWithFormat:@"%.2f", _cfg.sharpen_strength] tag:TAG_SHARPEN_STRENGTH live:YES];
-        [self addPopupRow:c2 y:cy title:@"Frame Generation" items:@[@"Off (Minimum Input Latency)", @"2x GPU Motion-Vector / MetalFX Frame Gen"] sel:_cfg.frame_gen tag:TAG_FRAME_GEN live:YES];
+        [self addPopupRow:c2 y:cy title:@"Frame Generation" items:@[@"Off (Recommended under 40 real fps)", @"2x Motion-Vector Frame Gen (adds 1 frame of delay)"] sel:_cfg.frame_gen tag:TAG_FRAME_GEN live:YES];
         [doc addSubview:c2];
         y += 142;
 
@@ -1441,7 +1450,7 @@ static CalvadosControlCenter *g_cc = nil;
         [doc addSubview:c1];
         y += 132;
 
-        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 186));
+        NSView *c2 = make_card(NSMakeRect(20, y, docW - 40, 222));
         cy = 12;
         cy = [self addPopupRow:c2 y:cy title:@"Xbox Console Model (CALVADOS_CONSOLE)" items:@[@"Xbox Series X (Stock 13.5 GB — Default)", @"Xbox Series S (High FPS Lightweight Open-World Profile)"] sel:(_cfg.console_model == 1 ? 1 : 0) tag:TAG_CONSOLE_MODEL live:NO];
         cy = [self addToggleRow:c2 y:cy title:@"Feed Game Watchdog (CALVADOS_WATCHDOG=fed — prevents compile timeouts)" on:_cfg.watchdog_fed tag:TAG_WATCHDOG live:NO];
@@ -1450,13 +1459,14 @@ static CalvadosControlCenter *g_cc = nil;
         if (strcasecmp(_cfg.guard_mode, "off") == 0) gIdx = 1;
         else if (strcasecmp(_cfg.guard_mode, "all") == 0) gIdx = 2;
         cy = [self addPopupRow:c2 y:cy title:@"XMem Memory Guard Mode" items:@[@"arena (Recommended on Rosetta)", @"off (Copy Whole)", @"all (Debug Only)"] sel:gIdx tag:TAG_GUARD_MODE live:NO];
+        cy = [self addPopupRow:c2 y:cy title:@"Draw-Call Translation (CPU)" items:@[@"Auto: measured while playing (Recommended)", @"larp-gpu's threads (one per fast core)", @"The game's own threads"] sel:_cfg.list_translation tag:TAG_LIST_TRANSLATION live:NO];
         NSInteger hIdx = 3; // 150 ms default
         for (int i = 0; i < kHitchCount; i++) {
             if (_cfg.hitch_threshold_ms == kHitchValues[i]) { hIdx = i; break; }
         }
         [self addPopupRow:c2 y:cy title:@"Hitch Warning Log Threshold" items:@[@"Off (No Hitch Log Spam)", @"65 ms (Strict 60 FPS)", @"100 ms", @"150 ms (Recommended)", @"250 ms (Major Stutters)", @"500 ms (Freezes Only)"] sel:hIdx tag:TAG_HITCH_THRESHOLD live:YES];
         [doc addSubview:c2];
-        y += 200;
+        y += 236;
 
         NSView *c3 = make_card(NSMakeRect(20, y, docW - 40, 56));
         [c3 addSubview:make_btn(NSMakeRect(14, 14, 190, 28), @"Open settings.ini", self, @selector(openPathAction:), 5)];

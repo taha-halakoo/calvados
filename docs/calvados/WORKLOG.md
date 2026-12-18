@@ -1526,3 +1526,34 @@ Changed:
 
 Tests 21/21, load-only ok. Next: a run with ⌃⌥S pressed in the city; cut what the profile
 shows in the translation.
+
+## 2026-12-19 (01:20), Claude Code (Opus): automatic profiling, translation threads, Control Center
+
+The user: no hotkeys (automatic), work on performance (30+ raw fps without frame gen), the
+upscaler was tried at 0.67 and 1.0 in the last run (its numbers mix both), check and
+upgrade the Control Center, fix what Gemini got wrong. And: why not translate once, like
+pipelines?
+
+- **Automatic CPU profile** (`apps/calvados/src/gpu/overlay.rs` `load_reports` /
+  `profile`): a minute after the first present, when fps stays under 28 for 20 s, 10 s of
+  `/usr/bin/sample` on the process into `~/Games/calvados/profiles/`, at most twice a run, 4
+  minutes apart (`CALVADOS_AUTO_PROFILE=0` turns it off). The ⌃⌥S shortcut is gone.
+- **List translation on macOS** (`crates/larp-gpu/src/list/thin.rs`): `LARP_DEFER_LISTS`
+  defaults to `auto` (larp's live A/B, `list/thin/adapt.rs`, of larp-gpu's threads against
+  the title's own, scored by frame time and evenness, rechecked; was always larp's threads)
+  and the translator threads are one per fast core (`host::fast_cores`: 6 on an M6, was 8
+  at user-interactive QoS on 6 fast cores, crowding the title's own threads). Control
+  Center: System, "Draw-Call Translation (CPU)": Auto / larp-gpu's threads / the game's.
+- **"Translate once and reuse"** (the user's idea): pipelines already are; the list streams
+  carry each frame's own constants, ring-buffer addresses and counts, so a translation can
+  be reused only where a stream repeats word for word. Measured from the next run: the
+  `recording:` line now says how much of the stream repeats from the frame before
+  (`thin::repeats`, every 4th frame). High → a replay cache is the next work; low → no.
+- **Control Center (Gemini's)**: the "34% Ultra" render-scale button and the 0.34 minimum
+  are gone (0.50 minimum everywhere: 870x368 stretched 2.94x on 21:9 was the blur of 12-18);
+  scale buttons 50/58/67/77/87/100. Frame Generation says what it costs ("adds 1 frame of
+  delay"; "only feels better above ~40 real fps"). Presets renamed for what they do:
+  "Performance (Low Detail)", "Balanced", "Quality (Console)" (were "Mac Open-World FPS",
+  "Balanced Ultrawide", "High Quality (Stock)").
+
+Tests 21/21, settings round trip ok, load-only ok. Not run in the game yet.

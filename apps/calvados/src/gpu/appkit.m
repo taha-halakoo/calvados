@@ -9,28 +9,6 @@
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 
-#include <spawn.h>
-extern char **environ;
-// ⌃⌥S: macOS's `sample` profiles this process for 10 s (every thread's stacks, every
-// millisecond) into ~/Games/calvados/profiles/profile-<time>.txt: where the CPU goes
-// in the world, read by the agents. Nothing of the title's is touched.
-static void calvados_profile_start(void) {
-    static double busy_until = 0;
-    double now = [NSDate timeIntervalSinceReferenceDate];
-    if (now < busy_until) return;
-    busy_until = now + 12;
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Games/calvados/profiles"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
-    f.dateFormat = @"yyyyMMdd-HHmmss";
-    NSString *file = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"profile-%@.txt", [f stringFromDate:[NSDate date]]]];
-    char pid[16];
-    snprintf(pid, sizeof pid, "%d", getpid());
-    const char *argv[] = { "/usr/bin/sample", pid, "10", "-mayDie", "-file", file.fileSystemRepresentation, NULL };
-    pid_t child;
-    int r = posix_spawn(&child, "/usr/bin/sample", NULL, NULL, (char *const *)argv, environ);
-    fprintf(stderr, "calvados: CPU profile %s for 10 s: %s\n", r == 0 ? "started" : "could not start", file.fileSystemRepresentation);
-}
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -343,13 +321,11 @@ static void input_monitor(void) {
                 else if (ctrl_opt && e.keyCode == 31) action = 1;  // O
                 else if (ctrl_opt && e.keyCode == 35) action = 2;  // P
                 else if (ctrl_opt && e.keyCode == 46) action = 3;  // M
-                else if (ctrl_opt && e.keyCode == 1) action = 4;   // S: a CPU profile
                 if (action) {
                     if (e.type == NSEventTypeKeyDown && !e.isARepeat) {
                         if (action == 1) calvados_overlay_toggle();
                         else if (action == 2) calvados_overlay_next_corner();
-                        else if (action == 3) calvados_overlay_toggle_compact();
-                        else calvados_profile_start();
+                        else calvados_overlay_toggle_compact();
                     }
                     return nil;
                 }

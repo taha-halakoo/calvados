@@ -32,7 +32,7 @@ pub struct Settings {
 
     // ---- Upscaler & Frame Generation ----
     pub upscaler: u32,            // 1=MetalFX Temporal, 0=Game TAA2 (live)
-    pub render_scale: f64,        // 0.34..=1.0 (live; MetalFX <= 3.0x)
+    pub render_scale: f64,        // 0.50..=1.0 (live; MetalFX <= 2x)
     pub sharpen_strength: f64,    // 0.0..=1.0 (live)
     pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
     pub frame_gen: u32,           // 0=Off, 1=2x MVFI/MetalFX (live)
@@ -103,6 +103,7 @@ pub struct Settings {
     pub convert_check: bool,      // CALVADOS_CONVERT_CHECK (restart)
     pub guard_mode: String,       // "arena" | "off" | "all" (restart)
     pub hitch_threshold_ms: u32,  // 0=Off, else ms threshold for hitch WARN logs (live)
+    pub list_translation: u32,    // 0=Auto (measured), 1=layer threads, 2=title threads (restart)
 }
 
 impl Default for Settings {
@@ -187,6 +188,7 @@ impl Default for Settings {
             convert_check: true,
             guard_mode: "arena".to_owned(),
             hitch_threshold_ms: 150,
+            list_translation: 0,
         }
     }
 }
@@ -251,7 +253,7 @@ impl Settings {
                 "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = if n == 1 { 1 } else { 0 }; },
 
                 "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = if n == 0 { 0 } else { 1 }; },
-                "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.34, 1.0); },
+                "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.50, 1.0); },
                 "sharpen_strength" => if let Ok(f) = val.parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); },
                 "sharpen_mode" => if let Ok(n) = val.parse::<u32>() { s.sharpen_mode = n.min(1); },
                 "frame_gen" => if let Ok(n) = val.parse::<u32>() { s.frame_gen = n.min(1); },
@@ -325,6 +327,13 @@ impl Settings {
                     }
                 }
                 "hitch_threshold_ms" => if let Ok(n) = val.parse::<u32>() { s.hitch_threshold_ms = n.min(5000); },
+                "list_translation" => {
+                    s.list_translation = match val.to_ascii_lowercase().as_str() {
+                        "layer" | "ours" | "1" => 1,
+                        "title" | "game" | "2" => 2,
+                        _ => 0,
+                    };
+                }
                 _ => {}
             }
         }
@@ -423,6 +432,7 @@ watchdog_fed = {}
 convert_check = {}
 guard_mode = {}
 hitch_threshold_ms = {}
+list_translation = {}
 ",
             self.resolution,
             self.display_index,
@@ -496,6 +506,7 @@ hitch_threshold_ms = {}
             b(self.convert_check),
             self.guard_mode,
             self.hitch_threshold_ms,
+            ["auto", "layer", "title"][self.list_translation.min(2) as usize],
         )
     }
 }
@@ -554,7 +565,7 @@ pub fn init_early() {
         if v.trim().eq_ignore_ascii_case("off") {
             s.upscaler = 0;
         } else if let Ok(f) = v.trim().parse::<f64>() {
-            s.render_scale = f.clamp(0.34, 1.0);
+            s.render_scale = f.clamp(0.50, 1.0);
         }
     }
     if let Ok(v) = std::env::var("CALVADOS_MOTION_BLUR") && let Some(b) = parse_bool(&v) { s.game_motion_blur = b; }
@@ -633,6 +644,9 @@ pub fn init_early() {
     if s.guard_mode != "arena" {
         set_env_if_unset("CALVADOS_GUARD", &s.guard_mode);
     }
+    // Who translates the title's list calls (larp-gpu `list/thin.rs`): measured while it
+    // runs (auto), always larp-gpu's threads, or always the title's own.
+    set_env_if_unset("LARP_DEFER_LISTS", ["auto", "1", "0"][s.list_translation.min(2) as usize]);
 
     // Apply pre-entry larp-gpu & host settings immediately.
     push_game_settings(&s);
@@ -890,6 +904,7 @@ mod tests {
             convert_check: false,
             guard_mode: "off".to_owned(),
             hitch_threshold_ms: 250,
+            list_translation: 2,
         };
         let ini = orig.to_ini();
         let parsed = Settings::parse_ini(&ini);

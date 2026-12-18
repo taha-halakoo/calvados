@@ -193,8 +193,10 @@ pub(crate) fn recording_line(frames: f64) {
     }
     let ms = RECORD_NANOS.swap(0, Relaxed) as f64 / 1e6 / frames;
     let calls = RECORD_CALLS.swap(0, Relaxed) as f64 / frames;
+    let repeated = thin::repeats::take().map_or("n/a".to_owned(), |p| format!("{p:.1}%"));
     tracing::info!(
-        "recording: {ms:.2} ms a frame on the title's threads inside the layer's list calls ({calls:.0} calls, {:.2} us each)",
+        "recording: {ms:.2} ms a frame inside the layer's list calls ({calls:.0} calls, {:.2} us each); \
+         stream words repeated word for word from the frame before: {repeated}",
         if calls > 0.0 { ms * 1e3 / calls } else { 0.0 }
     );
 }

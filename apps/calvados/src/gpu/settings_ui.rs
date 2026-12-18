@@ -91,6 +91,7 @@ pub struct CSettings {
     pub convert_check: i32,
     pub guard_mode: [c_char; 16],
     pub hitch_threshold_ms: u32,
+    pub list_translation: u32,
 }
 
 /// Live runtime telemetry displayed in the Control Center.
@@ -221,6 +222,7 @@ fn to_c(s: &Settings) -> CSettings {
         convert_check: i32::from(s.convert_check),
         guard_mode: [0; 16],
         hitch_threshold_ms: s.hitch_threshold_ms,
+        list_translation: s.list_translation,
     };
     write_cstr(&mut out.resolution, &s.resolution);
     write_cstr(&mut out.guard_mode, &s.guard_mode);
@@ -274,7 +276,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.hud_mode = if c.hud_mode == 1 { 1 } else { 0 };
 
         s.upscaler = if c.upscaler == 0 { 0 } else { 1 };
-        s.render_scale = c.render_scale.clamp(0.34, 1.0);
+        s.render_scale = c.render_scale.clamp(0.50, 1.0);
         s.sharpen_strength = c.sharpen_strength.clamp(0.0, 1.0);
         s.sharpen_mode = c.sharpen_mode.min(1);
         s.frame_gen = c.frame_gen.min(1);
@@ -341,6 +343,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
             s.guard_mode = guard;
         }
         s.hitch_threshold_ms = c.hitch_threshold_ms.min(5000);
+        s.list_translation = c.list_translation.min(2);
     });
 }
 

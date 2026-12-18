@@ -17321,3 +17321,25 @@ mod mips_retire_batch_tests {
         assert_eq!(empty_bytes, 0);
     }
 }
+
+/// macOS: the cores above the efficiency level (`hw.perflevel0..N-2`), 0 if unknown.
+#[cfg(target_os = "macos")]
+pub(crate) fn fast_cores() -> usize {
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *const std::ffi::c_void, newlen: usize) -> i32;
+    }
+    let read = |name: &str| -> Option<u32> {
+        let c = std::ffi::CString::new(name).ok()?;
+        let mut v = 0u32;
+        let mut len = std::mem::size_of::<u32>();
+        // SAFETY: sysctl into a u32.
+        let r = unsafe { sysctlbyname(c.as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null(), 0) };
+        (r == 0).then_some(v)
+    };
+    let Some(levels) = read("hw.nperflevels").filter(|&n| n >= 2) else { return 0 };
+    (0..levels - 1).map(|l| read(&format!("hw.perflevel{l}.physicalcpu")).unwrap_or(0) as usize).sum()
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fast_cores() -> usize {
+    0
+}

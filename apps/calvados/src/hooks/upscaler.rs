@@ -22,7 +22,7 @@ pub fn live_camera_aspect_fov() -> Option<(f32, f32)> {
     (a > 0.1 && a.is_finite() && f > 1.0 && f.is_finite()).then_some((a, f))
 }
 
-/// Parses `CALVADOS_RENDER_SCALE` / `LARP_RENDER_SCALE`: preset name or float in `0.34..=1.0`.
+/// Parses `CALVADOS_RENDER_SCALE` / `LARP_RENDER_SCALE`: preset name or float in `0.50..=1.0` (below 0.5 MetalFX stretches over 2x: 870x368 on 21:9 looked broken).
 /// Default on macOS: `0.50` (Performance, e.g. 1720x720 -> 3440x1440 via MetalFX).
 fn render_scale_env() -> f64 {
     let raw = std::env::var("CALVADOS_RENDER_SCALE")
@@ -31,12 +31,12 @@ fn render_scale_env() -> f64 {
     let t = raw.trim().to_ascii_lowercase();
     match t.as_str() {
         "" | "performance" | "perf" => 0.50,
-        "ultra-performance" | "ultra_performance" | "ultraperf" | "up" => 0.34,
+        "ultra-performance" | "ultra_performance" | "ultraperf" | "up" => 0.50,
         "balanced" | "bal" => 0.58,
         "quality" | "qual" => 0.67,
         "ultra-quality" | "ultra_quality" | "uq" => 0.77,
         "native" | "dlaa" => 1.0,
-        _ => t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.34, 1.0)).unwrap_or(0.50),
+        _ => t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.50, 1.0)).unwrap_or(0.50),
     }
 }
 

@@ -73,7 +73,12 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
+        // macOS: `auto` unless asked otherwise. The M6 has 6 fast cores (2 super, 4
+        // performance) and 6 efficiency cores, all running the title under Rosetta: whether
+        // threads of ours or the title's own translate faster is measured while it runs
+        // ([`adapt`]) instead of assumed (always ours, 8 threads, was ~50-100 ms of
+        // translation a frame against the title's ~24 ms of its own work in the 12-19 run).
+        let auto = asked.as_deref() == Some("auto") || (cfg!(target_os = "macos") && asked.is_none());
         // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,
@@ -678,9 +683,11 @@ fn threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     #[cfg(target_os = "macos")]
     {
-        // On Apple Silicon (e.g. 12-core M6), run up to 8 P-core translator threads so
-        // heavy GTA VI scenes (1,100-1,400 draws/frame) drain thin queues without waiting.
-        (cpus * 2 / 3).clamp(4, 8)
+        // Apple Silicon: as many as the fast cores (the performance levels above the last,
+        // the efficiency one): 6 on an M6 (2 super + 4 performance). 8 at user-interactive
+        // QoS took more fast cores than there are from the title's own threads.
+        let fast = crate::host::fast_cores();
+        if fast > 0 { fast.clamp(2, 8) } else { (cpus * 2 / 3).clamp(4, 8) }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1506,7 +1513,51 @@ extern "win64" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
+/// How much of the translated streams repeats word for word from the frame before
+/// (`list::recording_line`): whether keeping translations to replay would pay. A chunk
+/// counts as repeated if a chunk with the same words (a 64-bit hash of them) was translated
+/// in the previous frame. Every 4th frame only, to keep it cheap.
+pub(crate) mod repeats {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SETS: std::sync::LazyLock<Mutex<(u64, HashSet<u64>, HashSet<u64>)>> =
+        std::sync::LazyLock::new(|| Mutex::new((0, HashSet::new(), HashSet::new())));
+    static WORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    pub(crate) fn note(stream: &[u64]) {
+        let frame = crate::frame::current();
+        if frame % 4 != 0 && frame % 4 != 1 {
+            return;
+        }
+        let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ stream.len() as u64;
+        for &w in stream {
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+        }
+        let mut sets = SETS.lock().unwrap_or_else(|e| e.into_inner());
+        if sets.0 != frame {
+            // A new frame: the one before becomes the reference.
+            sets.0 = frame;
+            let now = std::mem::take(&mut sets.2);
+            sets.1 = now;
+        }
+        if frame % 4 == 1 {
+            WORDS[0].fetch_add(stream.len() as u64, Relaxed);
+            if sets.1.contains(&h) {
+                WORDS[1].fetch_add(stream.len() as u64, Relaxed);
+            }
+        }
+        sets.2.insert(h);
+    }
+    /// Repeated words over all words since the last call, in per cent (None if none).
+    pub(crate) fn take() -> Option<f64> {
+        let all = WORDS[0].swap(0, Relaxed);
+        let same = WORDS[1].swap(0, Relaxed);
+        (all > 0).then(|| 100.0 * same as f64 / all as f64)
+    }
+}
+
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    repeats::note(stream);
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {

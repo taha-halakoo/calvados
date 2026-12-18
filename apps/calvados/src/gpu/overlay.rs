@@ -25,12 +25,69 @@ fn load_reports() {
     let (mut cpu, mut gpu) = (0f64, 0f64);
     // SAFETY: buffers of the sizes given.
     unsafe { calvados_load_report(cores.as_mut_ptr(), 64, &mut cpu, &mut gpu) };
+    let started = Instant::now();
+    let mut slow_for = 0u32; // 5 s periods in a row under the profiling threshold
+    let mut taken = 0u32;
+    let mut last_taken: Option<Instant> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
         // SAFETY: as above.
         let n = unsafe { calvados_load_report(cores.as_mut_ptr(), 64, &mut cpu, &mut gpu) }.max(0) as usize;
         let list: Vec<String> = cores[..n].iter().map(|c| format!("{c:.0}")).collect();
-        tracing::info!("machine load: GPU {gpu:.0}% busy, CPU {cpu:.0}% (each core: {})", list.join(" "));
+        let fps = recent_fps();
+        tracing::info!("machine load: GPU {gpu:.0}% busy, CPU {cpu:.0}% (each core: {}); {fps:.1} fps", list.join(" "));
+        // The automatic CPU profile: in the world (a minute after the first present, the
+        // loading screen's steady 60 behind), under 28 fps for 20 s in a row: 10 s of
+        // `/usr/bin/sample` on this process, at most twice a run, 4 minutes apart.
+        slow_for = if fps > 1.0 && fps < 28.0 { slow_for + 1 } else { 0 };
+        let due = taken < 2
+            && slow_for >= 4
+            && started.elapsed().as_secs() >= 60
+            && last_taken.is_none_or(|t| t.elapsed().as_secs() >= 240)
+            && std::env::var("CALVADOS_AUTO_PROFILE").as_deref() != Ok("0");
+        if due {
+            taken += 1;
+            last_taken = Some(Instant::now());
+            slow_for = 0;
+            profile(taken, fps);
+        }
+    }
+}
+
+/// Frames a second over the last 5 s of presents.
+fn recent_fps() -> f64 {
+    let r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&last) = r.last() else { return 0.0 };
+    let n = r.iter().filter(|t| last.duration_since(**t).as_secs_f64() <= 5.0).count();
+    if n < 2 {
+        return 0.0;
+    }
+    let first = r[r.len() - n];
+    (n - 1) as f64 / last.duration_since(first).as_secs_f64().max(1e-3)
+}
+
+/// 10 s of macOS's `sample` on this process into `~/Games/calvados/profiles/`.
+fn profile(number: u32, fps: f64) {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = std::path::Path::new(&home).join("Games/calvados/profiles");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let file = dir.join(format!("profile-{stamp}-{number}.txt"));
+    let child = std::process::Command::new("/usr/bin/sample")
+        .args([std::process::id().to_string().as_str(), "10", "-mayDie", "-file"])
+        .arg(&file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut c) => {
+            tracing::info!(file = %file.display(), fps = format!("{fps:.1}"), "CPU profile taken automatically (10 s, {number} of 2)");
+            // Reaped in the background so it leaves no zombie.
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+        Err(e) => tracing::warn!(%e, "CPU profile: /usr/bin/sample could not start"),
     }
 }
 
