@@ -13,8 +13,33 @@ const HISTORY_LEN: usize = 240;
 /// Present timestamps over the last 10 seconds (always keeping the last 2 so sub-1 FPS works).
 static RECENT: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
+unsafe extern "C" {
+    fn calvados_load_report(per_core: *mut f64, most: i32, cpu_total: *mut f64, gpu_load: *mut f64) -> i32;
+}
+
+/// Every 5 s from the first present: the GPU's and CPU's load in the log, beside larp-gpu's
+/// frame line (which cannot time the GPU when the title never waits for it), so a run shows
+/// which of the two limits the frame.
+fn load_reports() {
+    let mut cores = [0f64; 64];
+    let (mut cpu, mut gpu) = (0f64, 0f64);
+    // SAFETY: buffers of the sizes given.
+    unsafe { calvados_load_report(cores.as_mut_ptr(), 64, &mut cpu, &mut gpu) };
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        // SAFETY: as above.
+        let n = unsafe { calvados_load_report(cores.as_mut_ptr(), 64, &mut cpu, &mut gpu) }.max(0) as usize;
+        let list: Vec<String> = cores[..n].iter().map(|c| format!("{c:.0}")).collect();
+        tracing::info!("machine load: GPU {gpu:.0}% busy, CPU {cpu:.0}% (each core: {})", list.join(" "));
+    }
+}
+
 /// A present of the title's (from larp-gpu's present hook).
 pub fn presented() {
+    static REPORTS: std::sync::Once = std::sync::Once::new();
+    REPORTS.call_once(|| {
+        let _ = std::thread::Builder::new().name("calvados-load".into()).spawn(load_reports);
+    });
     FRAMES.fetch_add(1, Ordering::Relaxed);
     let now = Instant::now();
     let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());

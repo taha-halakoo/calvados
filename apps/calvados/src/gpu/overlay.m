@@ -109,6 +109,39 @@ static void gpu(double *load, double *renderer, double *tiler, double *mem_gb) {
     IOObjectRelease(it);
 }
 
+// The machine's load for the log (`overlay.rs` asks every 5 s, from its own thread):
+// GPU busy %, CPU total % and each core's %, against the last call (own counters, apart
+// from the HUD's). Cores are in macOS's order (on M-series: efficiency, then performance).
+int calvados_load_report(double *per_core, int most, double *cpu_total, double *gpu_load) {
+    static processor_info_array_t was = NULL;
+    static mach_msg_type_number_t was_count = 0;
+    natural_t count = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t info_count = 0;
+    double r, t, m;
+    gpu(gpu_load, &r, &t, &m);
+    *cpu_total = -1;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &info, &info_count) != KERN_SUCCESS) return 0;
+    int n = (int)count < most ? (int)count : most;
+    double busy_all = 0, all_all = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t *now = (uint32_t *)&info[CPU_STATE_MAX * i];
+        uint32_t *pv = was ? (uint32_t *)&was[CPU_STATE_MAX * i] : NULL;
+        double busy = (uint32_t)(now[CPU_STATE_USER] - (pv ? pv[CPU_STATE_USER] : 0))
+                    + (uint32_t)(now[CPU_STATE_SYSTEM] - (pv ? pv[CPU_STATE_SYSTEM] : 0))
+                    + (uint32_t)(now[CPU_STATE_NICE] - (pv ? pv[CPU_STATE_NICE] : 0));
+        double idle = (uint32_t)(now[CPU_STATE_IDLE] - (pv ? pv[CPU_STATE_IDLE] : 0));
+        per_core[i] = busy + idle > 0 ? 100.0 * busy / (busy + idle) : 0;
+        busy_all += busy;
+        all_all += busy + idle;
+    }
+    *cpu_total = all_all > 0 ? 100.0 * busy_all / all_all : 0;
+    if (was) vm_deallocate(mach_task_self(), (vm_address_t)was, was_count * sizeof(integer_t));
+    was = info;
+    was_count = info_count;
+    return n;
+}
+
 // ---- temperatures (IOHID, SoC sensors) ----
 
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;

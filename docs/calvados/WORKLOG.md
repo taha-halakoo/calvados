@@ -1484,3 +1484,45 @@ it: `OpenExistingHeapFromAddress` is unsupported).
   from the next run on.
 - larp-gpu's lib unit tests do not compile on macOS (Windows-only `UnmapViewOfFile` in
   `watch.rs` tests; older than this change). The test script (21/21) passes.
+
+## 2026-12-19 (00:45), Claude Code (Opus): the run of 00:15 read end to end
+
+Settings in that run: High Quality preset (RT live on, every quality default), native
+2560x1080, `upscaler = 0` (the game's own TAA), `render_scale = 1.00`, frame gen 2x at times.
+- **Raw fps 12-15 in the city** (72-80 ms a frame, 1,200-2,200 draws), 20-25 indoors.
+  Lower than 12-16 (13-25) because RT now builds ~90 bottom structures, ~270 updates and
+  ~80 top structures a frame.
+- **The submit path is no longer the limit**: 10.7-18.7 ms a frame in all, "land" 4 ms the
+  largest (384 in flight and the stage timer did their job).
+- **The CPU limit is list translation**: `recording: 48-104 ms a frame inside the layer's
+  list calls (27,000-41,000 calls, ~2 us each)`. The calls are deferred (`list/thin.rs`) to
+  8 translating threads, a count chosen on a 36-thread PC; here they share 12 cores (2
+  super, 4 performance, 6 efficiency) with the title's own threads, all under Rosetta.
+  Which part of a call costs the 2 us needs a profile (below), not a guess.
+- **Memory is not why things load late**: card 11.3 of 17 GB, pressure level 0, nothing
+  dropped or refused. A CPU that is always behind starves the title's streaming.
+- **Blur**: MetalFX never ran (no "DLSS: feature made" line: `upscaler = 0`); the game drew
+  2560x1080 with its TAA, and the window filled the 3440x1440 display, so macOS stretched
+  every frame 1.34x. At 13 fps the game's TAA also smears motion.
+- **Frame generation** on macOS is larp-gpu's own motion-vector interpolation (`fsrfg.rs`
+  `MacBackend::Mvfi`), paced to even steps. To show a frame between two real ones it holds
+  the newest back: at a 13-14 fps base that is ~70 ms more delay, and in-between frames at
+  that base have visible errors. It doubles the counter and feels worse, as any frame
+  generator does under ~40 real fps.
+- GPU time reads 0.0 ms: with submit-ahead the title never waits for the card, so larp-gpu
+  cannot time it.
+
+Changed:
+- `~/Games/calvados/settings.ini` (backup `settings.before-native-2026-12-19.ini`):
+  `resolution = 3440x1440` (the display's own), `upscaler = 1` (MetalFX), `render_scale =
+  0.67` (2305x965 drawn: 2.2 MP shaded, fewer than the 2.76 MP of native 2560x1080, and no
+  stretch at the end), `frame_gen = 0`.
+- **⌃⌥S: a 10 s CPU profile of the running game** (`appkit.m` `calvados_profile_start`,
+  `/usr/bin/sample` on the process) into `~/Games/calvados/profiles/`. Checked on a running
+  calvados: Rosetta frames are named with file and line.
+- **`machine load:` line every 5 s** (`overlay.rs` `load_reports`, `overlay.m`
+  `calvados_load_report`): GPU busy %, CPU total and each core's %, so a run shows which of
+  the two limits the frame.
+
+Tests 21/21, load-only ok. Next: a run with ⌃⌥S pressed in the city; cut what the profile
+shows in the translation.
