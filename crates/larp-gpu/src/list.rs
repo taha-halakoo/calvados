@@ -161,9 +161,42 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    // One call in 8 is timed (a clock read is not free under Rosetta): the title threads'
+    // time translating their lists, in [`recording_line`].
+    let timed = RECORD_TICK.with(|t| {
+        let n = t.get().wrapping_add(1);
+        t.set(n);
+        n & 7 == 0
+    });
+    let began = timed.then(std::time::Instant::now);
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(began) = began {
+        RECORD_NANOS.fetch_add(began.elapsed().as_nanos() as u64 * 8, std::sync::atomic::Ordering::Relaxed);
+    }
+    RECORD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+thread_local! {
+    static RECORD_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+static RECORD_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECORD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The title threads' time a frame inside the layer's command-list calls (draws,
+/// dispatches, state; estimated from one call in 8), over `frames` frames.
+pub(crate) fn recording_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let ms = RECORD_NANOS.swap(0, Relaxed) as f64 / 1e6 / frames;
+    let calls = RECORD_CALLS.swap(0, Relaxed) as f64 / frames;
+    tracing::info!(
+        "recording: {ms:.2} ms a frame on the title's threads inside the layer's list calls ({calls:.0} calls, {:.2} us each)",
+        if calls > 0.0 { ms * 1e3 / calls } else { 0.0 }
+    );
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'

@@ -87,6 +87,77 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The places and stages this thread is in, innermost last, each with when its own
+    /// time last began (time inside a nested place is that place's, not its outer's).
+    static TIMED: RefCell<Vec<(usize, std::time::Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Places counted ([`Place`] as an index).
+const PLACES: usize = Place::FrameWait as usize + 1;
+/// Nanoseconds spent in each place, on any thread, since the last [`line`].
+static NANOS: [std::sync::atomic::AtomicU64; PLACES] = [const { std::sync::atomic::AtomicU64::new(0) }; PLACES];
+/// The places' names in [`line`].
+const NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "write-watch", "steps", "preludes", "flush", "snapshots",
+    "pieces", "textures", "small", "card-before", "execute", "after", "sync", "queue", "join", "most",
+    "land", "release", "present", "signal", "wait", "frame-wait",
+];
+
+/// Ends the innermost timed entry's current stretch at `now`.
+fn bank(stack: &mut [(usize, std::time::Instant)], now: std::time::Instant) {
+    if let Some((place, since)) = stack.last_mut() {
+        NANOS[*place].fetch_add(now.duration_since(*since).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        *since = now;
+    }
+}
+
+fn timed_push(place: Place) {
+    let now = std::time::Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        bank(&mut t, now);
+        t.push((place as usize, now));
+    });
+}
+
+fn timed_pop() {
+    let now = std::time::Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        bank(&mut t, now);
+        t.pop();
+        if let Some((_, since)) = t.last_mut() {
+            *since = now;
+        }
+    });
+}
+
+fn timed_to(place: Place) {
+    let now = std::time::Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        bank(&mut t, now);
+        match t.last_mut() {
+            Some(top) => *top = (place as usize, now),
+            None => t.push((place as usize, now)),
+        }
+    });
+}
+
+/// The submit path's own time a frame, by place (the largest first), over `frames`
+/// frames: where `larp-submit-ahead`'s "running them" goes. Always on (a clock read at
+/// each stage change); logged beside the frame line.
+pub(crate) fn line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let mut all: Vec<(f64, &str)> =
+        NANOS.iter().zip(NAMES).map(|(n, name)| (n.swap(0, Relaxed) as f64 / 1e6 / frames, name)).collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let total: f64 = all.iter().map(|a| a.0).sum();
+    let top: Vec<String> = all.iter().filter(|a| a.0 >= 0.05).map(|(ms, name)| format!("{name} {ms:.2}")).collect();
+    tracing::info!("submit path, ms a frame by stage (all threads, {total:.2} in all): {}", top.join(", "));
 }
 
 fn of(place: Place) -> Zone {
@@ -133,6 +204,7 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    timed_push(place);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -143,6 +215,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    timed_push(Place::Lock);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -153,6 +226,7 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        timed_pop();
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +241,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    timed_to(place);
     if !larp_tracy::ON {
         return;
     }

@@ -477,6 +477,22 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// The efficiency cores (the last performance level macOS reports), 0 if unknown.
+fn efficiency_cores() -> usize {
+    let read = |name: &std::ffi::CStr| -> Option<u32> {
+        let mut v = 0u32;
+        let mut len = size_of::<u32>();
+        // SAFETY: sysctl into a u32.
+        let r = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null_mut(), 0) };
+        (r == 0).then_some(v)
+    };
+    let Some(levels) = read(c"hw.nperflevels").filter(|&n| n >= 2) else {
+        return 0;
+    };
+    let name = std::ffi::CString::new(format!("hw.perflevel{}.physicalcpu", levels - 1)).expect("no NUL");
+    read(&name).unwrap_or(0) as usize
+}
+
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
@@ -523,7 +539,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let ecores = 0; // no E-core binding on macOS: the scheduler places threads
+        // Apple Silicon has no SMT: the 12 threads are 12 cores, of which (on an M6) 6 are
+        // efficiency cores the title barely uses. The workers run at the utility QoS, which
+        // macOS places mostly on those; as many workers as there are of them (was 2 for
+        // "12 threads or fewer", a rule for a 6-core Windows PC with SMT, which left the
+        // decoding of streamed textures and models to 2 translated threads: late pop-in).
+        let ecores = efficiency_cores();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -539,11 +560,15 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // SAFETY: sets the calling thread's QoS class.
+                        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        crate::quiet!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, efficiency_cores = ecores, "dstorage: decoding workers (utility QoS)");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });

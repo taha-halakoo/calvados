@@ -4231,10 +4231,24 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-/// Keep 256 on macOS too: raising `LATE_MOST` to 768 let ~68 submissions (~730 lists, 3.6
-/// frames) pile into D3DMetal's `MTL4CommandQueue` simultaneously and triggered Apple IOGPU
-/// `kIOGPUCommandBufferCallbackErrorHang` within 10s of entering the world.
+/// On macOS 384 (`LARP_LATE_MOST` sets it, 64-1024): GTA VI sends ~208 host lists a frame, so
+/// 256 let barely one frame be in the air and the submitting thread waited for the card
+/// every frame (CPU and GPU taking turns). 768 was followed by a GPU hang within 10 s in one
+/// run (2026-12-15), but a hang came at 256 too (2026-12-16, 12 minutes in), and a GPU-side
+/// fence wait of 15 s does not hang D3DMetal (`calvados --gpu-bench wait 15`): the hang is
+/// a long-running GPU job, not the depth. 384 is ~1.8 frames.
+#[cfg(target_os = "macos")]
+static LATE_MOST_SET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    let n = std::env::var("LARP_LATE_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(384, |n| n.clamp(64, 1024));
+    tracing::info!(lists = n, "host lists in the air at most (LARP_LATE_MOST)");
+    n
+});
+#[cfg(target_os = "macos")]
+macro_rules! late_most { () => { *LATE_MOST_SET } }
+#[cfg(not(target_os = "macos"))]
 const LATE_MOST: usize = 256;
+#[cfg(not(target_os = "macos"))]
+macro_rules! late_most { () => { LATE_MOST } }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -10033,14 +10047,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most!()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most!());
         } else {
             LINE_MOVED.notify_one();
         }
@@ -14486,6 +14500,8 @@ impl Meter {
             let five_sec_frames = (self.intervals.len() as f64).max(frames);
             self.intervals_line();
             crate::submitahead::line(five_sec_frames);
+            crate::submitzones::line(five_sec_frames);
+            crate::list::recording_line(five_sec_frames);
             crate::reflex::line();
             // On macOS without the diagnostics feature: why draws find no host pipeline
             // (a shader that does not translate, or the host refused the pipeline).

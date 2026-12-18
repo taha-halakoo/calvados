@@ -69,6 +69,14 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("--convert-check") => gpu::convert_check::serve(args.get(2).map_or("", String::as_str)),
         Some("--convert-check-test") => std::process::exit(gpu::convert_check::self_test(&args[2..])),
+        Some("--gpu-bench") => {
+            // Where a frame's command lists spend CPU time on D3DMetal, with no title.
+            match args.get(2).map(String::as_str) {
+                Some("wait") => larp_gpu::bench::wait_test(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(15)),
+                _ => larp_gpu::bench::run(),
+            }
+            std::process::exit(0)
+        }
         Some("--gpu-selftest") => {
             // larp-gpu's own pipelines on D3DMetal, with no title.
             larp_gpu::selftest();

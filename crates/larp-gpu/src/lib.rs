@@ -40,6 +40,7 @@ pub mod nvprofile;
 mod pix;
 mod made;
 pub mod meshfallback;
+pub mod bench;
 mod heaps;
 mod sparse;
 pub mod cardmem;

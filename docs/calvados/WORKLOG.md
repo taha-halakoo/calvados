@@ -1421,3 +1421,47 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `draw dropped: no host pipeline` (mesh true/false), said once each.
 - Next: a run at these settings, with screenshots of the same places, decides which of
   these remain.
+
+## 2026-12-18 (later), Claude Code (Opus): where the frame time goes; streaming workers; in-flight cap
+
+Measured, not guessed:
+- **D3DMetal is not the CPU cost.** New `calvados --gpu-bench` (`crates/larp-gpu/src/bench.rs`):
+  GTA VI's shape of work (208 lists, ~1,900 draws, 20 `ExecuteCommandLists`) costs D3DMetal
+  0.25 ms to record, 0.02 ms to close and 0.02 ms to submit on the M6, under Rosetta. One call
+  per list would cost 1.7 ms; 4-8 recording threads change nothing. So the 17-28 ms a frame
+  on `larp-submit-ahead` ("running them" in the 12-16 run) is larp-gpu's own submission
+  work and its waits.
+- **A GPU-side fence wait does not hang D3DMetal**: `calvados --gpu-bench wait 15` waits
+  15 s and the list then runs in 6 ms, no completion error. The GPU hangs
+  (`kIOGPUCommandBufferCallbackErrorHang`, at 768 lists in the air on 12-15 and at 256 on
+  12-16, 12 min in) are a GPU job running too long: most likely a shader that spins on
+  other thread groups (forward progress is not guaranteed on Apple GPUs). The discarded
+  "innocent victim" buffers after a hang lose their work (uploads, detiles): corruption can
+  persist after one. Not found yet: needs the hang's flight identified.
+- The 12-16 run in the world: 37-53 ms a frame with 12-24 ms on the GPU; the title waited
+  13-22 ms at present for `larp-submit-ahead`. The title's own CPU is ~24 ms.
+
+Changed:
+- **Stage timing of the submit path, always on** (`submitzones.rs`): a line
+  `submit path, ms a frame by stage` beside the frame line (lock, plan, sweep, write-watch,
+  steps, snapshots, sends, execute, most = waiting for flights under the cap, present...).
+  And `recording: N ms a frame on the title's threads inside the layer's list calls`
+  (`list::recording_line`, 1 call in 8 timed). The next run shows exactly what to cut.
+- **DirectStorage decoding: 6 workers at utility QoS** (`apps/calvados/src/host/dstorage/mod.rs`).
+  It was 2 workers on any CPU with 12 threads or fewer, a rule for a 6-core PC with SMT. The
+  M6 is 2 super + 4 performance + 6 efficiency cores, so 2 translated threads decoded every
+  streamed texture and model (zlib/BCPack): late pop-in. Now as many workers as efficiency
+  cores, at QoS utility (macOS puts them there, off the title's cores). Logged as
+  `dstorage: decoding workers`.
+- **In-flight cap on macOS 384 lists (was 256), `LARP_LATE_MOST` 64-1024**
+  (`crates/larp-gpu/src/host.rs`). 256 is ~1.2 frames of GTA VI: the submit thread waited
+  for the card each frame. 384 is ~1.8 frames. Logged at start.
+
+Checks: `scripts/calvados-tests.sh` 21/21, `--gpu-selftest` all made/ok, `CALVADOS_LOAD_ONLY=1`
+installs every hook. Not run in the game yet.
+
+Open: the GPU hang (identify the flight: log flights that take over 2 s to land, with their
+pipelines); skin speckles and the blocky halo, to be judged at the new 67% / RT-on settings;
+the memory model (on a 32 GB unified Mac the title's 24 GiB pool and the card copies share
+one RAM; D3DMetal has no host-pointer heaps, so buffers cannot alias title memory through
+it: `OpenExistingHeapFromAddress` is unsupported).
