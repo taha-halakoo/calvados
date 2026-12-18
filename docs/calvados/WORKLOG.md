@@ -1465,3 +1465,22 @@ pipelines); skin speckles and the blocky halo, to be judged at the new 67% / RT-
 the memory model (on a 32 GB unified Mac the title's 24 GiB pool and the card copies share
 one RAM; D3DMetal has no host-pointer heaps, so buffers cannot alias title memory through
 it: `OpenExistingHeapFromAddress` is unsupported).
+
+## 2026-12-19, Claude Code (Opus): in-world pipeline stops
+
+- User: the game stops mid-world to compile pipelines; wants all of them done at startup.
+- The 12-16 run: startup already made **every** listed pipeline (110,229; 98,547 from
+  earlier runs' list). In the world, 7 stops of 50-200 ms (plus pso waits to 458 ms), every
+  one `graphics_no_depth` with a render target. The cause: `LARP_PRELOAD_NO_DEPTH=auto`
+  kept only ~23k pipelines loaded after making them (to save RAM), so those were made again
+  from the driver cache at their first draw.
+- **macOS default is now `all`** (`crates/larp-gpu/src/pipeline/make.rs`): every
+  no-depth variant stays loaded. Costs RAM (~1.5 GB by larp's own estimate), not startup
+  time; still stops keeping more under 4 GiB free RAM.
+- What cannot be done at startup: pipelines the game has **never** created in any earlier
+  run. The title only describes a pipeline when it creates it, so a new area's first ones
+  are made then (draws wait, or are left out for a frame or two: `draws dropped without a
+  host pipeline ... being made`). Each run adds them to the list, so they come at startup
+  from the next run on.
+- larp-gpu's lib unit tests do not compile on macOS (Windows-only `UnmapViewOfFile` in
+  `watch.rs` tests; older than this change). The test script (21/21) passes.

@@ -177,6 +177,10 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_SHADER_SAVE=<dir>` | Save every shader as the title gave it and as translated |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=<n>` | Pipeline workers while in the world (Calvados sets all cores unless set; larp's default is cores / 6) |
 | `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); `all` on macOS by default, with `LARP_MESH_BATCH=1` batching consecutive draws into one compute encoder + one scoped buffer barrier + one render pass |
+| `LARP_LATE_MOST=<n>` | Host lists in the air before the submitting thread waits (macOS default 384, 64-1024; GTA VI sends ~208 a frame) |
+| `LARP_PRELOAD_NO_DEPTH=all\|auto\|drawn\|off` | Which pipelines stay loaded after startup (macOS default `all`: no in-world reloads, ~1.5 GB more RAM, stops under 4 GiB free) |
+| `LARP_DSTORAGE_WORKERS=<n>` | DirectStorage decoding threads (macOS default: one per efficiency core, utility QoS) |
+| `calvados --gpu-bench [wait <s>]` | D3DMetal CPU cost of a GTA VI-shaped frame (record/close/submit/GPU); `wait` tests whether a long GPU fence wait hangs |
 | `CALVADOS_RT=off` | Forwarded to `LARP_RT=off`: traces rays against an empty TLAS (optional FPS/diagnostic toggle; hardware RT stays on by default) |
 | `LARP_RT_THROTTLE=1\|2\|3\|4` | Live RT dynamic BLAS/TLAS update rate (`1` = every frame, `2` = half rate, `3` = third, `4` = quarter; also live in Control Center Tab 3) |
 | `LARP_SUBMIT_AHEAD=0\|1` | Offload queue submissions onto `larp-submit-ahead` thread to overlap Rosetta CPU recording with D3DMetal GPU execution (default `1` on macOS; also in Control Center Tab 3) |

@@ -67,7 +67,14 @@ enum PreloadNoDepthMode {
 }
 
 fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
+    // macOS: `All`. Every pipeline is made at startup anyway (110,229 in the run of
+    // 2026-12-16); `Auto` then kept ~23k of them, and the in-world stops of 50-460 ms were
+    // all `graphics_no_depth` pipelines with a render target (lighting, post-FX, decals)
+    // made again from the driver cache at their first draw. `All` keeps those too (RAM, not
+    // startup time), still under the 4 GiB free-RAM floor.
+    let default = if cfg!(target_os = "macos") {
+        PreloadNoDepthMode::All
+    } else if on_wine {
         PreloadNoDepthMode::Drawn
     } else {
         PreloadNoDepthMode::Auto
@@ -2403,8 +2410,13 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
+        let (native, wine) = if cfg!(target_os = "macos") {
+            (PreloadNoDepthMode::All, PreloadNoDepthMode::All)
+        } else {
+            (PreloadNoDepthMode::Auto, PreloadNoDepthMode::Drawn)
+        };
+        assert_eq!(parse_preload_no_depth_mode(None, false), native);
+        assert_eq!(parse_preload_no_depth_mode(None, true), wine);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
         assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
