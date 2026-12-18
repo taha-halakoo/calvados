@@ -73,6 +73,11 @@ fn main() -> Result<()> {
             // Where a frame's command lists spend CPU time on D3DMetal, with no title.
             match args.get(2).map(String::as_str) {
                 Some("timestamps") => larp_gpu::bench::timestamp_test(),
+                Some("splits") => larp_gpu::bench::splits_test(),
+                Some("loop") => {
+                    larp_gpu::bench::set_labels(args.get(4).map(String::as_str) == Some("labels"));
+                    larp_gpu::bench::loop_frames(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10))
+                }
                 Some("wait") => larp_gpu::bench::wait_test(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(15)),
                 _ => larp_gpu::bench::run(),
             }

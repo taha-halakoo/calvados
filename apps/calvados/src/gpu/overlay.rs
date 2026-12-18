@@ -52,6 +52,11 @@ fn load_reports() {
             taken += 1;
             last_taken = Some(Instant::now());
             slow_for = 0;
+            // The first slow stretch: the GPU's own timeline (Metal System Trace); the second:
+            // the CPU's stacks. (One at a time: each costs some of the frame it measures.)
+            if taken == 1 && gpu_trace(fps) {
+                continue;
+            }
             profile(taken, fps);
         }
     }
@@ -67,6 +72,53 @@ fn recent_fps() -> f64 {
     }
     let first = r[r.len() - n];
     (n - 1) as f64 / last.duration_since(first).as_secs_f64().max(1e-3)
+}
+
+/// 3 s of Xcode's Metal System Trace of the whole machine (an attached trace records no GPU
+/// work of a D3DMetal process; `--all-processes` does), its GPU intervals exported to
+/// `~/Games/calvados/profiles/gpu-<time>.xml` and the raw trace (~250 MB) deleted. In a
+/// thread of its own. False if Xcode's `xctrace` is not there.
+fn gpu_trace(fps: f64) -> bool {
+    let dev = std::path::Path::new("/Applications/Xcode.app/Contents/Developer");
+    let xctrace = dev.join("usr/bin/xctrace");
+    if !xctrace.exists() || std::env::var("CALVADOS_AUTO_PROFILE").as_deref() == Ok("cpu") {
+        return false;
+    }
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let dir = std::path::Path::new(&home).join("Games/calvados/profiles");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let trace = dir.join(format!("gpu-{stamp}.trace"));
+    let xml = dir.join(format!("gpu-{stamp}.xml"));
+    tracing::info!(file = %xml.display(), fps = format!("{fps:.1}"), "GPU trace taken automatically (Metal System Trace, 3 s)");
+    std::thread::spawn(move || {
+        let run = |args: &[&std::ffi::OsStr], out: Option<&std::path::Path>| {
+            let mut c = std::process::Command::new(&xctrace);
+            c.args(args).env("DEVELOPER_DIR", dev).stderr(std::process::Stdio::null());
+            match out.and_then(|o| std::fs::File::create(o).ok()) {
+                Some(f) => c.stdout(f),
+                None => c.stdout(std::process::Stdio::null()),
+            };
+            c.status().map(|s| s.success()).unwrap_or(false)
+        };
+        let o = std::ffi::OsStr::new;
+        let recorded = run(
+            &[o("record"), o("--template"), o("Metal System Trace"), o("--all-processes"), o("--time-limit"), o("3s"), o("--output"), trace.as_os_str()],
+            None,
+        );
+        let exported = recorded
+            && run(
+                &[o("export"), o("--input"), trace.as_os_str(), o("--xpath"), o("/trace-toc/run[@number=\"1\"]/data/table[@schema=\"metal-gpu-intervals\"]")],
+                Some(&xml),
+            );
+        let _ = std::fs::remove_dir_all(&trace);
+        if exported {
+            tracing::info!(file = %xml.display(), "GPU trace: intervals exported");
+        } else {
+            tracing::warn!(recorded, "GPU trace: xctrace did not record or export");
+        }
+    });
+    true
 }
 
 /// 10 s of macOS's `sample` on this process into `~/Games/calvados/profiles/`.

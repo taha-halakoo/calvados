@@ -124,6 +124,13 @@ fn record(k: &Kit, l: &Lists, i: usize, draws: usize) {
     unsafe {
         let _ = a.Reset();
         let _ = list.Reset(a, None);
+        if LABELS.load(std::sync::atomic::Ordering::Relaxed) {
+            let wide: Vec<u16> = format!("bench-list-{}", i % 4).encode_utf16().chain([0]).collect();
+            let _ = list.SetName(windows::core::PCWSTR(wide.as_ptr()));
+            // PIX's plain-string event (metadata 1: UTF-16 / ANSI string).
+            let label = format!("bench-pass-{}\0", i % 4);
+            list.BeginEvent(1, Some(label.as_ptr().cast()), label.len() as u32);
+        }
         list.SetGraphicsRootSignature(&k.root);
         list.SetPipelineState(&k.pso);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
@@ -136,7 +143,16 @@ fn record(k: &Kit, l: &Lists, i: usize, draws: usize) {
             list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
             list.DrawInstanced(3, 1, 0, 0);
         }
+        if LABELS.load(std::sync::atomic::Ordering::Relaxed) {
+            list.EndEvent();
+        }
     }
+}
+
+/// Whether bench lists carry names and events (`loop` with `labels`).
+static LABELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_labels(on: bool) {
+    LABELS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Default, Clone, Copy)]
@@ -373,6 +389,221 @@ pub fn timestamp_test() {
             rb.Unmap(0, None);
             let gpu_ms = if freq > 0 { t1.wrapping_sub(t0) as f64 * 1e3 / freq as f64 } else { -1.0 };
             eprintln!("gpu bench: timestamps: {draws:>5} draws: GPU {gpu_ms:.3} ms by timestamps (t0 {t0}, t1 {t1}, frequency {freq}), {wall:.3} ms wall");
+        }
+    }
+}
+
+/// `calvados --gpu-bench loop <seconds>`: GTA VI-shaped frames (208 lists, ~1,900 draws)
+/// back to back, for attaching a profiler (Metal System Trace) to a known load.
+pub fn loop_frames(seconds: u64) {
+    let k = match kit() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("gpu bench: {e}");
+            return;
+        }
+    };
+    // SAFETY: plain creation.
+    let (q, f): (ID3D12CommandQueue, ID3D12Fence) = unsafe {
+        (
+            k.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("queue"),
+            k.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence"),
+        )
+    };
+    let l = make_lists(&k, 256).expect("lists");
+    let mut v = 0u64;
+    let t = Instant::now();
+    let mut n = 0u64;
+    while t.elapsed().as_secs() < seconds {
+        frame(&k, &l, &q, &f, &mut v, 208, 9, 10, 1);
+        n += 1;
+    }
+    eprintln!("gpu bench: {n} frames in {seconds} s");
+}
+
+/// `calvados --gpu-bench splits`: what a compute dispatch inside a render pass costs on this
+/// GPU through D3DMetal. A G-buffer-like pass (4 RGBA16F targets + D32 depth at 2304x964, as
+/// GTA VI's at 67% of 3440x1440) of 2,000 draws, without and with a small compute dispatch
+/// (and UAV barrier) every N draws, as the mesh fallback's batches do (~108 a frame in the
+/// 2026-12-19 run). Apple GPUs keep a pass's targets on chip: a dispatch ends the pass, its
+/// targets are stored and loaded again.
+pub fn splits_test() {
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+    let Some(host) = crate::host::host() else {
+        eprintln!("gpu bench: no host device");
+        return;
+    };
+    let device = host.device.clone();
+    let (w, h) = (2304u64, 964u32);
+    let vs = crate::host::compile(VS, windows::core::s!("main"), windows::core::s!("vs_5_1")).expect("vs");
+    let ps_src = "cbuffer c : register(b0) { float4 k; };\n\
+        struct O { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float4 d : SV_Target3; };\n\
+        O main(float4 p : SV_Position) { O o; o.a = k; o.b = k.yzwx; o.c = k.zwxy; o.d = float4(p.xy * 0.001, 0, 1); return o; }\n";
+    let ps = crate::host::compile(ps_src, windows::core::s!("main"), windows::core::s!("ps_5_1")).expect("ps");
+    let cs_src = "RWByteAddressBuffer u : register(u0);\n[numthreads(64,1,1)] void main(uint3 t : SV_DispatchThreadID) { u.Store(t.x * 4, t.x); }\n";
+    let cs = crate::host::compile(cs_src, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("cs");
+    // SAFETY: plain creation calls; descriptions outlive them; the GPU waited for after each run.
+    unsafe {
+        let par = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rdesc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: par.as_ptr(), ..Default::default() };
+        let mut blob = None;
+        D3D12SerializeRootSignature(&rdesc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("rs");
+        let blob = blob.expect("rs");
+        let root: ID3D12RootSignature = device
+            .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()))
+            .expect("root");
+        let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 4,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        for i in 0..4 {
+            d.RTVFormats[i] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.BlendState.RenderTarget[i].RenderTargetWriteMask = 0xF;
+        }
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.DepthStencilState.DepthEnable = true.into();
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&d).expect("pso");
+        let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+        let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+            ..Default::default()
+        };
+        let cpso: ID3D12PipelineState = device.CreateComputePipelineState(&cdesc).expect("cpso");
+        let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
+        let rtv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 4, ..Default::default() })
+            .expect("rtv heap");
+        let dsv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() })
+            .expect("dsv heap");
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let tex = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
+                .expect("texture");
+            r.expect("texture")
+        };
+        let mut rtvs = Vec::new();
+        let mut targets = Vec::new();
+        for i in 0..4 {
+            let t = tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let mut hnd = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            hnd.ptr += i * step;
+            device.CreateRenderTargetView(&t, None, hnd);
+            rtvs.push(hnd);
+            targets.push(t);
+        }
+        let depth = tex(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let dsv = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+        device.CreateDepthStencilView(&depth, None, dsv);
+        let ubuf = {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1 << 20,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r)
+                .expect("uav");
+            r.expect("uav")
+        };
+        let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("queue");
+        let f: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).expect("list");
+        let _ = list.Close();
+        let mut v = 0u64;
+        eprintln!("gpu bench: render pass splits (4x RGBA16F + D32 at {w}x{h}, 2,000 draws; ms on the GPU, median of 7)");
+        for every in [0usize, 200, 100, 50, 20, 10] {
+            let mut times = Vec::new();
+            for rep in 0..9 {
+                let _ = a.Reset();
+                let _ = list.Reset(&a, None);
+                list.SetGraphicsRootSignature(&root);
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRootUnorderedAccessView(1, ubuf.GetGPUVirtualAddress());
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }]);
+                list.OMSetRenderTargets(4, Some(rtvs.as_ptr()), false, Some(&dsv));
+                list.SetPipelineState(&pso);
+                let mut splits = 0;
+                for dr in 0..2000usize {
+                    if every > 0 && dr > 0 && dr % every == 0 {
+                        list.SetPipelineState(&cpso);
+                        list.Dispatch(4, 1, 1);
+                        let b = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(Some(ubuf.clone())) }) },
+                            ..Default::default()
+                        };
+                        list.ResourceBarrier(&[b]);
+                        list.SetPipelineState(&pso);
+                        splits += 1;
+                    }
+                    let fx = (dr % 50) as f32 / 50.0;
+                    let fy = (dr / 50) as f32 / 40.0;
+                    let c = [fx.to_bits(), fy.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()];
+                    list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
+                let _ = list.Close();
+                v += 1;
+                let t = Instant::now();
+                q.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+                let _ = q.Signal(&f, v);
+                while f.GetCompletedValue() < v {
+                    std::thread::yield_now();
+                }
+                if rep >= 2 {
+                    times.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                if rep == 8 {
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    eprintln!("  a compute dispatch every {:>4} draws ({splits:>3} splits): {:7.2} ms", if every == 0 { "none".to_owned() } else { every.to_string() }, times[times.len() / 2]);
+                }
+            }
         }
     }
 }

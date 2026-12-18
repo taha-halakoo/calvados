@@ -190,7 +190,7 @@ impl Default for Settings {
             guard_mode: "arena".to_owned(),
             hitch_threshold_ms: 150,
             list_translation: 0,
-            auto_tune_fps: 30,
+            auto_tune_fps: 0,
         }
     }
 }

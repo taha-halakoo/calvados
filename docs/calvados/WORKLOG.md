@@ -1596,3 +1596,30 @@ Changed:
   Larp's own GPU overheads (mesh fallback's compute-then-draw, post-processing at the
   3440x1440 output after MetalFX) are not cut blind; the auto-tuner measures what the
   game's settings buy instead.
+
+## 2026-12-19 (02:40), Claude Code (Opus): no settings lowered; GPU measured
+
+- The user rejects lowering settings: the goal is console quality, playable. **The
+  auto-tuner is off by default** (`auto_tune_fps = 0`; it stays as an opt-in in the Control
+  Center).
+- **Xcode is installed** (`/Applications/Xcode.app`, 27.2); `xcode-select` points at the
+  Command Line Tools, which is why `xcrun xctrace` failed (my earlier "not installed" was
+  wrong). `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` runs Metal System Trace.
+  - An *attached* trace records no GPU work of a D3DMetal process; `--all-processes` does.
+  - D3DMetal does not pass D3D12 list names (`SetName`) or events (`BeginEvent`) to Metal:
+    intervals are "GPU Execution" by channel (vertex, fragment, compute) only.
+  - The default template records no GPU counters.
+- **Automatic in-world GPU trace** (`overlay.rs` `gpu_trace`): the first slow stretch in the
+  world takes 3 s of Metal System Trace of the whole machine, exports the GPU intervals to
+  `~/Games/calvados/profiles/gpu-<time>.xml` and deletes the raw trace (~250 MB for 4 s);
+  the second slow stretch takes the CPU profile.
+- **Render-pass splits measured, theory dropped**: `calvados --gpu-bench splits` (4 RGBA16F
+  + D32 at 2304x964, 2,000 draws): 0 splits 1.0 ms, 99 splits 3.0 ms, 199 splits 5.7 ms on
+  the GPU: ~25 us a split. The ~108 mesh-fallback batches a frame cost ~2.5 ms of the ~100 ms
+  GPU frame, so restructuring the batches would not pay. Where the GPU time goes needs the
+  in-game trace.
+- **The disk was full** (635 MB free of 228 GB; 3 GB after removing my traces and the 2.5 GB
+  debug build cache). macOS cannot grow swap with the title at 24 GB on 32 GB of RAM:
+  memory pressure, slower streaming. Larger items: Antigravity's build folder 5.9 GB,
+  `~/Games/calvados` 5.4 GB, Xcode DerivedData 4.2 GB, `~/Library/Caches` 7.1 GB.
+- New: `calvados --gpu-bench loop <s> [labels]` (a steady load for profilers).
