@@ -74,10 +74,15 @@ fn recent_fps() -> f64 {
     (n - 1) as f64 / last.duration_since(first).as_secs_f64().max(1e-3)
 }
 
-/// 3 s of Xcode's Metal System Trace of the whole machine (an attached trace records no GPU
-/// work of a D3DMetal process; `--all-processes` does), its GPU intervals exported to
-/// `~/Games/calvados/profiles/gpu-<time>.xml` and the raw trace (~250 MB) deleted. In a
-/// thread of its own. False if Xcode's `xctrace` is not there.
+/// GPU traces with Xcode's Metal System Trace of the whole machine (an attached trace records
+/// no GPU work of a D3DMetal process; `--all-processes` does), in a thread of its own:
+/// `gpu-<time>-a.xml`, 3 s as the game runs; then, if live ray tracing is on, it is turned off
+/// for a moment and `gpu-<time>-b.xml` is 3 s without it (restored right after): the A/B shows
+/// what ray tracing costs on the GPU, which D3DMetal's unnamed intervals cannot say alone.
+/// Only the GPU intervals are exported (~50 MB each); the raw traces (~200 MB) are deleted.
+/// xctrace runs natively (`arch -arm64`): started from this Rosetta process it would start as
+/// x86_64, where it records nothing (the 2026-12-19 run). Its messages go to `gpu-<time>.log`.
+/// False if Xcode's `xctrace` is not there.
 fn gpu_trace(fps: f64) -> bool {
     let dev = std::path::Path::new("/Applications/Xcode.app/Contents/Developer");
     let xctrace = dev.join("usr/bin/xctrace");
@@ -88,34 +93,55 @@ fn gpu_trace(fps: f64) -> bool {
     let dir = std::path::Path::new(&home).join("Games/calvados/profiles");
     let _ = std::fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let trace = dir.join(format!("gpu-{stamp}.trace"));
-    let xml = dir.join(format!("gpu-{stamp}.xml"));
-    tracing::info!(file = %xml.display(), fps = format!("{fps:.1}"), "GPU trace taken automatically (Metal System Trace, 3 s)");
+    let log = dir.join(format!("gpu-{stamp}.log"));
+    tracing::info!(fps = format!("{fps:.1}"), "GPU trace taken automatically (Metal System Trace, 3 s, then 3 s with live ray tracing off)");
     std::thread::spawn(move || {
-        let run = |args: &[&std::ffi::OsStr], out: Option<&std::path::Path>| {
-            let mut c = std::process::Command::new(&xctrace);
-            c.args(args).env("DEVELOPER_DIR", dev).stderr(std::process::Stdio::null());
+        let run = |args: &[&std::ffi::OsStr], out: Option<&std::path::Path>| -> bool {
+            let mut c = std::process::Command::new("/usr/bin/arch");
+            c.arg("-arm64").arg(&xctrace).args(args).env("DEVELOPER_DIR", dev);
+            let err = std::fs::OpenOptions::new().create(true).append(true).open(&log);
+            match err {
+                Ok(f) => c.stderr(f),
+                Err(_) => c.stderr(std::process::Stdio::null()),
+            };
             match out.and_then(|o| std::fs::File::create(o).ok()) {
                 Some(f) => c.stdout(f),
                 None => c.stdout(std::process::Stdio::null()),
             };
             c.status().map(|s| s.success()).unwrap_or(false)
         };
-        let o = std::ffi::OsStr::new;
-        let recorded = run(
-            &[o("record"), o("--template"), o("Metal System Trace"), o("--all-processes"), o("--time-limit"), o("3s"), o("--output"), trace.as_os_str()],
-            None,
-        );
-        let exported = recorded
-            && run(
-                &[o("export"), o("--input"), trace.as_os_str(), o("--xpath"), o("/trace-toc/run[@number=\"1\"]/data/table[@schema=\"metal-gpu-intervals\"]")],
-                Some(&xml),
+        let take = |which: &str| -> bool {
+            let o = std::ffi::OsStr::new;
+            let trace = dir.join(format!("gpu-{stamp}-{which}.trace"));
+            let xml = dir.join(format!("gpu-{stamp}-{which}.xml"));
+            let recorded = run(
+                &[o("record"), o("--template"), o("Metal System Trace"), o("--all-processes"), o("--time-limit"), o("3s"), o("--output"), trace.as_os_str()],
+                None,
             );
-        let _ = std::fs::remove_dir_all(&trace);
-        if exported {
-            tracing::info!(file = %xml.display(), "GPU trace: intervals exported");
-        } else {
-            tracing::warn!(recorded, "GPU trace: xctrace did not record or export");
+            let exported = recorded
+                && run(
+                    &[o("export"), o("--input"), trace.as_os_str(), o("--xpath"), o("/trace-toc/run[@number=\"1\"]/data/table[@schema=\"metal-gpu-intervals\"]")],
+                    Some(&xml),
+                );
+            let _ = std::fs::remove_dir_all(&trace);
+            if exported {
+                tracing::info!(file = %xml.display(), "GPU trace {which}: intervals exported");
+            } else {
+                tracing::warn!(recorded, log = %log.display(), "GPU trace {which}: xctrace did not record or export");
+            }
+            exported
+        };
+        if !take("a") {
+            return;
+        }
+        let rt_was = crate::settings::snapshot().rt_live_trace;
+        if rt_was {
+            tracing::info!("GPU trace b: live ray tracing off for ~6 s (restored after)");
+            crate::settings::update_and_apply(|s| s.rt_live_trace = false);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            take("b");
+            crate::settings::update_and_apply(|s| s.rt_live_trace = true);
+            tracing::info!("GPU trace b: live ray tracing restored");
         }
     });
     true

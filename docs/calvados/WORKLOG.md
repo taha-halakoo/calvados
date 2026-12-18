@@ -1623,3 +1623,22 @@ Changed:
   memory pressure, slower streaming. Larger items: Antigravity's build folder 5.9 GB,
   `~/Games/calvados` 5.4 GB, Xcode DerivedData 4.2 GB, `~/Library/Caches` 7.1 GB.
 - New: `calvados --gpu-bench loop <s> [labels]` (a steady load for profilers).
+
+## 2026-12-19 (03:30), Claude Code (Opus): the first GPU trace of the game
+
+Run of 01:51 (console quality, 3440x1440, MetalFX 67%, RT on, ~10-15 fps). The automatic
+GPU trace failed ("xctrace did not record"): started from calvados (an x86_64 process under
+Rosetta) xctrace starts as x86_64 and exits 2 with an empty trace; with `arch -arm64` it
+records (checked both ways from an x86_64 shell with the bench running). Fixed in
+`overlay.rs` `gpu_trace` (its messages now go to `profiles/gpu-<time>.log`).
+
+A trace taken by hand while the game ran (3 s, `profiles/gpu-1797634500-manual-a.xml`,
+`scripts/gpu-intervals.py` reads it):
+- calvados' GPU busy 82% of the span; summed by channel: **compute 2,879 ms, fragment
+  657 ms, vertex 242 ms**: the GPU's time is compute work, not drawing.
+- One frame (100.5 ms): compute 77 ms in 393 intervals (**one of 22.35 ms**, eight of 1-5 ms,
+  90 of 0.1-1 ms, 294 under 0.1 ms summing with the 90 to 37.6 ms), fragment 16 ms, vertex 5 ms.
+- **A 20-23 ms compute interval every frame**, the largest single item. D3DMetal passes no
+  names, so which pass it is cannot be read from the trace. Next run: the automatic trace
+  takes A (as played) and B (live ray tracing off ~6 s, restored), so the A/B shows what
+  ray tracing costs and whether the 22 ms interval is it.
