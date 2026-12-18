@@ -1386,3 +1386,38 @@ Took over from Antigravity's in-game handoff (161c313). Not yet run in the game:
   - `scripts/calvados-check-imports.sh`: OK.
   - `scripts/calvados-tests.sh` & `CALVADOS_TRACE=1 scripts/calvados-tests.sh`: 21/21 passed each.
 - Open: Live user run to confirm zero Metal 4 GPU hangs, clean boat buoyancy (no water trench / `Engine destroyed`), and clean `level=0` Vice City world loading.
+
+## 2026-12-18, Claude Code (Opus): why the whole picture looks bad (settings, not one bug)
+
+- User: in the world and playing, but "literally everything" (textures, walls, ground,
+  characters, loading, upscaling) looks bad. Read the last run (`last-run.log`, 2026-12-16
+  00:23-00:40, binary 00:14 from Antigravity's clone) and the screenshots.
+- **Main cause: the settings profile.** `~/Games/calvados/settings.ini` was
+  "Mac Open-World FPS" (preset 0) plus two manual changes:
+  - `render_scale = 0.34` (the "34% Ultra" quick button): the log has
+    `DLSS: feature made render=870x368 output=2560x1080 perf_quality=3`. The game drew
+    0.32 MP and MetalFX stretched it 2.94x per axis. Every texture, wall, face and edge
+    blurs, and low-resolution effects (1/8 res = 109x46) show as ~23 px blocks: the
+    stair-stepped white halo around characters in the 2026-12-15 21:11 screenshot.
+  - `rt_live_trace = 0`: rays are traced against an empty TLAS. GTA VI lights the world
+    with RT GI/reflections/shadows, so with no geometry for rays to hit, interiors glow
+    and light leaks around characters.
+  - Preset 0's cuts: draw scale 0.55 (low LODs, late pop-in: "loading looks wrong"),
+    decals 0, hair 0, particles 0, BVH 0, RT shadows 0, grass shadows 0, tree tessellation
+    off, crowds/traffic 0.5.
+- **Done:** backed up the file to `~/Games/calvados/settings.before-quality-2026-12-18.ini`
+  and set it to preset 2 (High Quality, console values): render scale 0.67 (1715x723 →
+  2560x1080), RT live trace on, every `game_*` quality -1 (title default = Series X),
+  draw/crowd/traffic 1.0, sharpen 0.25. Kept the user's frame generation (2x),
+  fullscreen, motion blur and 3 drawables. Expect a lower raw FPS than with preset 0.
+- **Still open (real bugs, check them at these settings):**
+  - GPU hang in that run at 00:35 (`kIOGPUCommandBufferCallbackErrorHang`, then 4
+    "innocent victim" discards), 12 minutes in, with a binary built 00:14. Antigravity's
+    26ccca1 (LATE_MOST 768 → 256, committed 00:15) may or may not have been in it.
+    Confirm whether the hang returns.
+  - Speckled dots on skin (hands/arms in the 21:11 screenshot): look again with RT on.
+  - Whether the blocky halo is only the 34% scale, or also a missing depth-aware upsample
+    in a low-res pass: look again at 67%.
+  - `draw dropped: no host pipeline` (mesh true/false), said once each.
+- Next: a run at these settings, with screenshots of the same places, decides which of
+  these remain.

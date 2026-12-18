@@ -10,6 +10,15 @@ Last updated: 2026-12-16 (00:15), by Antigravity (Gemini 4 Neon).
 
 ## Where GTA VI stands
 
+**Now (2026-12-18, Claude Code):** in the world and playable, but it looked bad everywhere
+because `settings.ini` ran the game at **870x368 upscaled 2.94x** (`render_scale = 0.34`)
+with **ray tracing given an empty scene** (`rt_live_trace = 0`), plus preset 0's cuts
+(draw scale 0.55, decals/hair/particles/BVH/RT shadows low). Set to the High Quality
+preset (backup `settings.before-quality-2026-12-18.ini`). Open: the GPU hang seen at
+00:35 on 12-16, skin speckles, whether the blocky halo is only the low scale. See the
+WORKLOG entry of 2026-12-18.
+
+
 **Now (2026-12-16 00:15 — Fixed Metal 4 GPU hang `kIOGPUCommandBufferCallbackErrorHang` by reverting `LATE_MOST` `768 -> 256`, while keeping `copyback.rs` water readback hooks, `52%` VRAM budget `level=0`, and fixed 5s `submitahead` telemetry):**
 - **Live run on `55b695d` (`last-run.log`) confirmed:**
   - `52%` unified VRAM budget worked (`budget_mb = 17,039`, `card_mb = 10,046`, `kept_mb = 511`, `level = 0`, zero streaming pressure warnings).
