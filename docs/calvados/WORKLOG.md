@@ -1787,3 +1787,17 @@ left a 40 KB trace and an empty log: not exported (not looked into yet).
   guesses with the real frame's vectors (artifacts add up), each stage holds a frame back
   (delay adds up), and each generated frame costs GPU time (~6 ms here) on a GPU already
   100% busy, which lowers the real fps further.
+
+## 2026-12-19 (13:45), Claude Code (Opus): run of 13:31 (a start-up crash); FG label no longer loads AMD at hook time
+
+- **Run of 13:31** used the 494ad04 binary (started 4 minutes before f682258 was built) with
+  `upscaler = 0`: no FSR in it. It crashed 15 s in, in "Game Init" (frame 0): a title thread
+  read `[ [title+0x7b97610] + 0x13 ]` with the global still null (`title+0x577d579`, fault
+  0x13; called from `title+0x577d3fa`). An ordering race in the title's start-up: the same
+  binary passed this point in the run of 10:14. First sighting; if it comes again, find what
+  writes `title+0x7b97610` and what the reading thread waits on.
+- Fixed in f682258's frame-generation label: `available_fsr` (macOS) called `ffx::prepare()`,
+  which loads AMD's DLLs; it runs at hook time on AppKit's thread, where `run_dll_inits` would
+  start the title's own DLLs early. It now only names AMD's runtime when `LARP_FSR_PATH` is
+  set. AMD's runtime is loaded only on the title's thread (`fsr::prepare` after its DLLs, or
+  `fsrfg` at the first frame generation).

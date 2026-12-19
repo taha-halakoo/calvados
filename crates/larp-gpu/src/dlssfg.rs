@@ -481,17 +481,11 @@ fn available_fsr() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    // AMD's runtime first, as `fsrfg::Context::make` tries it (`LARP_FSR_PATH`): its versions.
-    let amd: Vec<String> = if crate::ffx::prepare().is_ok() {
-        crate::ffx::versions(crate::ffx::CREATE_FRAMEGENERATION)
-            .into_iter()
-            .map(|(_, name)| format!("AMD FSR {name}"))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let names = if !amd.is_empty() {
-        amd
+    // AMD's runtime first, as `fsrfg::Context::make` tries it (`LARP_FSR_PATH`). Not loaded
+    // here: this runs at hook time, on AppKit's thread, and loading Windows DLLs there would
+    // start the title's own DLLs early (Calvados loads AMD's on the title's thread).
+    let names = if std::env::var_os("LARP_FSR_PATH").is_some() {
+        vec!["AMD FSR 3.1 frame generation (its runtime loaded on the title's thread; else the built-in one)".to_owned()]
     } else if crate::dlss::fg_available() {
         vec!["MetalFX Frame Interpolation".to_owned()]
     } else {
