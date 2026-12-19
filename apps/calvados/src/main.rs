@@ -69,6 +69,26 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("--convert-check") => gpu::convert_check::serve(args.get(2).map_or("", String::as_str)),
         Some("--convert-check-test") => std::process::exit(gpu::convert_check::self_test(&args[2..])),
+        Some("--check-dll") => std::process::exit(modules::check_dll(
+            args.get(2).map_or("", String::as_str),
+            args.get(3).map(String::as_str),
+        )),
+        Some("--fg-test") => {
+            // Frame generation with no title: AMD's runtime when LARP_FSR_PATH names it (loaded
+            // by the PE loader on a thread made a title thread, the game's folder giving the
+            // C++ runtime DLLs it imports), else the built-in interpolation.
+            if let Some(dir) = args.get(2) {
+                modules::set_title_dir(dir);
+            }
+            // No title image: a PEB of its own (the C runtime's start reads it).
+            thread::init_peb(0);
+            // Windows exceptions (SEH, C++ throws) and crash reports, as in a game run.
+            crash::install();
+            larp_gpu::set_vendor_thread_setup(thread::ensure);
+            let line = larp_gpu::fg_selftest([3440, 1440], [2304, 964], 6);
+            println!("fg-test: {line}");
+            std::process::exit(0)
+        }
         Some("--gpu-bench") => {
             // Where a frame's command lists spend CPU time on D3DMetal, with no title.
             match args.get(2).map(String::as_str) {
@@ -160,6 +180,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     crash::install();
+    larp_gpu::set_vendor_thread_setup(thread::ensure);
 
     let entry = exe.entry().context("the title has no entry point")?;
     let callbacks: Vec<usize> =
@@ -200,6 +221,19 @@ fn main() -> Result<()> {
 /// D3DMetal's DXC; empty, the translations are used, and five compute programs that do not
 /// translate have their dispatches dropped) and its caches of translated shaders and compiled pipelines,
 /// kept across runs under `~/Games/calvados/cache`.
+/// The newest `amd-fidelityfx-*/runtime` folder under `vendor` that holds AMD's loader.
+fn amd_runtime(vendor: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(vendor)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("amd-fidelityfx-"))
+        .map(|e| e.path().join("runtime"))
+        .filter(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
 fn gpu_caches() {
     let data = host::drives_root().parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     if std::env::var_os("LARP_SHADER_REPLACE").is_none() {
@@ -229,6 +263,17 @@ fn gpu_caches() {
     {
         // SAFETY: set before any other thread of ours starts.
         unsafe { std::env::set_var("LARP_RT", rt) };
+    }
+    // AMD's FidelityFX DX12 runtime (FSR 3.1 frame generation), where it was put under
+    // ~/Games/calvados/vendor/amd-fidelityfx-<version>/runtime: larp-gpu's frame generation
+    // uses it before its own (LARP_FSR_PATH still decides when set; CALVADOS_AMD_FG=0: not used).
+    if std::env::var_os("LARP_FSR_PATH").is_none()
+        && std::env::var("CALVADOS_AMD_FG").map_or(true, |v| v != "0")
+        && let Some(dir) = amd_runtime(&data.join("vendor"))
+    {
+        eprintln!("calvados: AMD FidelityFX runtime for frame generation: {}", dir.display());
+        // SAFETY: set before any other thread of ours starts.
+        unsafe { std::env::set_var("LARP_FSR_PATH", &dir) };
     }
     larp_gpu::pipeline::use_pipeline_cache(cache.join("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(cache.join("shaders"));

@@ -1707,3 +1707,53 @@ A/B trace worked (xctrace detached from the terminal): `profiles/gpu-1797666040-
   runtime) have paths in larp-gpu (`fsrfg.rs`/`ffx.rs`, `xefg.rs`) that on macOS fall back
   to the simple MVFI shader; loading the vendors' Windows DX12 runtimes through Calvados'
   PE loader is the way. Needs the runtimes downloaded (the user's OK).
+
+## 2026-12-19 (12:50), Claude Code (Opus): AMD FSR 3.1 frame generation runs on the Mac
+
+The user OK'd the AMD FidelityFX SDK download: v2.3.0 prebuilt samples (MIT), 127,451,548
+bytes, zip tested; the three DX12 runtime DLLs are in
+`~/Games/calvados/vendor/amd-fidelityfx-2.3.0/runtime` (loader, frame generation, upscaler).
+**`calvados --fg-test` now runs AMD's FSR 3.1.6 frame generation through D3DMetal**: context
+in ~60 ms (2.4 s with its 18 pipelines new to the convert check), 185 MB of card memory,
+each generated 3440x1440 frame ~6 ms from submit to done (the built-in MVFI shader: ~1.5-2.5 ms,
+much poorer). Not yet run in the game: the next run with `frame_gen = 1` is the test.
+What it took:
+- **Loading by path**: `modules::load_library` takes a path (`\` or `/`), loads it and adds its
+  folder to the folders searched by name (AMD's loader loads its effect DLLs by name).
+  larp-gpu's `LoadLibraryW/ExW` (`gpu/platform.rs`) send a path to the PE loader.
+- **`calvados --check-dll`** lists a DLL's imports still stubs. AMD's needed 34; now 0:
+  `host/vendor.rs` (new): dxgi factories (D3DMetal's), WINMM timer periods, VERSION queries
+  (no resource: fails as Windows does without one), `wcstombs_s`, `getenv_s`,
+  `DuplicateHandle` (a second handle to a sync object), `SignalObjectAndWait`,
+  `SetThreadDescription`, `FormatMessageW`, `DebugBreak`, `GetWindowRect` (the output's size),
+  `IntersectRect`, `floorf/roundf/sqrt/sqrtf`, MSVC `_dsign/_ldsign/_fdsign`, `_dclass/_fdclass/_ldclass`,
+  plus by-name lookups the check cannot see: `ntdll!RtlGetVersion` (10.0.22631) and
+  **`D3D12.dll!D3D12SerializeRootSignature`/`D3D12SerializeVersionedRootSignature`** (D3DMetal's).
+  Without the serializers AMD made no root signature, so no pipeline, then dispatched a null
+  pipeline (SIGSEGV in D3DMetal's `SetPipelineState`, fault address 0x58). `d3d12`, `dxgi`,
+  `version`, `winmm` are now system DLL names (`LoadLibrary`/`GetModuleHandle` give pseudo handles).
+- **Static TLS of late-loaded DLLs** (`thread.rs`): AMD's two effect DLLs have TLS directories;
+  a module registered after threads began now gets a block in every running thread's array
+  (as Windows' loader does), not only threads started later.
+- **Threads**: AMD's code reads the TEB through `gs`. `ffx::set_thread_setup` (larp-gpu) lets
+  Calvados make the calling thread a title thread (`thread::ensure`) before every call into the
+  runtime (`ffx::prepare`, `amd_make`, `amd_generate`, `amd_destroy`).
+- **Default on**: `gpu_caches()` sets `LARP_FSR_PATH` to the newest
+  `~/Games/calvados/vendor/amd-fidelityfx-*/runtime` (`CALVADOS_AMD_FG=0`: not). `fsrfg.rs` on
+  macOS tries AMD first (`MacBackend::Amd`), else MetalFX FI / MVFI as before.
+- Convert check: D3DMetal's refusals of root signatures and pipelines are now logged (first 32);
+  `CALVADOS_PIPELINE_LOG=1` logs every one made.
+- Control Center labels say FSR 3.1, and that AMD advises 60+ real fps for frame generation.
+- **Fixed**: `upscaler = 0` writes `CALVADOS_RENDER_SCALE=off`, which the upscaler hook read as
+  **0.50** (an unknown word fell to the default) and reported "scale 50%". With the title's own
+  upscaler larp did not apply it (TAA2 keeps its own 2/3), but a live switch could take it:
+  `off` now means 1.0 and the report says "the title's own upscaler".
+- Also in this commit (built, tested earlier): the automatic GPU hang trace (`overlay.rs`:
+  2 reports of fps<0.5 with the GPU >=90% busy after 60 s trace the hang once) and
+  `recent_fps()` counting presents up to now (it read 8.4 fps through a hang).
+- Not done: XeSS-FG (Intel's runtime, needs its own download OK); chaining AMD's and Intel's
+  generators is not sound (generated frames have no depth or motion vectors; errors and delay add up).
+- Frame generation costs GPU time: ~6 ms a generated frame here, on a GPU already 100% busy;
+  at ~25-30 real fps it shows ~50-55 with a frame of delay. It does not raise the real fps.
+
+Tests: `scripts/calvados-tests.sh` 21/21; `CALVADOS_LOAD_ONLY=1` start fine.

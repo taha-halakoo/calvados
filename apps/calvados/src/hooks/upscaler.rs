@@ -24,6 +24,11 @@ pub fn live_camera_aspect_fov() -> Option<(f32, f32)> {
 
 /// Parses `CALVADOS_RENDER_SCALE` / `LARP_RENDER_SCALE`: preset name or float in `0.50..=1.0` (below 0.5 MetalFX stretches over 2x: 870x368 on 21:9 looked broken).
 /// Default on macOS: `0.50` (Performance, e.g. 1720x720 -> 3440x1440 via MetalFX).
+/// `CALVADOS_RENDER_SCALE=off` (`upscaler = 0`): the title's own upscaler.
+fn upscaler_off() -> bool {
+    std::env::var("CALVADOS_RENDER_SCALE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 fn render_scale_env() -> f64 {
     let raw = std::env::var("CALVADOS_RENDER_SCALE")
         .or_else(|_| std::env::var("LARP_RENDER_SCALE"))
@@ -36,6 +41,9 @@ fn render_scale_env() -> f64 {
         "quality" | "qual" => 0.67,
         "ultra-quality" | "ultra_quality" | "uq" => 0.77,
         "native" | "dlaa" => 1.0,
+        // `upscaler = 0`: the title's own upscaler (TAA2) at its own scale; larp scales
+        // nothing (this was read as 0.50 before, and reported so).
+        "off" => 1.0,
         _ => t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.50, 1.0)).unwrap_or(0.50),
     }
 }
@@ -176,8 +184,8 @@ pub fn install(hash: &str, exe: &'static crate::modules::Module) -> Result<Optio
     // Avoid initializing D3DMetal GPU device during `CALVADOS_LOAD_ONLY=1`.
     if std::env::var_os("CALVADOS_LOAD_ONLY").is_some() {
         return Ok(Some(format!(
-            "upscaler hooks verified (scale {:.0}%, sharpen {:.2}, FG {}x; skipped GPU init in LOAD_ONLY)",
-            scale * 100.0,
+            "upscaler hooks verified ({}, sharpen {:.2}, FG {}x; skipped GPU init in LOAD_ONLY)",
+            if upscaler_off() { "the title's own upscaler".to_owned() } else { format!("scale {:.0}%", scale * 100.0) },
             sharpen,
             fg_want + 1
         )));

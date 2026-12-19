@@ -220,11 +220,13 @@ pub struct ProviderVersion {
 }
 
 pub type Context = *mut c_void;
-type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
-type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
-type Configure = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
-type Query = unsafe extern "C" fn(*mut Context, *mut Header) -> u32;
-type Dispatch = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
+// Microsoft x64: on Windows the same as C; on macOS the runtime is a Windows DLL run by
+// Calvados' PE loader, which the C (System V) convention would call wrongly.
+type Create = unsafe extern "win64" fn(*mut Context, *mut Header, *const c_void) -> u32;
+type Destroy = unsafe extern "win64" fn(*mut Context, *const c_void) -> u32;
+type Configure = unsafe extern "win64" fn(*mut Context, *const Header) -> u32;
+type Query = unsafe extern "win64" fn(*mut Context, *mut Header) -> u32;
+type Dispatch = unsafe extern "win64" fn(*mut Context, *const Header) -> u32;
 
 /// The runtime's five calls. A context is not thread-safe
 /// (`frame-interpolation-api.md`, "Thread safety"): each is used under a
@@ -318,7 +320,25 @@ pub fn provider(context: &mut Context) -> Option<String> {
 /// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
 /// Ok: the line to print, with the versions offered on this device; Err:
 /// why FSR is not there. Calling again returns the first answer.
+/// What makes the calling thread one Windows code runs on, given by the program larp-gpu is
+/// in (Calvados on macOS: a TEB and TLS blocks, which AMD's runtime reads through `gs`).
+/// Called before each call into the runtime; on Windows nothing is needed.
+static THREAD_SETUP: OnceLock<fn()> = OnceLock::new();
+
+/// Sets [`THREAD_SETUP`] (once).
+pub fn set_thread_setup(f: fn()) {
+    let _ = THREAD_SETUP.set(f);
+}
+
+/// Readies the calling thread for the runtime's code.
+pub(crate) fn ready_thread() {
+    if let Some(f) = THREAD_SETUP.get() {
+        f();
+    }
+}
+
 pub fn prepare() -> Result<String, String> {
+    ready_thread();
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
     ANSWER.get_or_init(load).clone()
 }

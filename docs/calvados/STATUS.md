@@ -3,6 +3,14 @@
 The live state of the port: keep it current (see the rule in [`AGENTS.md`](../../AGENTS.md)).
 Last updated: 2026-12-16 (00:15), by Antigravity (Gemini 4 Neon).
 
+## Frame generation (2026-12-19)
+
+- **AMD FSR 3.1.6 frame generation runs on macOS** through Calvados' PE loader and D3DMetal
+  (`calvados --fg-test`: 18 pipelines, 185 MB, ~6 ms a generated 3440x1440 frame). Used by
+  default with `frame_gen = 1` when `~/Games/calvados/vendor/amd-fidelityfx-*/runtime` holds
+  AMD's DLLs. **Not yet verified in the game** (next run).
+- DLSS frame generation cannot run on Apple GPUs. XeSS-FG: Intel's runtime not downloaded yet.
+
 ## In progress (claim before you start; remove when done)
 
 | Agent | Task | Files / area | Since |

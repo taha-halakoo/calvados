@@ -927,6 +927,20 @@ pub fn hook(device: usize) {
 type Create<D> = extern "win64" fn(*mut c_void, *const D, *const c_void, *mut *mut c_void) -> i32;
 
 /// Whether the pipeline may go to D3DMetal: packed and made by a helper first.
+/// Says a creation D3DMetal itself failed (the first 32): which method, its HRESULT, and the
+/// caller's return address (whose module `trace::where_is` names), so a pipeline a runtime
+/// asked for and did not get is seen, not found later as a null pipeline.
+fn failed(what: &str, hr: i32, extra: String) -> i32 {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static ALL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("CALVADOS_PIPELINE_LOG").is_some());
+    if hr < 0 && COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+        eprintln!("calvados: D3DMetal refused {what}: hr={:#010x}{extra}", hr as u32);
+    } else if hr >= 0 && *ALL {
+        eprintln!("calvados: D3DMetal made {what}{extra}");
+    }
+    hr
+}
+
 fn allowed(kind: u8, packed: Option<(Pack, usize)>) -> bool {
     let Some(g) = guard() else { return true };
     let Some((p, desc)) = packed else {
@@ -954,6 +968,7 @@ extern "win64" fn root_signature(
     let f: extern "win64" fn(*mut c_void, u32, *const u8, usize, *const c_void, *mut *mut c_void) -> i32 =
         unsafe { std::mem::transmute(original(this, SLOT_ROOT_SIGNATURE)) };
     let hr = f(this, node, blob, len, iid, out);
+    failed("a root signature", hr, format!(" ({len} bytes)"));
     if hr >= 0 && !out.is_null() && !blob.is_null() && len > 0 {
         // SAFETY: the root signature just made, and the bytes it was made from.
         let (rs, bytes) = unsafe { (*out as usize, std::slice::from_raw_parts(blob, len)) };
@@ -972,11 +987,11 @@ extern "win64" fn graphics(
     if let Some(d) = unsafe { desc.as_ref() }
         && !allowed(KIND_GRAPHICS, pack_graphics(d))
     {
-        return E_INVALIDARG;
+        return failed("a pipeline (the helper's converter aborted on it)", E_INVALIDARG, String::new());
     }
     // SAFETY: D3DMetal's method of this slot.
     let f: Create<D3D12_GRAPHICS_PIPELINE_STATE_DESC> = unsafe { std::mem::transmute(original(this, SLOT_GRAPHICS)) };
-    f(this, desc, iid, out)
+    failed("a graphics pipeline", f(this, desc, iid, out), String::new())
 }
 
 extern "win64" fn compute(
@@ -989,11 +1004,13 @@ extern "win64" fn compute(
     if let Some(d) = unsafe { desc.as_ref() }
         && !allowed(KIND_COMPUTE, pack_compute(d))
     {
-        return E_INVALIDARG;
+        return failed("a pipeline (the helper's converter aborted on it)", E_INVALIDARG, String::new());
     }
     // SAFETY: D3DMetal's method of this slot.
     let f: Create<D3D12_COMPUTE_PIPELINE_STATE_DESC> = unsafe { std::mem::transmute(original(this, SLOT_COMPUTE)) };
-    f(this, desc, iid, out)
+    // SAFETY: the caller's description, read for the shader's size.
+    let size = unsafe { desc.as_ref() }.map_or(0, |d| d.CS.BytecodeLength);
+    failed("a compute pipeline", f(this, desc, iid, out), format!(" (shader {size} bytes)"))
 }
 
 extern "win64" fn stream(
@@ -1006,11 +1023,11 @@ extern "win64" fn stream(
     if let Some(d) = unsafe { desc.as_ref() }
         && !allowed(KIND_STREAM, pack_stream(d))
     {
-        return E_INVALIDARG;
+        return failed("a pipeline (the helper's converter aborted on it)", E_INVALIDARG, String::new());
     }
     // SAFETY: D3DMetal's method of this slot.
     let f: Create<D3D12_PIPELINE_STATE_STREAM_DESC> = unsafe { std::mem::transmute(original(this, SLOT_STREAM)) };
-    f(this, desc, iid, out)
+    failed("a pipeline stream", f(this, desc, iid, out), String::new())
 }
 
 // ---- the test ----

@@ -1073,3 +1073,20 @@ mod tests {
         CloseHandle(e2);
     }
 }
+
+/// Signals `h` as `SignalObjectAndWait` does: an event set, else a semaphore released by one,
+/// else a mutex released.
+pub(crate) fn signal_any(h: Handle) -> Bool {
+    if SetEvent(h) != FALSE {
+        return TRUE;
+    }
+    if ReleaseSemaphore(h, 1, std::ptr::null_mut()) != FALSE {
+        return TRUE;
+    }
+    ReleaseMutex(h)
+}
+
+/// `WaitForSingleObject` for other host modules.
+pub(crate) fn wait_one_handle(h: Handle, ms: u32) -> u32 {
+    wait_one(h, ms)
+}

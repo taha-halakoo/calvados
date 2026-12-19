@@ -742,7 +742,7 @@ static CalvadosControlCenter *g_cc = nil;
         break;
     case TAG_FRAME_GEN:
         _cfg.frame_gen = (uint32_t)idx;
-        [self commitConfigWithNote:idx == 0 ? @"Frame Gen OFF — minimum latency (live)" : @"Frame Gen 2x MVFI/MetalFX ON (live)"];
+        [self commitConfigWithNote:idx == 0 ? @"Frame Gen OFF — minimum latency (live)" : @"Frame Gen 2x ON: AMD FSR 3.1 when its runtime is installed (live)"];
         break;
     case TAG_GAME_TITLE_SCALE: {
         const int32_t vals[] = { -1, 1, 2, 3, 0 };
@@ -1221,7 +1221,7 @@ static CalvadosControlCenter *g_cc = nil;
 
     } else if (_activeTab == 2) {
         // ---- TAB 2: UPSCALER & FRAME GENERATION ----
-        y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"MetalFX upscales to the display. Frame Generation doubles shown frames but holds one back: it only feels better above ~40 real fps."];
+        y = [self addSectionHeader:doc y:y title:@"Upscaler & Frame Generation" sub:@"Frame Generation is AMD FSR 3.1 (its runtime in ~/Games/calvados/vendor). It doubles shown frames but holds one back: AMD advises 60+ real fps for it to feel smooth."];
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 230));
         CGFloat cy = 12;
@@ -1252,7 +1252,7 @@ static CalvadosControlCenter *g_cc = nil;
         cy = 12;
         cy = [self addPopupRow:c2 y:cy title:@"Sharpening Filter" items:@[@"AMD FidelityFX RCAS (Anti-Ringing)", @"AMD FidelityFX CAS (Contrast Adaptive)"] sel:_cfg.sharpen_mode tag:TAG_SHARPEN_MODE live:YES];
         cy = [self addSliderRow:c2 y:cy title:@"Sharpening Strength" min:0.0 max:1.0 val:_cfg.sharpen_strength fmt:[NSString stringWithFormat:@"%.2f", _cfg.sharpen_strength] tag:TAG_SHARPEN_STRENGTH live:YES];
-        [self addPopupRow:c2 y:cy title:@"Frame Generation" items:@[@"Off (Recommended under 40 real fps)", @"2x Motion-Vector Frame Gen (adds 1 frame of delay)"] sel:_cfg.frame_gen tag:TAG_FRAME_GEN live:YES];
+        [self addPopupRow:c2 y:cy title:@"Frame Generation" items:@[@"Off (Recommended under 40 real fps)", @"2x AMD FSR 3.1 Frame Gen (built-in if not installed; ~1 frame of delay)"] sel:_cfg.frame_gen tag:TAG_FRAME_GEN live:YES];
         [doc addSubview:c2];
         y += 142;
 

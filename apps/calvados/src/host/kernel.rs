@@ -439,6 +439,9 @@ fn is_system_dll(name: &str) -> bool {
             "kernel32" | "kernelbase" | "ntdll" | "ucrtbase" | "advapi32" | "user32" | "ole32" | "combase"
                 | "bcrypt" | "ws2_32" | "winhttp" | "xmem" | "kernelx" | "d3d12_xs" | "xg_xs" | "mfplat"
                 | "mfreadwrite" | "gameinput" | "xapu" | "acphal" | "chad" | "xcrdapi" | "xgameruntime"
+                // Windows' own, for AMD's FidelityFX runtime (`host::vendor`): it looks up
+                // D3D12.dll's serializers by name, and imports the others.
+                | "d3d12" | "dxgi" | "version" | "winmm"
         )
 }
 

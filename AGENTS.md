@@ -184,6 +184,10 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `calvados --gpu-bench splits` / `loop <s>` | Cost of render-pass splits on this GPU; a steady load for profilers |
 | GPU traces | Xcode's `xctrace` with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (xcode-select points at the CLT); record `--all-processes` (attach sees no D3DMetal GPU work) |
 | `calvados --gpu-bench timestamps` | Whether D3DMetal's timestamp queries work (they return 0 on D3DMetal as of 2026-12) |
+| `calvados --check-dll <dll> [title folder]` | Loads a Windows DLL as the title's `LoadLibrary` would (imports bound, no code run) and lists every import still a stub: what a vendor runtime would call into nothing. AMD's FidelityFX 2.3.0 DLLs: 0 stubs |
+| `calvados --fg-test [title folder]` | Frame generation with no title: AMD's FSR 3.1 runtime when `LARP_FSR_PATH` names it (else the built-in one), a context at 3440x1440 from 2304x964 and 6 generated frames; says the provider, its card memory and each frame's time. `LARP_FG_TEST_WAIT_MS` waits between making and the first frame |
+| `CALVADOS_AMD_FG=0` | Do not point larp at AMD's FidelityFX runtime. By default Calvados sets `LARP_FSR_PATH` to the newest `~/Games/calvados/vendor/amd-fidelityfx-*/runtime` holding `amd_fidelityfx_loader_dx12.dll` (FSR 3.1 frame generation with `frame_gen = 1`) |
+| `CALVADOS_PIPELINE_LOG=1` | Logs every root signature and pipeline D3DMetal makes (refusals are always logged, the first 32) |
 | `LARP_PRELOAD_NO_DEPTH=all\|auto\|drawn\|off` | Which pipelines stay loaded after startup (macOS default `all`: no in-world reloads, ~1.5 GB more RAM, stops under 4 GiB free) |
 | `LARP_DSTORAGE_WORKERS=<n>` | DirectStorage decoding threads (macOS default: one per efficiency core, utility QoS) |
 | `calvados --gpu-bench [wait <s>]` | D3DMetal CPU cost of a GTA VI-shaped frame (record/close/submit/GPU); `wait` tests whether a long GPU fence wait hangs |
@@ -196,7 +200,7 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `CALVADOS_LOADING_ART=fill` | Zoom 16:9 loading-screen art to fill non-16:9 monitors (default: pillarboxed fit, no distortion) |
 | `CALVADOS_FOV=<scale>` | Ultrawide camera FOV multiplier (default `1.0`) |
 | `CALVADOS_HUD_SCALE=<scale>` | Ultrawide HUD scale multiplier (default `1.0`) |
-| `CALVADOS_RENDER_SCALE=<0.34..1.0\|ultra\|quality\|balanced\|performance\|off>` | Internal render scale before Apple MetalFX Temporal Scaler upscaling (default `0.50`, even dims & `<= 3.0x` ceiling; `off` disables upscaler) |
+| `CALVADOS_RENDER_SCALE=<0.50..1.0\|quality\|balanced\|performance\|off>` | Internal render scale before larp's upscaler (default `0.50`, even dims & `<= 3.0x` ceiling; `off` = `upscaler = 0`: the title's own upscaler at its own scale, larp scales nothing) |
 | `CALVADOS_SHARPEN=<0.0..1.0>` | AMD RCAS sharpening strength after MetalFX upscaling (default `0.35`) |
 | `CALVADOS_FRAME_GEN=0\|1\|off` | 2x frame generation via D3DMetal MetalFX Frame Interpolator or GPU Motion-Vector Frame Gen (default `0` for minimum input latency; set `1` to enable 2x FG) |
 | `CALVADOS_MOTION_BLUR=0\|1` | Override GTA VI's native per-object Motion Blur via `frame_settings_mgr_apply` (default `0` off to avoid low-FPS character smearing; live-togglable in Control Center) |

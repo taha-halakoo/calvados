@@ -204,6 +204,10 @@ pub(crate) struct Context {
 
 #[cfg(target_os = "macos")]
 enum MacBackend {
+    /// AMD's runtime (`LARP_FSR_PATH`): its context.
+    Amd {
+        handle: usize,
+    },
     MetalFx {
         handle: usize,
         params: usize,
@@ -230,22 +234,17 @@ unsafe impl Sync for Context {}
 #[cfg(not(target_os = "macos"))]
 impl Drop for Context {
     fn drop(&mut self) {
-        let Some(api) = ffx::api() else { return };
-        // Every list of ours that named the context has run (as for NGX's
-        // feature, `crate::dlssfg`). The SDK's shutdown configures the
-        // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
-        // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
-        if result != OK {
-            tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
-        }
+        amd_destroy(self.handle);
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for Context {
     fn drop(&mut self) {
+        if let MacBackend::Amd { handle } = self.backend {
+            amd_destroy(handle as ffx::Context);
+            return;
+        }
         if let MacBackend::MetalFx { handle, params, .. } = self.backend {
             let Some(ngx) = crate::dlss::ngx() else { return };
             let _held = crate::dlss::lock();
@@ -295,113 +294,142 @@ pub(crate) struct Frame<'a> {
     pub forward: [f32; 3],
 }
 
+/// AMD's FidelityFX frame generation (FSR 3.1's frame interpolation, or FSR 4's where the card
+/// has it), through the runtime `crate::ffx` loads: on Windows the only backend; on macOS the
+/// first, where `LARP_FSR_PATH` names AMD's DX12 runtime (loaded by Calvados' PE loader; the
+/// runtime calls D3DMetal's device by its Microsoft x64 methods).
+/// A context for pictures of `size` and `format`, from inputs of
+/// `render` at most, with creation `flags` ([`flags`]).
+fn amd_make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<(ffx::Context, String, u64), String> {
+    ffx::ready_thread();
+    let api = ffx::api().ok_or("no FidelityFX runtime")?;
+    let mut backend = ffx::backend().ok_or("no host device")?;
+    let mut version =
+        CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+    let mut desc = CreateDesc {
+        header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+        flags,
+        display: size,
+        max_render: render,
+        format: ffx::surface_format(format),
+    };
+    let mut handle: ffx::Context = std::ptr::null_mut();
+    // SAFETY: a chain of descriptions that live until the call returns;
+    // no allocation callbacks.
+    let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    if result != OK || handle.is_null() {
+        return Err(format!("the context could not be made (FidelityFX {result})"));
+    }
+    let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+    let mut usage = MemoryUsage::default();
+    let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+    // SAFETY: a context the runtime made; it writes the usage.
+    let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+    Ok((handle, provider, memory))
+}
+
+/// Records the generation of the frame before `f`'s picture on `list`;
+/// Err: the call that failed and its code.
+fn amd_generate(handle: ffx::Context, next: &AtomicU64, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    ffx::ready_thread();
+    let api = ffx::api().ok_or("no FidelityFX runtime")?;
+    let frame = next.fetch_add(1, Relaxed);
+    let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+    let mut handle = handle;
+    let configure = Configure {
+        header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+        swap_chain: f.swap_chain,
+        present_callback: std::ptr::null(),
+        present_callback_context: std::ptr::null_mut(),
+        generation_callback: std::ptr::null(),
+        generation_callback_context: std::ptr::null_mut(),
+        enabled: true,
+        allow_async: false,
+        hudless: Resource::NONE,
+        flags: NO_SWAP_CHAIN,
+        only_generated: false,
+        rect,
+        frame,
+    };
+    // SAFETY: a context the runtime made and a description that lives
+    // until the call returns.
+    let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+    if result != OK {
+        return Err(format!("configuring returned FidelityFX {result}"));
+    }
+    let prepare = Prepare {
+        header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
+        frame,
+        flags: NO_SWAP_CHAIN,
+        list: list.as_raw(),
+        render: f.render,
+        jitter: f.jitter,
+        vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+        frame_ms: f.frame_ms,
+        reset: f.reset,
+        near: f.planes[0],
+        far: f.planes[1],
+        fov: f.fov,
+        // As AMD's sample: the runtime's own unit.
+        meters: 0.0,
+        depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
+        vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+        position: f.position,
+        up: f.up,
+        right: f.right,
+        forward: f.forward,
+    };
+    // SAFETY: as above; an open list of ours and live textures.
+    let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
+    if result != OK {
+        return Err(format!("the preparation returned FidelityFX {result}"));
+    }
+    let mut outputs = [Resource::NONE; 4];
+    outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+    let (transfer, luminance) = transfer_and_luminance(f.format);
+    let generate = Generate {
+        header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
+        list: list.as_raw(),
+        picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+        outputs,
+        count: 1,
+        reset: f.reset,
+        transfer,
+        luminance,
+        rect,
+        frame,
+    };
+    // SAFETY: as above.
+    let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
+    if result != OK {
+        return Err(format!("the generation returned FidelityFX {result}"));
+    }
+    Ok(())
+}
+
+fn amd_destroy(mut handle: ffx::Context) {
+    ffx::ready_thread();
+    let Some(api) = ffx::api() else { return };
+    // SAFETY: a context the runtime made; every list of ours that named it has run.
+    let result = unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+    if result != OK {
+        tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
-        };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
-        let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
-        let mut usage = MemoryUsage::default();
-        let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
-        // SAFETY: a context the runtime made; it writes the usage.
-        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        let (handle, provider, memory) = amd_make(size, format, render, flags)?;
         Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
-        let frame = self.next.fetch_add(1, Relaxed);
-        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
-        let mut handle = self.handle;
-        let configure = Configure {
-            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-            swap_chain: f.swap_chain,
-            present_callback: std::ptr::null(),
-            present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
-            enabled: true,
-            allow_async: false,
-            hudless: Resource::NONE,
-            flags: NO_SWAP_CHAIN,
-            only_generated: false,
-            rect,
-            frame,
-        };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
-        let result = unsafe { (api.configure)(&mut handle, &configure.header) };
-        if result != OK {
-            return Err(format!("configuring returned FidelityFX {result}"));
-        }
-        let prepare = Prepare {
-            header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
-            frame,
-            flags: NO_SWAP_CHAIN,
-            list: list.as_raw(),
-            render: f.render,
-            jitter: f.jitter,
-            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-            frame_ms: f.frame_ms,
-            reset: f.reset,
-            near: f.planes[0],
-            far: f.planes[1],
-            fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
-            position: f.position,
-            up: f.up,
-            right: f.right,
-            forward: f.forward,
-        };
-        // SAFETY: as above; an open list of ours and live textures.
-        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
-        if result != OK {
-            return Err(format!("the preparation returned FidelityFX {result}"));
-        }
-        let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (transfer, luminance) = transfer_and_luminance(f.format);
-        let generate = Generate {
-            header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
-            list: list.as_raw(),
-            picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
-            outputs,
-            count: 1,
-            reset: f.reset,
-            transfer,
-            luminance,
-            rect,
-            frame,
-        };
-        // SAFETY: as above.
-        let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
-        if result != OK {
-            return Err(format!("the generation returned FidelityFX {result}"));
-        }
-        Ok(())
+        amd_generate(self.handle, &self.next, list, f)
     }
 }
 
@@ -714,9 +742,26 @@ impl Context {
     /// Creates a frame interpolation context on macOS: uses D3DMetal's native
     /// `MTLFXFrameInterpolator` when `FrameGeneration.Available == 1`, otherwise uses our
     /// GPU Motion-Vector + Depth-Dilated Frame Interpolator (`MVFI 2x`) compute pass.
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, _render: [u32; 2], _flags: u32) -> Result<Context, String> {
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        // AMD's runtime first, where `LARP_FSR_PATH` names it (optical flow and the title's
+        // motion vectors and depth: the interpolation AMD ships).
+        if ffx::prepare().is_ok() {
+            match amd_make(size, format, render, flags) {
+                Ok((handle, provider, memory)) => {
+                    tracing::info!(%provider, "FSR frame generation: AMD's runtime");
+                    return Ok(Context {
+                        backend: MacBackend::Amd { handle: handle as usize },
+                        next: AtomicU64::new(0),
+                        provider,
+                        memory,
+                    });
+                }
+                Err(e) => tracing::warn!(%e, "FSR frame generation: AMD's runtime made no context; the built-in interpolation instead"),
+            }
+        }
 
         let host = crate::host::host().ok_or("no host device")?;
         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -831,6 +876,9 @@ impl Context {
 
     /// Records frame interpolation on `list` into `f.output`.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        if let MacBackend::Amd { handle } = &self.backend {
+            return amd_generate(*handle as ffx::Context, &self.next, list, f);
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         match &self.backend {
             MacBackend::MetalFx { handle, params, real_out } => {
@@ -895,6 +943,7 @@ impl Context {
                 }
                 Ok(())
             }
+            MacBackend::Amd { .. } => unreachable!("taken above"),
             MacBackend::Mvfi { prev } => {
                 use windows::Win32::Graphics::Direct3D12::*;
                 let host = crate::host::host().ok_or("no host device")?;
@@ -944,4 +993,103 @@ impl Context {
             }
         }
     }
+}
+
+/// `calvados --fg-test`: frame generation as the title's present runs it, with no title: a
+/// context at `size` from `render` inputs (the runtime `LARP_FSR_PATH` names when set, else the
+/// built-in interpolation), then `frames` generations from plain inputs, each recorded on a list
+/// of ours, run and waited for. Says the provider, the context's memory and each frame's time.
+pub fn selftest(size: [u32; 2], render: [u32; 2], frames: u32) -> String {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let Some(host) = crate::host::host() else { return "no host device".into() };
+    let make = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut r,
+            )
+        }
+        .ok()?;
+        r
+    };
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let (Some(picture), Some(depth), Some(vectors), Some(output)) = (
+        make(size[0], size[1], format, D3D12_RESOURCE_FLAG_NONE, read),
+        make(render[0], render[1], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        make(render[0], render[1], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        make(size[0], size[1], format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ) else {
+        return "textures could not be made".into();
+    };
+    let t = std::time::Instant::now();
+    let ctx = match Context::make(size, format, render, flags(true, false, false, format)) {
+        Ok(c) => c,
+        Err(e) => return format!("no context: {e}"),
+    };
+    let mut out = format!(
+        "context by {} in {:.0} ms, {:.1} MB of card memory;",
+        ctx.provider,
+        t.elapsed().as_secs_f64() * 1e3,
+        ctx.memory as f64 / 1e6
+    );
+    eprintln!("fg-test: {out}");
+    if let Some(ms) = std::env::var("LARP_FG_TEST_WAIT_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    for i in 0..frames {
+        let Ok(list) = host.new_list() else { return out + " no list" };
+        let f = Frame {
+            swap_chain: std::ptr::null_mut(),
+            depth: &depth,
+            vectors: &vectors,
+            picture: &picture,
+            output: &output,
+            size,
+            format,
+            render,
+            jitter: [0.25, -0.25],
+            vectors_scale: [render[0] as f32, render[1] as f32],
+            planes: [1000.0, 0.1],
+            fov: 1.0,
+            aspect: size[0] as f32 / size[1].max(1) as f32,
+            depth_inverted: true,
+            frame_ms: 33.0,
+            reset: i == 0,
+            position: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+        };
+        if let Err(e) = ctx.generate(&list.list, &f) {
+            return out + &format!(" frame {i}: {e}");
+        }
+        list.note_gpu_work();
+        for r in [&picture, &depth, &vectors, &output] {
+            list.keep(r);
+        }
+        list.close();
+        let t = std::time::Instant::now();
+        host.execute(&[&list]);
+        out += &format!(" frame {i} {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    out
 }

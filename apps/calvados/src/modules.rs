@@ -102,14 +102,85 @@ pub fn load_exe(path: &Path) -> Result<&'static Module> {
     Ok(m)
 }
 
-/// Loads a DLL by name from the title's folder (`LoadLibrary`), if it is there.
+/// The title's folder, for tools that load DLLs with no title (`--fg-test`).
+pub fn set_title_dir(dir: &str) {
+    reg().dir = PathBuf::from(dir);
+}
+
+/// Folders besides the title's searched for DLLs by name: those of DLLs loaded by a path
+/// (AMD's FidelityFX loader loads its effect libraries from its own folder).
+static EXTRA_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Loads a DLL (`LoadLibrary`): by name from the title's folder or a folder of a DLL loaded by
+/// path before; or by a path (`\` or `/`, as larp-gpu's runtimes name theirs), whose folder is
+/// then searched too.
 pub fn load_library(name: &str) -> Option<&'static Module> {
+    if name.contains('\\') || name.contains('/') {
+        let path = PathBuf::from(name.replace('\\', "/"));
+        let file = path.file_name()?.to_str()?.to_owned();
+        if let Some(m) = by_name(&file) {
+            return Some(m);
+        }
+        if !path.is_file() {
+            return None;
+        }
+        if let Some(dir) = path.parent() {
+            let mut dirs = EXTRA_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+        return match load(&path) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("calvados: {}: {e:#}", path.display());
+                None
+            }
+        };
+    }
     if let Some(m) = by_name(name) {
         return Some(m);
     }
     let dir = title_dir();
-    let path = find_file(&dir, name)?;
+    let path = find_file(&dir, name).or_else(|| {
+        let dirs = EXTRA_DIRS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        dirs.iter().find_map(|d| find_file(d, name))
+    })?;
     load(&path).ok()
+}
+
+/// `calvados --check-dll <dll> [title folder]`: loads a DLL as the title's `LoadLibrary`
+/// would (its imports bound: the title folder's DLLs, then host functions), runs none of its
+/// code, and prints what each import was bound to: the imports still stubs are what a
+/// runtime would call into nothing.
+pub fn check_dll(dll: &str, title: Option<&str>) -> i32 {
+    if let Some(t) = title {
+        reg().dir = PathBuf::from(t);
+    }
+    let Some(m) = load_library(dll) else {
+        eprintln!("check-dll: {dll} did not load");
+        return 2;
+    };
+    let mut stubs = Vec::new();
+    let mut count = [0usize; 3];
+    for (d, sym, b) in BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        match b {
+            Binding::Host => count[0] += 1,
+            Binding::Shipped => count[1] += 1,
+            Binding::Stub => {
+                count[2] += 1;
+                stubs.push(format!("{d}!{sym}"));
+            }
+        }
+    }
+    println!(
+        "check-dll: {} at {:#x} (with every DLL it pulled in): {} imports bound to host functions, {} to shipped DLLs, {} stubs",
+        m.name, m.m.base, count[0], count[1], count[2]
+    );
+    for s in &stubs {
+        println!("  stub: {s}");
+    }
+    i32::from(!stubs.is_empty())
 }
 
 fn load(path: &Path) -> Result<&'static Module> {

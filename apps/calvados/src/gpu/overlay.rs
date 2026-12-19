@@ -30,6 +30,7 @@ fn load_reports() {
     let mut taken = 0u32;
     let mut last_taken: Option<Instant> = None;
     let mut tuner = super::autotune::Tuner::new();
+    let (mut hung_for, mut hang_traced) = (0u32, false);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
         // SAFETY: as above.
@@ -41,6 +42,14 @@ fn load_reports() {
         // loading screen's steady 60 behind), under 28 fps for 20 s in a row: 10 s of
         // `/usr/bin/sample` on this process, at most twice a run, 4 minutes apart.
         tuner.tick(fps, started.elapsed().as_secs() >= 60);
+        // A GPU hang in the making (2026-12-16 and 12-19: the GPU 100% busy, no frame, larp's
+        // card wait gives up at 30 s): after 10 s of it, one trace of the hang itself, to see
+        // which kind of GPU work never ends.
+        hung_for = if started.elapsed().as_secs() >= 60 && fps < 0.5 && gpu >= 90.0 { hung_for + 1 } else { 0 };
+        if hung_for == 2 && !hang_traced {
+            hang_traced = true;
+            gpu_trace(fps, false, "GPU busy with no frame for 10 s (a hang)");
+        }
         slow_for = if fps > 1.0 && fps < 28.0 { slow_for + 1 } else { 0 };
         let due = taken < 2
             && !tuner.busy()
@@ -54,7 +63,7 @@ fn load_reports() {
             slow_for = 0;
             // The first slow stretch: the GPU's own timeline (Metal System Trace); the second:
             // the CPU's stacks. (One at a time: each costs some of the frame it measures.)
-            if taken == 1 && gpu_trace(fps) {
+            if taken == 1 && gpu_trace(fps, true, "slow in the world") {
                 continue;
             }
             profile(taken, fps);
@@ -64,14 +73,12 @@ fn load_reports() {
 
 /// Frames a second over the last 5 s of presents.
 fn recent_fps() -> f64 {
+    // Over the 5 s up to now, not up to the last present: during a hang no present comes,
+    // and the window must empty (it read the last 8.4 fps through the hang of 2026-12-19).
     let r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&last) = r.last() else { return 0.0 };
-    let n = r.iter().filter(|t| last.duration_since(**t).as_secs_f64() <= 5.0).count();
-    if n < 2 {
-        return 0.0;
-    }
-    let first = r[r.len() - n];
-    (n - 1) as f64 / last.duration_since(first).as_secs_f64().max(1e-3)
+    let now = Instant::now();
+    let n = r.iter().filter(|t| now.duration_since(**t).as_secs_f64() <= 5.0).count();
+    n as f64 / 5.0
 }
 
 /// GPU traces with Xcode's Metal System Trace of the whole machine (an attached trace records
@@ -83,7 +90,7 @@ fn recent_fps() -> f64 {
 /// xctrace runs natively (`arch -arm64`): started from this Rosetta process it would start as
 /// x86_64, where it records nothing (the 2026-12-19 run). Its messages go to `gpu-<time>.log`.
 /// False if Xcode's `xctrace` is not there.
-fn gpu_trace(fps: f64) -> bool {
+fn gpu_trace(fps: f64, ab: bool, why: &str) -> bool {
     let dev = std::path::Path::new("/Applications/Xcode.app/Contents/Developer");
     let xctrace = dev.join("usr/bin/xctrace");
     if !xctrace.exists() || std::env::var("CALVADOS_AUTO_PROFILE").as_deref() == Ok("cpu") {
@@ -94,7 +101,7 @@ fn gpu_trace(fps: f64) -> bool {
     let _ = std::fs::create_dir_all(&dir);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let log = dir.join(format!("gpu-{stamp}.log"));
-    tracing::info!(fps = format!("{fps:.1}"), "GPU trace taken automatically (Metal System Trace, 3 s, then 3 s with live ray tracing off)");
+    tracing::info!(fps = format!("{fps:.1}"), why, ab, "GPU trace taken automatically (Metal System Trace, 3 s; with ab, then 3 s with live ray tracing off)");
     std::thread::spawn(move || {
         let run = |args: &[&std::ffi::OsStr], out: Option<&std::path::Path>| -> bool {
             let mut c = std::process::Command::new("/usr/bin/arch");
@@ -139,7 +146,7 @@ fn gpu_trace(fps: f64) -> bool {
             return;
         }
         let rt_was = crate::settings::snapshot().rt_live_trace;
-        if rt_was {
+        if ab && rt_was {
             tracing::info!("GPU trace b: live ray tracing off for ~6 s (restored after)");
             crate::settings::update_and_apply(|s| s.rt_live_trace = false);
             std::thread::sleep(std::time::Duration::from_secs(3));

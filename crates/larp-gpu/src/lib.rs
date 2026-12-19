@@ -75,6 +75,8 @@ pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
+pub use fsrfg::selftest as fg_selftest;
+pub use ffx::set_thread_setup as set_vendor_thread_setup;
 pub mod capture;
 pub mod console;
 pub mod copyback;

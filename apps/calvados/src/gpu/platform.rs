@@ -502,6 +502,19 @@ fn host_module_handle_w(name: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "win64" fn LoadLibraryW(name: usize) -> usize {
     let m = GetModuleHandleW(name);
+    // A Windows DLL larp-gpu names by its path (AMD's FidelityFX runtime, `LARP_FSR_PATH`):
+    // loaded by Calvados' PE loader, as the title's own DLLs are.
+    if m == 0 && name != 0 {
+        // SAFETY: a NUL-terminated UTF-16 name.
+        let n = unsafe { wstr(name as *const u16) };
+        if n.contains(['\\', '/']) {
+            let h = crate::host::kernel::load_library_by_name(n.clone());
+            if h != 0 {
+                eprintln!("calvados: larp-gpu: {n} loaded by the PE loader");
+                return h;
+            }
+        }
+    }
     if m == 0 && name != 0 {
         // SAFETY: a NUL-terminated UTF-16 name.
         let n = unsafe { wstr(name as *const u16) };

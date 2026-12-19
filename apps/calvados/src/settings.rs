@@ -35,7 +35,7 @@ pub struct Settings {
     pub render_scale: f64,        // 0.50..=1.0 (live; MetalFX <= 2x)
     pub sharpen_strength: f64,    // 0.0..=1.0 (live)
     pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
-    pub frame_gen: u32,           // 0=Off, 1=2x MVFI/MetalFX (live)
+    pub frame_gen: u32,           // 0=Off, 1=2x: AMD FSR 3.1 (LARP_FSR_PATH), else the built-in one (live)
 
     // ---- GTA VI Native Engine Graphics (`frame_settings_mgr_apply` + `population`, boot + live) ----
     pub game_motion_blur: bool,          // false=Off (kills low-FPS character smear)

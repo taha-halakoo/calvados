@@ -36,6 +36,11 @@ struct StaticTls {
 }
 
 static TLS: Mutex<Vec<StaticTls>> = Mutex::new(Vec::new());
+/// Every title thread's TLS array (allocated for the life of the process): a module loaded
+/// after a thread began gets a block in each, as Windows' loader gives late-loaded DLLs'
+/// static TLS to the threads already running (AMD's FidelityFX DLLs, loaded at the first
+/// frame generation, have static TLS).
+static ARRAYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn zeroed(len: usize) -> usize {
     // SAFETY: plain zeroed allocation, owned by the thread state for the life of the process.
@@ -71,6 +76,15 @@ pub fn register_static_tls(m: &Mapped) -> Option<usize> {
     }
     let mut all = TLS.lock().unwrap_or_else(|e| e.into_inner());
     let index = all.len();
+    if index < TLS_SLOTS {
+        // The threads already running: a block of this module's in each one's array.
+        for &array in ARRAYS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let block = zeroed(template.len() + zero_fill as usize + 16);
+            // SAFETY: `block` was sized for the template.
+            unsafe { std::ptr::copy_nonoverlapping(template.as_ptr(), block as *mut u8, template.len()) };
+            put(array + index * 8, block as u64);
+        }
+    }
     all.push(StaticTls { template, zero_fill: zero_fill as usize });
     if index_va != 0 {
         // SAFETY: the index variable is in the image's data.
@@ -87,11 +101,23 @@ pub fn teb() -> usize {
     t
 }
 
+/// Makes the calling thread a title thread unless it is one (for Windows code a library
+/// calls on its own threads: AMD's FidelityFX runtime, from larp-gpu).
+pub fn ensure() {
+    if teb() == 0 {
+        enter();
+    }
+}
+
 /// Makes the calling thread a title thread: a TEB, TLS blocks for every module, and `gs`.
 pub fn enter() -> usize {
     let teb = zeroed(TEB_SIZE);
     let array = zeroed(TLS_SLOTS * 8);
-    for (i, t) in TLS.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate().take(TLS_SLOTS) {
+    // (The module list's lock is held while the array is filled and recorded, so a module
+    // registered meanwhile is either in the fill or gives this array its block.)
+    let modules = TLS.lock().unwrap_or_else(|e| e.into_inner());
+    ARRAYS.lock().unwrap_or_else(|e| e.into_inner()).push(array);
+    for (i, t) in modules.iter().enumerate().take(TLS_SLOTS) {
         let block = zeroed(t.template.len() + t.zero_fill + 16);
         // SAFETY: `block` was sized for the template.
         unsafe { std::ptr::copy_nonoverlapping(t.template.as_ptr(), block as *mut u8, t.template.len()) };

@@ -13,6 +13,7 @@ pub mod local_storage;
 pub mod low;
 pub mod display;
 pub mod kernel;
+pub mod vendor;
 pub mod memory;
 pub mod mf;
 pub mod misc;
@@ -94,6 +95,7 @@ fn table() -> &'static HashMap<&'static str, usize> {
             .chain(chad::exports())
             .chain(xaudio2::exports())
             .chain(mf::exports())
+            .chain(vendor::exports())
         {
             t.insert(e.0, e.1);
         }
