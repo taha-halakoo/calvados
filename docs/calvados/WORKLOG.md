@@ -1642,3 +1642,17 @@ A trace taken by hand while the game ran (3 s, `profiles/gpu-1797634500-manual-a
   names, so which pass it is cannot be read from the trace. Next run: the automatic trace
   takes A (as played) and B (live ray tracing off ~6 s, restored), so the A/B shows what
   ray tracing costs and whether the 22 ms interval is it.
+
+## 2026-12-19 (09:25), Claude Code (Opus): the automatic GPU trace hung; second trace by hand
+
+- Run of 09:15 (console quality, ~9.5-11 fps in the city). The automatic A/B GPU trace
+  started at 06:18:30 UTC, but xctrace sat at 0% CPU for 4+ minutes with a 40 KB trace: it
+  was started with the title's terminal as its input and in its foreground process group.
+  Killed by hand (it was ours, not the title). Fix in `overlay.rs`: stdin `/dev/null` and a
+  process group of its own. Not reproducible from the agent's shell (no terminal there), so
+  the fix is unproven until the next run.
+- Trace A taken by hand while the game ran (`profiles/gpu-1797661400-manual-a.xml`): calvados
+  busy 79%; compute 2,404 ms, fragment 517 ms, vertex 144 ms over 3.5 s; one **25-27 ms**
+  compute interval per frame again. Same shape as the 01:51 trace.
+- The B half (live ray tracing off) is still to take: either toggled in the Control Center
+  while a trace runs, or by the automatic A/B on the next launch.

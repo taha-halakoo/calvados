@@ -99,6 +99,10 @@ fn gpu_trace(fps: f64) -> bool {
         let run = |args: &[&std::ffi::OsStr], out: Option<&std::path::Path>| -> bool {
             let mut c = std::process::Command::new("/usr/bin/arch");
             c.arg("-arm64").arg(&xctrace).args(args).env("DEVELOPER_DIR", dev);
+            // No terminal: given the title's terminal as its input and in its foreground
+            // group, xctrace waited forever after its 3 s (2026-12-19 06:18, 0% CPU for 4 min).
+            c.stdin(std::process::Stdio::null());
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
             let err = std::fs::OpenOptions::new().create(true).append(true).open(&log);
             match err {
                 Ok(f) => c.stderr(f),
