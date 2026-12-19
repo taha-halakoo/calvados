@@ -1656,3 +1656,27 @@ A trace taken by hand while the game ran (3 s, `profiles/gpu-1797634500-manual-a
   compute interval per frame again. Same shape as the 01:51 trace.
 - The B half (live ray tracing off) is still to take: either toggled in the Control Center
   while a trace runs, or by the automatic A/B on the next launch.
+
+## 2026-12-19 (09:50), Claude Code (Opus): checkerboard shadows; MetalFX measured
+
+- User (run of 09:15): square, chessboard-like shadows, whole areas flicking in and out of
+  shadow, ~9 fps. Compared a video of an RTX 3050 laptop: "24 fps" there is with XeSS frame
+  generation (~12 real) at DLSS Performance from 1080p (960x540 drawn, ~0.5 MP); the M6
+  draws 2304x964 (~2.2 MP) at ~10 real fps.
+- **The checkerboard is most likely MetalFX's path**: Gemini's 1849560 recorded a "glowing
+  16x16 sunlight checkerboard" with `upscaler=1` (MetalFX through the title's DLSS path),
+  fixed by the game's own TAA2. Claude switched `upscaler` to 1 on 12-19 00:45 for
+  sharpness; the checkerboard came back. Settings now (backup
+  `settings.before-taa2-2026-12-19.ini`): `upscaler = 0` (the game's TAA2) with
+  `game_title_scaling_mode = 2` (2/3: 2293x960 drawn for 3440x1440, the console's own way of
+  upscaling, the same pixel count as before).
+- **MetalFX is not the 25 ms compute interval**: `calvados --gpu-bench metalfx`
+  2304x964 -> 3440x1440 3.2 ms (with ~2 ms of submit-and-wait the method adds), 1720x720
+  2.8 ms, 640x360 -> 1280x720 2.0 ms.
+- RT binds to the empty structure are ~0.3% (90 against ~40,000 a 15 s window): not the
+  whole-area flicker.
+- **"copying back 0.0 MB" every frame** (46-50 MB in the first in-world runs of 12-14): the
+  generic path of shader-written ranges compared and copied back into title memory moves
+  nothing; only the readers Gemini hooked by name (water, `hooks/copyback.rs`) get GPU
+  results. If the title's shadow-page or texture-streaming feedback is GPU-written memory
+  the CPU reads, it would be stale: blocky shadows, late textures. Not proven: next.

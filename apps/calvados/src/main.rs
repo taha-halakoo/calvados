@@ -74,6 +74,10 @@ fn main() -> Result<()> {
             match args.get(2).map(String::as_str) {
                 Some("timestamps") => larp_gpu::bench::timestamp_test(),
                 Some("splits") => larp_gpu::bench::splits_test(),
+                Some("metalfx") => {
+                    let n = |i: usize, d: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+                    larp_gpu::dlss::metalfx_bench(n(3, 2304), n(4, 964), n(5, 3440), n(6, 1440))
+                }
                 Some("loop") => {
                     larp_gpu::bench::set_labels(args.get(4).map(String::as_str) == Some("labels"));
                     larp_gpu::bench::loop_frames(args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10))

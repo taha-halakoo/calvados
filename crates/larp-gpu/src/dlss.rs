@@ -3225,3 +3225,121 @@ mod tests {
         }
     }
 }
+
+/// `calvados --gpu-bench metalfx [rw rh ow oh]`: what one MetalFX temporal upscale costs on
+/// this GPU through D3DMetal's NGX, at the game's sizes (2304x964 -> 3440x1440 by default):
+/// 10 evaluations, each in a list of its own run and waited for, medians of the last 8.
+pub fn metalfx_bench(rw: u32, rh: u32, ow: u32, oh: u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if let Err(why) = prepare() {
+        eprintln!("metalfx bench: unavailable: {why}");
+        return;
+    }
+    let (Some(host), Some(ngx)) = (crate::host::host(), ngx()) else {
+        eprintln!("metalfx bench: no host or NGX");
+        return;
+    };
+    let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res) }.ok()?;
+        res
+    };
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let (Some(color), Some(depth), Some(mv), Some(out)) = (
+        make_tex(rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv),
+        make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv),
+        make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv),
+        make_tex(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ) else {
+        eprintln!("metalfx bench: texture alloc failed");
+        return;
+    };
+    let mut params: *mut Params = std::ptr::null_mut();
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    let mut times = Vec::new();
+    for i in 0..10 {
+        let Ok(list) = host.new_list() else { return };
+        {
+            let _held = lock();
+            // SAFETY: NGX calls on our own objects, as `selftest` makes them.
+            unsafe {
+                if params.is_null() {
+                    let r = (ngx.allocate)(&mut params);
+                    if !succeeded(r) || params.is_null() {
+                        eprintln!("metalfx bench: AllocateParameters {r:#x}");
+                        return;
+                    }
+                }
+                let map = Map { params, layout: ngx.layout };
+                if handle.is_null() {
+                    map.set_u32(c"Width", rw);
+                    map.set_u32(c"Height", rh);
+                    map.set_u32(c"OutWidth", ow);
+                    map.set_u32(c"OutHeight", oh);
+                    map.set_i32(c"PerfQualityValue", 2);
+                    map.set_i32(c"DLSS.Feature.Create.Flags", DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE);
+                    let r = (ngx.create)(list.list.as_raw(), NGX_FEATURE_SUPER_SAMPLING, params, &mut handle);
+                    if !succeeded(r) || handle.is_null() {
+                        eprintln!("metalfx bench: CreateFeature {r:#x}");
+                        return;
+                    }
+                }
+                map.set_resource(c"Color", color.as_raw());
+                map.set_resource(c"Output", out.as_raw());
+                map.set_resource(c"Depth", depth.as_raw());
+                map.set_resource(c"MotionVectors", mv.as_raw());
+                map.set_f32(c"Jitter.Offset.X", 0.25);
+                map.set_f32(c"Jitter.Offset.Y", -0.25);
+                map.set_f32(c"MV.Scale.X", 1.0);
+                map.set_f32(c"MV.Scale.Y", 1.0);
+                map.set_u32(c"Render.Subrect.Dimensions.Width", rw);
+                map.set_u32(c"Render.Subrect.Dimensions.Height", rh);
+                map.set_f32(c"FrameTimeDeltaInMsec", 33.0);
+                map.set_f32(c"DLSS.Pre.Exposure", 1.0);
+                map.set_i32(c"Reset", i32::from(i == 0));
+                let r = (ngx.evaluate)(list.list.as_raw(), handle, params, std::ptr::null());
+                if !succeeded(r) {
+                    eprintln!("metalfx bench: EvaluateFeature {r:#x}");
+                    return;
+                }
+            }
+        }
+        list.note_gpu_work();
+        list.keep(&color);
+        list.keep(&depth);
+        list.keep(&mv);
+        list.keep(&out);
+        list.close();
+        let t = std::time::Instant::now();
+        host.execute(&[&list]);
+        if i >= 2 {
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let _held = lock();
+    // SAFETY: as above.
+    unsafe {
+        let _ = (ngx.release)(handle);
+        let _ = (ngx.destroy)(params);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "metalfx bench: {rw}x{rh} -> {ow}x{oh}: median {:.2} ms, least {:.2} ms (GPU and the wait for it)",
+        times[times.len() / 2],
+        times[0]
+    );
+}
