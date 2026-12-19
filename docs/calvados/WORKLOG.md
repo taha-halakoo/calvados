@@ -1680,3 +1680,30 @@ A trace taken by hand while the game ran (3 s, `profiles/gpu-1797634500-manual-a
   nothing; only the readers Gemini hooked by name (water, `hooks/copyback.rs`) get GPU
   results. If the title's shadow-page or texture-streaming feedback is GPU-written memory
   the CPU reads, it would be stale: blocky shadows, late textures. Not proven: next.
+
+## 2026-12-19 (10:55), Claude Code (Opus): ray-tracing A/B; where the GPU frame goes; a GPU hang
+
+Run of 10:32 (TAA2 at 2/3 = 2293x960 for 3440x1440, RT on, console quality). The automatic
+A/B trace worked (xctrace detached from the terminal): `profiles/gpu-1797666040-a.xml` (RT on),
+`-b.xml` (RT off for ~6 s).
+- **Ray tracing is not the big cost**: ~100 ms frames, GPU 100% busy, either way.
+- **The 23-25 ms compute interval is not RT and not MetalFX**: absent in A (TAA2 from the start;
+  longest compute 6.9 ms), present in B after `settings::update_and_apply` re-applied every
+  setting live ("upscaler: the settings' choice taken at the title's frame reset ... the
+  title's own scale=0.67"). The frame time is ~100 ms with or without it: the time is spread.
+- **Per frame (A)**: the title's own compute ~41 ms (~157 jobs, mean 264 us), **mesh-fallback
+  compute ~19 ms** (~207 jobs followed by vertex work within 50 us, mean 90 us;
+  `scripts/gpu-mesh-share.py`), fragment ~26 ms, vertex ~5 ms.
+- Reading: the M6's GPU does the Series X's frame in ~100 ms; the Series X's GPU has ~2-2.5x
+  its compute and runs it in ~33 ms. The share that is translation overhead and can be won
+  back is mostly the mesh fallback (~19 ms; running mesh shaders natively would keep the
+  mesh work but not its write-out and read-back), then D3DMetal's converted shaders.
+- **GPU hang at 07:45:41 UTC** (~2.5 min after the A/B's live setting changes): GPU 100% busy,
+  CPU idle, no frame for 30 s; queue kind 2 standing at a `ValueWait` (address 63830490888,
+  reference 20584, memory 20582), 2 submissions behind it; larp stopped the title after 30 s.
+  Like the hang of 12-16. Not found yet.
+- The user asks for FSR 3/4, XeSS-FG and DLSS frame generation. DLSS FG cannot run on a
+  non-NVIDIA GPU. FSR 3.1 frame generation (AMD FidelityFX SDK, MIT) and XeSS-FG (Intel's
+  runtime) have paths in larp-gpu (`fsrfg.rs`/`ffx.rs`, `xefg.rs`) that on macOS fall back
+  to the simple MVFI shader; loading the vendors' Windows DX12 runtimes through Calvados'
+  PE loader is the way. Needs the runtimes downloaded (the user's OK).
