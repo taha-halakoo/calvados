@@ -179,6 +179,7 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `LARP_MESH_FALLBACK=<rows>\|all\|0` | Mesh pipelines with this many vertex output rows or more run as a compute dispatch and a plain draw (`crates/larp-gpu/src/meshfallback.rs`); `all` on macOS by default, with `LARP_MESH_BATCH=1` batching consecutive draws into one compute encoder + one scoped buffer barrier + one render pass |
 | `LARP_LATE_MOST=<n>` | Host lists in the air before the submitting thread waits (macOS default 384, 64-1024; GTA VI sends ~208 a frame) |
 | `LARP_DEFER_LISTS=auto\|1\|0` | Who translates the title's list calls: measured live (macOS default `auto`), larp-gpu's threads (one per fast core), or the title's own threads; Control Center "Draw-Call Translation" |
+| `CALVADOS_GPU_TRACE=1` | Turns on the automatic Metal System Trace (slow in the world, or a hang). Off by default since 2026-12-19: twice an empty trace, and once the game froze 45 s while it ran |
 | `CALVADOS_AUTO_PROFILE=0` | Turns off the automatic CPU profile (10 s of `/usr/bin/sample` when in-world fps stays under 28; `~/Games/calvados/profiles/`) |
 | `auto_tune_fps` (settings.ini) | In-world graphics auto-tuner's raw-fps target (default 0 = off: the user wants console quality; opt-in in Control Center, System; it sets itself to 0 when done) |
 | `calvados --gpu-bench splits` / `loop <s>` | Cost of render-pass splits on this GPU; a steady load for profilers |

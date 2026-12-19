@@ -1801,3 +1801,26 @@ left a 40 KB trace and an empty log: not exported (not looked into yet).
   start the title's own DLLs early. It now only names AMD's runtime when `LARP_FSR_PATH` is
   set. AMD's runtime is loaded only on the title's thread (`fsr::prepare` after its DLLs, or
   `fsrfg` at the first frame generation).
+
+## 2026-12-19 (14:20), Claude Code (Opus): run of 13:47 (Series S, FSR, AMD frame generation); automatic GPU trace made opt-in
+
+Run of 13:47-14:05, Series S, `upscaler = 2` (FSR 3.1.5 ran: "the title's upscaler context
+made ... runs 3.1.5"). **16 of its 17 minutes were the start-up shader build** (~112,000
+pipelines made again, as every start); ~75 s in the world.
+- **In the world: ~10 fps, GPU 100% busy, ~95-100 ms a frame: the same as Series X with TAA2
+  at 2/3, and as with ray tracing off (run of 10:32).** Console, upscaler and resolution do not
+  move the frame time: the GPU time is spent on a cost that does not scale with them
+  (translation overhead: the mesh fallback, ~19 ms, and the converted shaders), not on the
+  title's own resolution-bound work.
+- **AMD frame generation ran but did not show more frames**: context made 11:03:46 (FSR 3.1.6,
+  151 MB), on for ~20 s; the presents counted (`overlay.rs`) stayed ~10.4-10.8 a second, and
+  hitches show `dlssfg_ms` 75-117 ms. Generated frames did not reach the screen as frames of
+  their own; and on a GPU 100% busy their work delays the title's. Not looked into yet.
+- **No frame for 45 s** (11:04:17-11:05:02, not one log line) right after the automatic GPU trace
+  began (11:04:07; all six fast cores at 100%) and the Control Center was opened (11:04:16). The
+  trace came out empty ("Document Missing Template Error"), as the one of 13:26 did. The
+  automatic GPU trace is now **opt-in** (`CALVADOS_GPU_TRACE=1`).
+- The user asked about combining the Mac with their laptop (HP Victus 15, RTX 3050 6 GB, i5-13460H,
+  32 GB): one frame cannot be split between two machines' GPUs over a network. What works: vodka
+  on the laptop (Windows, NVIDIA: native D3D12, DLSS, no Rosetta), streamed to the Mac's display
+  (Sunshine on the laptop, Moonlight on the Mac). Not set up: needs the user's laptop and OK.

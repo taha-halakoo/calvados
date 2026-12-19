@@ -93,7 +93,14 @@ fn recent_fps() -> f64 {
 fn gpu_trace(fps: f64, ab: bool, why: &str) -> bool {
     let dev = std::path::Path::new("/Applications/Xcode.app/Contents/Developer");
     let xctrace = dev.join("usr/bin/xctrace");
-    if !xctrace.exists() || std::env::var("CALVADOS_AUTO_PROFILE").as_deref() == Ok("cpu") {
+    // Opt-in (CALVADOS_GPU_TRACE=1): in the runs of 13:26 and 14:04 (2026-12-19) the
+    // all-process Metal System Trace left an empty trace both times, and in the second the
+    // game showed no frame for 45 s from 10 s after it began. A trace that fails and may
+    // freeze the game is not taken unasked.
+    if !xctrace.exists()
+        || std::env::var("CALVADOS_GPU_TRACE").as_deref() != Ok("1")
+        || std::env::var("CALVADOS_AUTO_PROFILE").as_deref() == Ok("cpu")
+    {
         return false;
     }
     let Some(home) = std::env::var_os("HOME") else { return false };
