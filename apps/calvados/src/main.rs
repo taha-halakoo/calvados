@@ -89,6 +89,19 @@ fn main() -> Result<()> {
             println!("fg-test: {line}");
             std::process::exit(0)
         }
+        Some("--fsr-test") => {
+            // AMD's FSR upscaler with no title (LARP_FSR_PATH names the runtime), set up as
+            // `--fg-test` is: 2304x964 to 3440x1440, six frames.
+            if let Some(dir) = args.get(2) {
+                modules::set_title_dir(dir);
+            }
+            thread::init_peb(0);
+            crash::install();
+            larp_gpu::set_vendor_thread_setup(thread::ensure);
+            let line = larp_gpu::fsr::selftest([3440, 1440], [2304, 964], 6);
+            println!("fsr-test: {line}");
+            std::process::exit(0)
+        }
         Some("--gpu-bench") => {
             // Where a frame's command lists spend CPU time on D3DMetal, with no title.
             match args.get(2).map(String::as_str) {
@@ -199,6 +212,18 @@ fn main() -> Result<()> {
         thread::enter();
         run_dll_inits();
         progress::stage(progress::DLLS);
+        // AMD's FidelityFX runtime for FSR upscaling (and frame generation), loaded here: on the
+        // title's thread, after its DLLs started and before its first upscaler call. Loaded at
+        // hook time it would start the title's DLLs early, on AppKit's thread.
+        if std::env::var_os("LARP_FSR_PATH").is_some() {
+            match larp_gpu::fsr::prepare() {
+                Ok(line) => eprintln!("calvados: upscaler: AMD FSR ready ({line})"),
+                Err(why) => {
+                    eprintln!("calvados: upscaler: AMD FSR not there: {why}");
+                    larp_gpu::dlss::missing(larp_gpu::dlss::FSR, &why);
+                }
+            }
+        }
         for cb in callbacks {
             // SAFETY: a TLS callback of the title, DLL_PROCESS_ATTACH.
             let f: extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(cb) };

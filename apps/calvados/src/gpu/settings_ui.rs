@@ -277,7 +277,7 @@ pub extern "C" fn calvados_settings_apply(in_s: *const CSettings) {
         s.hud_scale = c.hud_scale.clamp(0.8, 2.0);
         s.hud_mode = if c.hud_mode == 1 { 1 } else { 0 };
 
-        s.upscaler = if c.upscaler == 0 { 0 } else { 1 };
+        s.upscaler = c.upscaler.min(2);
         s.render_scale = c.render_scale.clamp(0.50, 1.0);
         s.sharpen_strength = c.sharpen_strength.clamp(0.0, 1.0);
         s.sharpen_mode = c.sharpen_mode.min(1);

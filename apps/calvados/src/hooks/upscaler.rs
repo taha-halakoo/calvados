@@ -263,17 +263,21 @@ pub fn install(hash: &str, exe: &'static crate::modules::Module) -> Result<Optio
         }
         let active_fg = larp_gpu::dlssfg::ask(fg_want);
         if active_fg > 0 {
-            fg_label = format!("MetalFX FG {}x", active_fg + 1);
+            fg_label = format!("frame generation {}x", active_fg + 1);
         }
     }
 
-    if crate::settings::snapshot().upscaler == 0 {
-        Ok(Some(format!("Game TAA2 ({fg_label})")))
-    } else {
-        Ok(Some(format!(
+    match crate::settings::snapshot().upscaler {
+        0 => Ok(Some(format!("Game TAA2 ({fg_label}; frame generation gets no inputs from TAA2)"))),
+        2 => Ok(Some(format!(
+            "AMD FSR 3.1 (readied on the title's thread; scale {:.0}%, RCAS {:.2}, {fg_label})",
+            scale * 100.0,
+            sharpen
+        ))),
+        _ => Ok(Some(format!(
             "MetalFX Temporal Scaler (scale {:.0}%, RCAS {:.2}, {fg_label})",
             scale * 100.0,
             sharpen
-        )))
+        ))),
     }
 }

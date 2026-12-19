@@ -186,6 +186,8 @@ title's drives, e.g. `T:`), `cache/shaders` (translations), `cache/convert-check
 | `calvados --gpu-bench timestamps` | Whether D3DMetal's timestamp queries work (they return 0 on D3DMetal as of 2026-12) |
 | `calvados --check-dll <dll> [title folder]` | Loads a Windows DLL as the title's `LoadLibrary` would (imports bound, no code run) and lists every import still a stub: what a vendor runtime would call into nothing. AMD's FidelityFX 2.3.0 DLLs: 0 stubs |
 | `calvados --fg-test [title folder]` | Frame generation with no title: AMD's FSR 3.1 runtime when `LARP_FSR_PATH` names it (else the built-in one), a context at 3440x1440 from 2304x964 and 6 generated frames; says the provider, its card memory and each frame's time. `LARP_FG_TEST_WAIT_MS` waits between making and the first frame |
+| `calvados --fsr-test [title folder]` | AMD's FSR upscaler with no title (`LARP_FSR_PATH`): a context for 2304x964 to 3440x1440 and 6 upscales; says the runtime's versions and each frame's time (FSR 3.1.5: ~3.9 ms) |
+| `upscaler = 0\|1\|2` (settings.ini) | 0 the game's TAA2 (frame generation gets no inputs then), 1 MetalFX, 2 AMD FSR 3.1 (readied on the title's thread after its DLLs start) |
 | `CALVADOS_AMD_FG=0` | Do not point larp at AMD's FidelityFX runtime. By default Calvados sets `LARP_FSR_PATH` to the newest `~/Games/calvados/vendor/amd-fidelityfx-*/runtime` holding `amd_fidelityfx_loader_dx12.dll` (FSR 3.1 frame generation with `frame_gen = 1`) |
 | `CALVADOS_PIPELINE_LOG=1` | Logs every root signature and pipeline D3DMetal makes (refusals are always logged, the first 32) |
 | `LARP_PRELOAD_NO_DEPTH=all\|auto\|drawn\|off` | Which pipelines stay loaded after startup (macOS default `all`: no in-world reloads, ~1.5 GB more RAM, stops under 4 GiB free) |

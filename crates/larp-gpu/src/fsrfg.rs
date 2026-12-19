@@ -999,44 +999,55 @@ impl Context {
 /// context at `size` from `render` inputs (the runtime `LARP_FSR_PATH` names when set, else the
 /// built-in interpolation), then `frames` generations from plain inputs, each recorded on a list
 /// of ours, run and waited for. Says the provider, the context's memory and each frame's time.
+/// A plain 2D texture on the host device, for the self tests.
+pub(crate) fn test_texture(
+    w: u32,
+    h: u32,
+    fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host = crate::host::host()?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(w),
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    unsafe {
+        host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            state,
+            None,
+            &mut r,
+        )
+    }
+    .ok()?;
+    r
+}
+
 pub fn selftest(size: [u32; 2], render: [u32; 2], frames: u32) -> String {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     let Some(host) = crate::host::host() else { return "no host device".into() };
-    let make = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(w),
-            Height: h,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: fmt,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: flags,
-            ..Default::default()
-        };
-        let mut r: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                state,
-                None,
-                &mut r,
-            )
-        }
-        .ok()?;
-        r
-    };
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let (Some(picture), Some(depth), Some(vectors), Some(output)) = (
-        make(size[0], size[1], format, D3D12_RESOURCE_FLAG_NONE, read),
-        make(render[0], render[1], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
-        make(render[0], render[1], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
-        make(size[0], size[1], format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        test_texture(size[0], size[1], format, D3D12_RESOURCE_FLAG_NONE, read),
+        test_texture(render[0], render[1], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        test_texture(render[0], render[1], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        test_texture(size[0], size[1], format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ) else {
         return "textures could not be made".into();
     };

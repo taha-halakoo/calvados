@@ -481,12 +481,23 @@ fn available_fsr() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    let name = if crate::dlss::fg_available() {
-        "MetalFX Frame Interpolation"
+    // AMD's runtime first, as `fsrfg::Context::make` tries it (`LARP_FSR_PATH`): its versions.
+    let amd: Vec<String> = if crate::ffx::prepare().is_ok() {
+        crate::ffx::versions(crate::ffx::CREATE_FRAMEGENERATION)
+            .into_iter()
+            .map(|(_, name)| format!("AMD FSR {name}"))
+            .collect()
     } else {
-        "GPU Motion-Vector Frame Gen (2x)"
+        Vec::new()
     };
-    let _ = FSR_VERSIONS.set(vec![name.to_owned()]);
+    let names = if !amd.is_empty() {
+        amd
+    } else if crate::dlss::fg_available() {
+        vec!["MetalFX Frame Interpolation".to_owned()]
+    } else {
+        vec!["GPU Motion-Vector Frame Gen (2x)".to_owned()]
+    };
+    let _ = FSR_VERSIONS.set(names);
     Ok(FSR_MOST)
 }
 

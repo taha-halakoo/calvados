@@ -733,8 +733,8 @@ static CalvadosControlCenter *g_cc = nil;
         [self commitConfigWithNote:_cfg.scaling_mode == 0 ? @"Window scaling: Aspect Fit — never stretches (live)" : (_cfg.scaling_mode == 1 ? @"Window scaling: Fill / Crop (live)" : @"Window scaling: Stretch to Fill (live)")];
         break;
     case TAG_UPSCALER:
-        _cfg.upscaler = (idx == 0) ? 1 : 0;
-        [self commitConfigWithNote:_cfg.upscaler ? @"Upscaler: MetalFX Temporal Scaler (live)" : @"Upscaler: Game TAA2 (live)"];
+        _cfg.upscaler = (idx == 0) ? 2 : ((idx == 1) ? 1 : 0);
+        [self commitConfigWithNote:_cfg.upscaler == 2 ? @"Upscaler: AMD FSR 3.1 (live)" : (_cfg.upscaler == 1 ? @"Upscaler: MetalFX Temporal Scaler (live)" : @"Upscaler: Game TAA2 (live; Frame Gen gets no inputs)")];
         break;
     case TAG_SHARPEN_MODE:
         _cfg.sharpen_mode = (uint32_t)idx;
@@ -1225,7 +1225,7 @@ static CalvadosControlCenter *g_cc = nil;
 
         NSView *c1 = make_card(NSMakeRect(20, y, docW - 40, 230));
         CGFloat cy = 12;
-        cy = [self addPopupRow:c1 y:cy title:@"Upscaler Backend" items:@[@"Apple MetalFX Temporal Scaler", @"Game Built-in TAA2"] sel:(_cfg.upscaler == 0 ? 1 : 0) tag:TAG_UPSCALER live:YES];
+        cy = [self addPopupRow:c1 y:cy title:@"Upscaler Backend" items:@[@"AMD FSR 3.1 (also feeds Frame Gen)", @"Apple MetalFX Temporal Scaler", @"Game Built-in TAA2 (no Frame Gen)"] sel:(_cfg.upscaler == 2 ? 0 : (_cfg.upscaler == 1 ? 1 : 2)) tag:TAG_UPSCALER live:YES];
         cy = [self addSliderRow:c1 y:cy title:@"MetalFX Render Scale (<=2x)" min:0.50 max:1.00 val:_cfg.render_scale fmt:[NSString stringWithFormat:@"%.0f%%", _cfg.render_scale * 100.0] tag:TAG_RENDER_SCALE live:YES];
         [c1 addSubview:make_label(NSMakeRect(14, cy + 4, 120, 18), @"Quick Presets:", 11.5, NSFontWeightRegular, col_dim())];
         NSArray<NSString *> *pLabels = @[@"50% Perf", @"58% Bal", @"67% Qual", @"77% UQ", @"87% High", @"100% Native"];

@@ -31,7 +31,7 @@ pub struct Settings {
     pub hud_mode: u8,             // 0=Scaled 4K (recommended), 1=Native 1:1 unscaled (restart)
 
     // ---- Upscaler & Frame Generation ----
-    pub upscaler: u32,            // 1=MetalFX Temporal, 0=Game TAA2 (live)
+    pub upscaler: u32,            // 0=Game TAA2, 1=MetalFX Temporal, 2=AMD FSR 3.1 (live)
     pub render_scale: f64,        // 0.50..=1.0 (live; MetalFX <= 2x)
     pub sharpen_strength: f64,    // 0.0..=1.0 (live)
     pub sharpen_mode: u32,        // 0=AMD RCAS, 1=AMD CAS (live)
@@ -219,6 +219,16 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// The settings' upscaler as larp's: 0 the title's own (TAA2), 1 MetalFX (larp's DLSS
+/// slot on macOS), 2 AMD FSR 3.1 (the FidelityFX runtime, `LARP_FSR_PATH`).
+fn upscaler_of(setting: u32) -> u32 {
+    match setting {
+        0 => larp_gpu::dlss::OWN,
+        2 => larp_gpu::dlss::FSR,
+        _ => larp_gpu::dlss::DLSS,
+    }
+}
+
 fn parse_console_model(v: &str) -> Option<u32> {
     match v.trim().to_ascii_lowercase().as_str() {
         "0" | "x" | "series-x" | "series_x" | "seriesx" | "xbox-series-x" => Some(0),
@@ -254,7 +264,7 @@ impl Settings {
                 // to the top-left 2/3x2/3 corner) cleanly back to `0` (Scaled 4K Proportions).
                 "hud_mode" => if let Ok(n) = val.parse::<u8>() { s.hud_mode = if n == 1 { 1 } else { 0 }; },
 
-                "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = if n == 0 { 0 } else { 1 }; },
+                "upscaler" => if let Ok(n) = val.parse::<u32>() { s.upscaler = n.min(2); },
                 "render_scale" => if let Ok(f) = val.parse::<f64>() { s.render_scale = f.clamp(0.50, 1.0); },
                 "sharpen_strength" => if let Ok(f) = val.parse::<f64>() { s.sharpen_strength = f.clamp(0.0, 1.0); },
                 "sharpen_mode" => if let Ok(n) = val.parse::<u32>() { s.sharpen_mode = n.min(1); },
@@ -655,11 +665,7 @@ pub fn init_early() {
 
     // Apply pre-entry larp-gpu & host settings immediately.
     push_game_settings(&s);
-    larp_gpu::dlss::ask_upscaler(Some(if s.upscaler == 0 {
-        larp_gpu::dlss::OWN
-    } else {
-        larp_gpu::dlss::DLSS
-    }));
+    larp_gpu::dlss::ask_upscaler(Some(upscaler_of(s.upscaler)));
     larp_gpu::shader_cache::ask_depth_of_field(s.postfx_dof);
     larp_gpu::shader_cache::ask_vignette(s.postfx_vignette);
     larp_gpu::shader_cache::ask_dark_edges(s.postfx_dark_edges);
@@ -753,11 +759,7 @@ pub fn apply_live(s: &Settings) {
     larp_gpu::set_hitch_threshold_ms(s.hitch_threshold_ms);
 
     // Upscaler & Frame Generation
-    larp_gpu::dlss::ask_upscaler(Some(if s.upscaler == 0 {
-        larp_gpu::dlss::OWN
-    } else {
-        larp_gpu::dlss::DLSS
-    }));
+    larp_gpu::dlss::ask_upscaler(Some(upscaler_of(s.upscaler)));
     larp_gpu::dlss::ask_scale(s.render_scale);
     larp_gpu::sharpen::ask(s.sharpen_strength);
     larp_gpu::sharpen::ask_mode(s.sharpen_mode);

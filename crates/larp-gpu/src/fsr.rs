@@ -450,3 +450,89 @@ pub(crate) fn report(frames: f64) -> String {
         REFUSED.load(Relaxed),
     )
 }
+
+/// `calvados --fsr-test`: AMD's FSR upscaler with no title: a context for `render` to `size`
+/// on the host device, then `frames` upscales of plain inputs, each recorded on a list of ours,
+/// run and waited for. Says the version, each frame's time, or where it failed.
+pub fn selftest(size: [u32; 2], render: [u32; 2], frames: u32) -> String {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let line = match prepare() {
+        Ok(l) => l,
+        Err(e) => return format!("not ready: {e}"),
+    };
+    ffx::ready_thread();
+    let (Some(host), Some(api), Some(mut backend)) = (crate::host::host(), ffx::api(), ffx::backend()) else {
+        return "no host device or runtime".into();
+    };
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let tex = crate::fsrfg::test_texture;
+    let (Some(colour), Some(depth), Some(vectors), Some(output)) = (
+        tex(render[0], render[1], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        tex(render[0], render[1], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        tex(render[0], render[1], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, read),
+        tex(size[0], size[1], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ) else {
+        return "textures could not be made".into();
+    };
+    let mut create = CreateUpscale {
+        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        flags: DEPTH_INVERTED,
+        max_render: render,
+        max_upscale: size,
+        message: Some(message as Message),
+    };
+    let mut context: ffx::Context = std::ptr::null_mut();
+    let t = std::time::Instant::now();
+    // SAFETY: the runtime's call with a chain of our descriptions, alive for the call.
+    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    if result != ffx::OK || context.is_null() {
+        return format!("{line}; context refused: {result:#x}");
+    }
+    let running = ffx::provider(&mut context).unwrap_or_else(|| "?".into());
+    let mut out = format!("{line}; context ({running}) in {:.0} ms;", t.elapsed().as_secs_f64() * 1e3);
+    eprintln!("fsr-test: {out}");
+    for i in 0..frames {
+        let Ok(list) = host.new_list() else { return out + " no list" };
+        let mut resources = [ffx::Resource::NONE; 7];
+        resources[0] = ffx::resource(&colour, ffx::STATE_COMPUTE_READ);
+        resources[1] = ffx::resource(&depth, ffx::STATE_COMPUTE_READ);
+        resources[2] = ffx::resource(&vectors, ffx::STATE_COMPUTE_READ);
+        resources[OUTPUT] = ffx::resource(&output, ffx::STATE_UNORDERED_ACCESS);
+        let d = DispatchUpscale {
+            header: Header::new(ffx::DISPATCH_UPSCALE),
+            command_list: list.list.as_raw(),
+            resources,
+            jitter: [0.25, -0.25],
+            vectors_scale: [render[0] as f32, render[1] as f32],
+            render,
+            upscale: size,
+            sharpen: 0,
+            sharpness: 0.0,
+            frame_ms: 33.0,
+            pre_exposure: 1.0,
+            reset: u8::from(i == 0),
+            planes: [1000.0, 0.1],
+            fov: 1.0,
+            meters: 1.0,
+            flags: 0,
+        };
+        // SAFETY: the runtime's context and a dispatch description whose resources live.
+        let r = unsafe { (api.dispatch)(&mut context, &d.header) };
+        if r != ffx::OK {
+            out += &format!(" frame {i} refused: {r:#x}");
+            break;
+        }
+        list.note_gpu_work();
+        for t in [&colour, &depth, &vectors, &output] {
+            list.keep(t);
+        }
+        list.close();
+        let t = std::time::Instant::now();
+        host.execute(&[&list]);
+        out += &format!(" frame {i} {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+    // SAFETY: the context made above; every list that named it has run.
+    unsafe { (api.destroy)(&mut context, std::ptr::null()) };
+    out
+}

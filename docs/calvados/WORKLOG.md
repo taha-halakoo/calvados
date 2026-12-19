@@ -1757,3 +1757,33 @@ What it took:
   at ~25-30 real fps it shows ~50-55 with a frame of delay. It does not raise the real fps.
 
 Tests: `scripts/calvados-tests.sh` 21/21; `CALVADOS_LOAD_ONLY=1` start fine.
+
+## 2026-12-19 (13:40), Claude Code (Opus): run of 10:14 read; AMD FSR upscaler on macOS; console switch checked
+
+**Run of 10:14** (`frame_gen` on, `upscaler = 0`): in the world ~9-10 fps, GPU 99-100% busy,
+CPU under it; hitches of 150 ms-2.2 s while driving. **Frame generation never ran**
+(`dlssfg_ms=0.0` throughout, no AMD context made): larp's frame generation takes depth and
+motion vectors from the title's upscaler dispatch (`dlssfg::Dispatched`), and with the game's
+own TAA2 there is none. The automatic GPU trace that fired ("slow in the world", 10.2 fps)
+left a 40 KB trace and an empty log: not exported (not looked into yet).
+- **AMD FSR upscaler on macOS**: `fsr.rs` (larp's FSR answer to the title's FidelityFX calls)
+  was never readied on macOS (only `dlss::prepare`, MetalFX). Calvados now calls
+  `fsr::prepare()` on `title-main` after the title's DLLs started (loading AMD's DLLs at hook
+  time would run `run_dll_inits` early, on AppKit's thread). `upscaler` is now 0 TAA2,
+  1 MetalFX, 2 AMD FSR (`settings::upscaler_of`; Control Center: "AMD FSR 3.1 (also feeds Frame
+  Gen)"). **`calvados --fsr-test`**: runtime offers upscaler 3.1.5 and 2.3.4 (no FSR 4: that needs
+  AMD's newest cards), frame generation 3.1.6; FSR 3.1.5 upscales 2304x964 to 3440x1440 in
+  ~3.9 ms a frame (MetalFX ~3 ms). The user's settings: `upscaler = 2` (backup
+  `settings.before-fsr-2026-12-19.ini`), `render_scale = 0.67`, `frame_gen = 1`.
+  Not yet seen in the game.
+- **Series X / Series S**: Calvados changes what larp/vodka change: the device type the title
+  reads (`XSystem`, 0x60 for Series S), the console name, the title memory sizes
+  (`host/xbox.rs`, `dxgi`), larp's Series S upscaler rules; plus its own memory hooks
+  (`hooks/memory.rs`). The vodka launcher defaults to Series S; Calvados to Series X.
+- Frame generation's macOS "available" line now names AMD's versions when the runtime is there.
+- More than 2x: AMD's runtime here (FSR 3.1.6) makes one frame between two of the title's.
+  Generating from generated frames (AMD then Intel) is not done: generated frames have no
+  depth or motion vectors of their own, so the second generator would interpolate between
+  guesses with the real frame's vectors (artifacts add up), each stage holds a frame back
+  (delay adds up), and each generated frame costs GPU time (~6 ms here) on a GPU already
+  100% busy, which lowers the real fps further.
